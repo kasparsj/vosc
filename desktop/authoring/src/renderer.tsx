@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { EditorView } from "@codemirror/view";
-import type { AuthoringAPI, Discovery, DocumentEdit, FileCommand, LibraryItem, RunMode, WorkspaceView } from "./contracts";
+import type { AuthoringAPI, Discovery, DocumentEdit, FileCommand, GeneratedSource, LibraryItem, RunMode, WorkspaceView } from "./contracts";
 import { DraftPane } from "./draft-pane";
 import { HostPane, message } from "./host-pane";
 import { ImportPane } from "./import-pane";
@@ -85,7 +85,8 @@ function App() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [dismissedReview, setDismissedReview] = useState<string | null>(null);
   const [attempted, setAttempted] = useState<{ source: string; line: number; sequence: number } | null>(null);
-  const [generatedInspection, inspectGenerated] = useState<{ source: string; digest: string; label: string } | null>(null);
+  const [generatedInspection, inspectGenerated] = useState<GeneratedSource | null>(null);
+  const [generatedProblem, setGeneratedProblem] = useState("");
   const [autoScope, setAutoScope] = useState<string | null>(null);
   const autoScopeRef = useRef<string | null>(null);
   const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -378,7 +379,7 @@ function App() {
     }, 160);
   }
 
-  async function command(action: () => Promise<void>) {
+  async function command(action: () => Promise<void>, onError = setProblem) {
     if (commandRunning.current || view.current?.composing) return;
     commandRunning.current = true;
     setBusy(true);
@@ -387,7 +388,7 @@ function App() {
     try {
       await flush();
       await action();
-    } catch (error) { setProblem(message(error)); }
+    } catch (error) { onError(message(error)); }
     finally { commandRunning.current = false; setBusy(false); }
   }
 
@@ -397,6 +398,7 @@ function App() {
       focusAfterNavigation.current = next.documentGeneration;
       setDialog(null);
       setDrawer(null);
+      inspectGenerated(null);
     }
     adopt(next);
   }
@@ -503,7 +505,10 @@ function App() {
       <div className="source-header">
         <h2 id="source-heading">{hydra ? "Hydra JavaScript" : `${fragmentLanguage} fragment`}</h2>
         {draft && <span className="muted source-origin" title={draft.source.origin}>{draft.source.origin}</span>}
-        {generated && <button type="button" onClick={() => inspectGenerated({ ...generated, label: run?.attempt?.generated ? `Run ${run.attempt.runSequence}` : "Accepted artifact" })}>Generated GLSL</button>}
+        {generated && <button type="button" disabled={busy} onClick={() => {
+          setGeneratedProblem("");
+          inspectGenerated(generated);
+        }}>Generated GLSL</button>}
         {(hydra || wgsl || workspace?.reflected?.webgpuAuto === true) && (run?.phase === "evaluating" || run?.phase === "preparing") && <button type="button" onClick={() => {
           void api.cancelRun().then(adopt).catch(error => setProblem(message(error)));
         }}>Cancel Run</button>}
@@ -626,13 +631,26 @@ function App() {
       </div>
     </WorkspaceDialog>}
     {generatedInspection && <WorkspaceDialog title={`Generated GLSL · ${generatedInspection.label}`}
-      close={() => inspectGenerated(null)} focusFallback={focusSource}>
+      close={() => { if (!commandRunning.current) inspectGenerated(null); }} focusFallback={focusSource}
+      initialFocus={node => node.querySelector<HTMLElement>(".dialog-header h2")?.focus()}>
       <div className="attempted-source">
-        <p className="muted">SHA-256 {generatedInspection.digest}</p>
+        <p className="muted generated-digest">Hydra patch SHA-256 {generatedInspection.selection.patchDigest}</p>
+        <p className="muted generated-digest">GLSL SHA-256 {generatedInspection.digest}</p>
         <pre className="generated-source" tabIndex={0} aria-label="Generated GLSL"><code>
           {generatedInspection.source.split("\n").map((line, index, lines) => <span key={index}
             data-line={index + 1}>{line}{index < lines.length - 1 && "\n"}</span>)}
         </code></pre>
+        <div className="actions">
+          <button type="button" disabled={busy || awaitingNative || !workspace?.generatedDraftReady}
+            onClick={() => void command(async () => {
+              setGeneratedProblem("");
+              const { selection } = generatedInspection;
+              navigate(await api.openGeneratedDraft(selection), selection.generation);
+            }, setGeneratedProblem)}>Open as GLSL draft</button>
+        </div>
+        {!busy && (awaitingNative || !workspace?.generatedDraftReady) &&
+          <p className="muted">Finish the current preview operation first.</p>}
+        {generatedProblem && <p className="error" role="alert">{generatedProblem}</p>}
       </div>
     </WorkspaceDialog>}
     {dialog && <WorkspaceDialog title={dialog.type === "import" ? "Import GLSL" : "Render Host"} close={closeDialog} focusFallback={focusSource}>

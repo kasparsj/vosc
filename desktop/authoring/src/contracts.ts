@@ -162,7 +162,13 @@ export interface MappingConflict {
 }
 export type RunMode = "manual" | "automatic";
 export interface RunProblem extends Diagnostic { line?: number; column?: number; generatedLine?: number }
-export type GeneratedSource = { source: string; digest: string };
+export type GeneratedSourceSelection = {
+  documentId: string;
+  generation: number;
+  patchDigest: string;
+  generatedDigest: string;
+} & ({ kind: "attempt"; runSequence: number } | { kind: "accepted"; artifactId: string });
+export type GeneratedSource = { source: string; digest: string; label: string; selection: GeneratedSourceSelection };
 export interface RunView {
   phase: "idle" | "evaluating" | "preparing" | "mapping_review" | "committing" | "reconciling" | "uncertain" | "failed" | "drawn" | "restore_required";
   mode: RunMode | null;
@@ -242,6 +248,7 @@ export interface LibraryItem { id: string; path: string; origin: string; example
 
 export interface WorkspaceView {
   run: RunView;
+  generatedDraftReady: boolean;
   lastObservation: { revision: number; time: number } | null;
   document: DocumentView | null;
   documentGeneration: number;
@@ -281,6 +288,7 @@ export interface AuthoringAPI {
   invalidateHydraEdit(edit: Omit<DocumentEdit, "text">): boolean;
   editDraft(edit: DocumentEdit): Promise<DocumentView>;
   newDraft(language?: DraftLanguage): Promise<WorkspaceView>;
+  openGeneratedDraft(selection: GeneratedSourceSelection): Promise<WorkspaceView>;
   saveDraft(saveAs?: boolean): Promise<string | null>;
   onFileCommand(listener: (command: FileCommand) => void): () => void;
   closeDraftWindow(quit?: boolean): Promise<boolean>;

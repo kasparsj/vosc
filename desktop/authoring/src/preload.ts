@@ -35,6 +35,7 @@ const api: AuthoringAPI = {
   invalidateHydraEdit: edit => ipcRenderer.sendSync("draft:invalidate-hydra-edit", edit) === true,
   editDraft: edit => ipcRenderer.invoke("draft:edit", edit),
   newDraft: (language = "glsl") => ipcRenderer.invoke("draft:new", language),
+  openGeneratedDraft: selection => ipcRenderer.invoke("draft:open-generated", selection),
   saveDraft: (saveAs = false) => ipcRenderer.invoke("draft:save", saveAs),
   onFileCommand: listener => {
     const forward = (_event: Electron.IpcRendererEvent, command: FileCommand) => listener(command);

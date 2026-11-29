@@ -7,6 +7,7 @@ import { lstat, open } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { BINDING_LIMIT, CALLBACK_UNIFORM, SLOT_LIMIT, isCallbackValue, isDraftDigest, type AcceptedRendering, type Binding, type ComponentBinding, type ControlSignature, type DocumentEdit, type DocumentView,
   type DraftBackend, type DraftControls, type DraftDocument, type DraftLanguage, type HydraProvenance, type DraftProject, type DraftSource, type DraftUniform, type DrawReceipt,
+  type GeneratedSource, type GeneratedSourceSelection,
   type MappingConflict, type Peer, type PendingMapping, type ReflectedDraft, type RunIdentity, type RunMode,
   type RunProblem, type RunView, type Slot, type TranslationIdentity, type WorkspaceView } from "./contracts";
 import { editorText, MAX_PROJECT_BYTES, parseBinding, parseDocument, parseProject, source as checkedSource, sourceWithText, titleFor, validUniformName, writeReplay } from "./draft-project";
@@ -296,6 +297,19 @@ export class Workspace {
     return { generation: this.documentGeneration, editSequence: this.editSequence };
   }
 
+  private acceptedGenerated(): GeneratedSource | undefined {
+    const document = this.document;
+    const accepted = document?.accepted;
+    if (!document || !accepted?.hydra) return undefined;
+    const { digest, base64 } = accepted.project.source;
+    return {
+      source: Buffer.from(base64, "base64").toString("utf8"), digest,
+      label: accepted.revision === null ? `Accepted artifact ${accepted.id.slice(0, 8)}` : `Accepted revision ${accepted.revision}`,
+      selection: { documentId: document.id, generation: this.documentGeneration, kind: "accepted",
+        artifactId: accepted.id, patchDigest: accepted.hydra.patch.digest, generatedDigest: digest },
+    };
+  }
+
   private documentView(): DocumentView | null {
     const document = this.document;
     if (!document) return null;
@@ -311,8 +325,7 @@ export class Workspace {
           { backend: "webgpu" as const } : {}),
         id: accepted.id, sourceDigest: accepted.project.source.digest, revision: accepted.revision,
         saved: this.savedArtifact === accepted.id,
-        ...(accepted.hydra ? { generated: { source: Buffer.from(accepted.project.source.base64, "base64").toString("utf8"),
-          digest: accepted.project.source.digest } } : {}),
+        ...(accepted.hydra ? { generated: this.acceptedGenerated() } : {}),
         stale: source.digest !== (accepted.hydra?.patch.digest ?? accepted.project.source.digest) ||
           !samePeer(document.destination, accepted.project.destination) || !!document.controls.pendingMappings?.length ||
           JSON.stringify(document.controls.bindings) !== JSON.stringify(accepted.project.bindings) ||
@@ -395,6 +408,62 @@ export class Workspace {
     });
   }
 
+  private get generatedDraftReady() {
+    return this.document?.language === "hydra-js" && !this.flight && !this.queue && !this.prepared &&
+      !this.pendingReply && !(this.lease && this.sampleTask) && !this.unknownCommit && !this.retiringAttempt;
+  }
+
+  private selectedGeneratedDraft(value: unknown) {
+    const document = this.document;
+    const generated = this.runView.attempt?.generated ?? this.acceptedGenerated();
+    const selected = generated?.selection;
+    const requested = value as Partial<GeneratedSourceSelection> | null;
+    if (!document || !generated || !selected || !requested || requested.documentId !== selected.documentId ||
+        requested.generation !== selected.generation || requested.patchDigest !== selected.patchDigest ||
+        requested.generatedDigest !== selected.generatedDigest ||
+        (selected.kind === "attempt"
+          ? requested.kind !== "attempt" || requested.runSequence !== selected.runSequence
+          : requested.kind !== "accepted" || requested.artifactId !== selected.artifactId)) {
+      throw new HostError("stale_document", "The generated GLSL changed. Close and reopen Generated GLSL to continue.");
+    }
+    if (!this.generatedDraftReady || this.busy || this.saving) {
+      throw new HostError("busy", "Finish the current preview operation before opening a GLSL draft.");
+    }
+    return { document, generated };
+  }
+
+  async openGeneratedDraft(selection: unknown, beforeReplace: () => Promise<boolean>) {
+    const { document, generated } = this.selectedGeneratedDraft(selection);
+    const editSequence = this.editSequence;
+    if (this.hydraPendingEdit > editSequence) {
+      throw new HostError("stale_document", "The Hydra edit hasn’t been synchronized. Try again.");
+    }
+    const { patchDigest, kind } = generated.selection;
+    const title = Array.from(document.title.replace(/[/\\:]/g, "_")).slice(0, 48).join("");
+    const name = `GLSL from ${title}.frag`;
+    const origin = `Hydra · ${generated.label} · Hydra patch SHA-256 ${patchDigest}`;
+    const bytes = (kind === "accepted" ? document.accepted?.project.source : undefined) ??
+      sourceWithText({ name, origin, base64: "", digest: "" }, generated.source);
+    if (bytes.digest !== generated.digest) {
+      throw new HostError("invalid_source", "The generated GLSL no longer matches its digest.");
+    }
+    const draft = documentFromSource({
+      name, origin, base64: bytes.base64, digest: bytes.digest,
+      provenance: { provider: "hydra", originalDigest: patchDigest, convertedDigest: bytes.digest },
+    });
+    if (!await beforeReplace()) return this.view();
+    this.selectedGeneratedDraft(selection);
+    if (this.editSequence !== editSequence || this.hydraPendingEdit > editSequence) {
+      throw new HostError("stale_document", "The Hydra draft changed during Save. Try again.");
+    }
+    return this.perform(async () => {
+      this.setDocument(draft);
+      // The converted shader has unsaved content before the first edit.
+      this.savedWorking = null;
+      return this.view();
+    });
+  }
+
   clear() {
     this.setDocument(null);
   }
@@ -406,7 +475,8 @@ export class Workspace {
     };
     const callbackValue = this.document?.accepted?.callbackValue;
     return {
-      run: this.runView, lastObservation: this.lastObservation, document: this.documentView(), documentGeneration: this.documentGeneration, peer: this.host.peer, reflected: this.state, project, previewReady: this.previewMatches(),
+      run: this.runView, generatedDraftReady: this.generatedDraftReady,
+      lastObservation: this.lastObservation, document: this.documentView(), documentGeneration: this.documentGeneration, peer: this.host.peer, reflected: this.state, project, previewReady: this.previewMatches(),
       drawnReceipt: this.previewMatches() ? this.acknowledged?.receipt ?? null : null,
       samplePort: this.samples.port, notice: this.notice,
       callback: callbackValue === undefined ? null : { value: callbackValue,
@@ -803,11 +873,15 @@ export class Workspace {
   private setPhase(attempt: Attempt, phase: RunView["phase"], message: string | null,
                    problems: RunProblem[] = [], review: RunView["review"] = null) {
     if (!this.current(attempt)) return;
+    const { documentId, generation, editSequence, runSequence } = attempt.identity;
+    const patchDigest = attempt.hydra?.patch.digest;
     this.runView = { ...this.runView, phase, message, mode: attempt.mode, problems, review,
       attempt: { source: editorText(attempt.hydra?.patch ?? attempt.source),
-        sourceDigest: attempt.hydra?.patch.digest ?? attempt.source.digest,
-        editSequence: attempt.identity.editSequence, runSequence: attempt.identity.runSequence,
-        ...(attempt.hydra ? { generated: { source: Buffer.from(attempt.source.base64, "base64").toString("utf8"), digest: attempt.source.digest } } : {}) },
+        sourceDigest: patchDigest ?? attempt.source.digest, editSequence, runSequence,
+        ...(patchDigest ? { generated: { source: Buffer.from(attempt.source.base64, "base64").toString("utf8"),
+          digest: attempt.source.digest, label: `${attempt.restoring ? "Restore" : "Run"} ${runSequence}`,
+          selection: { documentId, generation, kind: "attempt", runSequence, patchDigest, generatedDigest: attempt.source.digest },
+        } } : {}) },
       paused: ["mapping_review", "reconciling", "uncertain", "restore_required"].includes(phase),
     };
   }
