@@ -24,7 +24,8 @@ final class DraftRenderer {
     fileprivate static var fixture: FeedbackRenderer!
     let process = ProcessState()
     let supportsDraftWgsl = true
-    let supportsDraftWebgpuAuto = true
+    var supportsDraftWebgpuAuto: Bool { Self.fixture.supportsWebgpuAuto }
+    var supportsDraftHydraSelfFeedback: Bool { Self.fixture.supportsFeedback }
 
     init(validation: Bool) throws { precondition(!validation) }
     func stop() { process.isRunning = false }
@@ -46,6 +47,9 @@ final class DraftRenderer {
 
 private let lease = "d5ee0aaa-5a50-4fdc-9dc9-e5d15fed7044"
 private let slot: WireObject = ["id": "input", "label": "Input", "default": 0.25]
+private let feedbackProfile = "hydra-self-feedback-v1"
+private let artifactDigest = String(repeating: "a", count: 64)
+private let compilerIdentity = String(repeating: "b", count: 64)
 private typealias Edit = (path: [String], value: Any?)
 
 private func apply(_ edit: Edit, to row: inout WireObject) {
@@ -64,6 +68,11 @@ private final class FeedbackRenderer {
     let descriptor: WireObject = ["enabled": true, "interface_version": 1, "context_id": 4,
                                   "width": 640, "height": 480, "format": "bgra8unorm"]
     var scene: WireObject = ["revision": 7]
+    var supportsWebgpuAuto = true
+    var supportsFeedback = true
+    var prepareBackend: String? = "webgpu"
+    var prepareParams: WireObject = [:]
+    private var translationIdentity: WireObject = [:]
     var edit: Edit?
     var dropReply = false
     var recoveryPending = false
@@ -73,9 +82,18 @@ private final class FeedbackRenderer {
 
     func mutate(_ method: String, _ params: WireObject, id: String) throws -> WireObject {
         mutations.append(id)
+        if method == "draft_cancel" { return ["id": id, "status": "ok"] }
         if method == "draft_prepare" {
-            var result: WireObject = ["token": id, "bindings": WireObject(), "conflicts": [WireObject](),
-                                      "backend": "webgpu", "self_feedback": descriptor]
+            prepareParams = params
+            if prepareBackend == "opengl", scene["backend"] as? String == "webgpu" {
+                throw WireError("backend_switch_required", "Close the WebGPU preview")
+            }
+            translationIdentity = prepareBackend == "webgpu" && params["language"] as? String != "wgsl" ?
+                ["artifact_digest": artifactDigest, "compiler_identity": compilerIdentity] : [:]
+            var result: WireObject = ["token": id, "bindings": WireObject(), "conflicts": [WireObject]()]
+            result["backend"] = prepareBackend
+            if prepareBackend == "webgpu" { result["self_feedback"] = descriptor }
+            result.merge(translationIdentity) { _, new in new }
             if let edit { apply(edit, to: &result) }
             return ["id": id, "status": "prepared", "result": result]
         }
@@ -93,6 +111,7 @@ private final class FeedbackRenderer {
                 "backend": "webgpu", "first_frame": frame, "lease": params["lease"]!, "token": params["token"]!,
                 "source_digest": sourceDigest, "control_digest": params["control_digest"]!, "commit_id": id,
             ]
+            active.merge(translationIdentity) { _, new in new }
             active["self_feedback"] = feedback(id, step: 1)
             next = [
                 "backend": "webgpu", "width": 640, "height": 480, "layers": [WireObject](),
@@ -164,7 +183,7 @@ private func rejects(_ label: String, code: String = "renderer_protocol", _ oper
     }
 }
 
-private func verify() throws {
+private func verify(translated: Bool) throws {
     let native = FeedbackRenderer()
     DraftRenderer.fixture = native
     let draft = Draft(target: "test", queue: DispatchQueue(label: "feedback-host-test"))
@@ -179,13 +198,18 @@ private func verify() throws {
         wire["revision"] = state["revision"]
         return try draft.execute(Request(JSONSerialization.data(withJSONObject: wire)))
     }
-    func prepare(_ state: WireObject, lease: String = lease) throws -> WireObject {
-        try execute("run.prepare", state, [
+    func prepare(_ state: WireObject, lease: String = lease, override: WireObject = [:],
+                 withProfile: Bool = true) throws -> WireObject {
+        var params: WireObject = [
             "source": source.base64EncodedString(), "sha256": sourceDigest,
             "lease": lease, "documentId": "ef0a9cc5-5cd9-4725-9c96-682f370b74b3",
             "generation": 0, "editSequence": 0, "runSequence": 1,
-            "slots": [slot], "bindings": WireObject(), "language": "wgsl", "backend": "webgpu",
-        ])
+            "slots": [slot], "bindings": WireObject(), "backend": translated ? "auto" : "webgpu",
+        ]
+        if translated && withProfile { params["translationProfile"] = feedbackProfile }
+        if !translated { params["language"] = "wgsl" }
+        params.merge(override) { _, new in new }
+        return try execute("run.prepare", state, params)
     }
     func commit(_ prepared: WireObject, _ id: String, lease: String = lease) throws -> WireObject {
         try execute("run.commit", prepared, ["lease": lease, "token": prepared["token"]!], id: id)
@@ -198,6 +222,8 @@ private func verify() throws {
     }
 
     let cold = try execute("reflect")
+    check(cold["hydraSelfFeedback"] as? Bool == true, "Host profile must be advertised before preparation")
+    check(native.mutations.isEmpty, "Cold reflection must not mutate native renderer")
     let descriptorErrors: WireObject = ["enabled": 1, "interface_version": 2, "context_id": 0,
                                        "width": -1, "height": 0.5, "format": "rgba8unorm-srgb"]
     for (key, wrong) in descriptorErrors {
@@ -209,11 +235,66 @@ private func verify() throws {
     native.edit = (["self_feedback", "step"], 1)
     try rejects("prepare included draw metadata") { try prepare(cold) }
     native.edit = nil
+    if translated {
+        let malformedTranslation: [(String, Any?)] = [
+            ("self_feedback", nil), ("artifact_digest", nil), ("compiler_identity", "invalid"),
+        ]
+        for (field, value) in malformedTranslation {
+            native.edit = ([field], value)
+            try rejects("malformed translated prepare " + field) { try prepare(cold) }
+        }
+        native.prepareBackend = "opengl"
+        let forbiddenOpenGlFields: WireObject = ["self_feedback": native.descriptor, "compiler_identity": compilerIdentity]
+        for (field, value) in forbiddenOpenGlFields {
+            native.edit = ([field], value)
+            try rejects("OpenGL received WebGPU " + field) { try prepare(cold) }
+        }
+        native.edit = nil
+        native.supportsFeedback = false
+        native.supportsWebgpuAuto = false
+        native.prepareBackend = nil
+        for (field, value) in [("artifact_digest", artifactDigest), ("compiler_identity", compilerIdentity)] {
+            native.edit = ([field], value)
+            try rejects("legacy prepare included " + field) { try prepare(cold, withProfile: false) }
+            let mutations = native.mutations
+            try rejects("legacy token was never committed", code: "stale_candidate") {
+                try execute("run.commit", cold, ["lease": lease, "token": native.prepareParams["token"]!])
+            }
+            check(native.mutations == mutations, "Malformed legacy prepare left a committable token")
+        }
+        native.edit = nil
+        let unnegotiated = try prepare(cold, withProfile: false)
+        check(unnegotiated["backend"] == nil, "Clean legacy prepare must retain its unnegotiated reply shape")
+        _ = try execute("run.cancel", unnegotiated, ["lease": lease, "token": unnegotiated["token"]!])
+        native.supportsWebgpuAuto = true
+        native.prepareBackend = "opengl"
+        try rejects("unsupported translated Restore", code: "translation_unavailable") {
+            try prepare(cold, override: ["backend": "webgpu", "artifactDigest": artifactDigest, "compilerIdentity": compilerIdentity])
+        }
+        let legacy = try prepare(cold)
+        check(native.prepareParams["translation_profile"] == nil, "Older renderer received the profile")
+        check(legacy["backend"] as? String == "opengl", "Older renderer must retain OpenGL fallback")
+        _ = try execute("run.cancel", legacy, ["lease": lease, "token": legacy["token"]!])
+        native.supportsFeedback = true
+        let unavailable = try prepare(cold)
+        check(native.prepareParams["translation_profile"] as? String == feedbackProfile, "Configured renderer missed the profile")
+        check(unavailable["backend"] as? String == "opengl", "Unavailable compiler must retain OpenGL fallback")
+        _ = try execute("run.cancel", unavailable, ["lease": lease, "token": unavailable["token"]!])
+        native.prepareBackend = "webgpu"
+    }
     let first = try prepare(cold)
+    check(native.prepareParams["translation_profile"] as? String == (translated ? feedbackProfile : nil),
+          "Native profile forwarding did not match the requested preparation")
     native.dropReply = true
     let accepted = try commit(first, "first")
     check(native.recoveries == 1, "Initial commit did not use recovered receipt")
     check(wireInt((accepted["selfFeedback"] as? WireObject)?["step"]) == 1, "Initial step must be 1")
+    if translated {
+        native.prepareBackend = "opengl"
+        try rejects("active WebGPU fallback", code: "backend_switch_required") { try prepare(accepted) }
+        try retained(accepted)
+        native.prepareBackend = "webgpu"
+    }
     var errors = descriptorErrors
     errors.merge(["context_id": 5, "width": 700, "height": 700, "format": "rgba8unorm",
                   "commit_id": "other", "step": 2, "input_step": -1]) { _, new in new }
@@ -314,7 +395,17 @@ private func verify() throws {
     let replacement = try commit(prepare(refreshed, lease: freshLease), "replacement", lease: freshLease)
     _ = try execute("uniform.set", replacement, fixed)
     check(wireInt(native.scene["draft_sample_sequence"]) == 0, "New lease must reset sample sequence")
-    print("PASS Swift feedback host: \(malformed.count) malformed commit variants, \(badControl.count * 2) rejected control receipts, recovered Run, control and sample, pending sample fence, and lease sequence continuity")
+    if translated {
+        let current = try execute("reflect")
+        let pinned = try prepare(current, lease: freshLease,
+            override: ["backend": "webgpu", "artifactDigest": artifactDigest, "compilerIdentity": compilerIdentity])
+        check(native.prepareParams["artifact_digest"] as? String == artifactDigest, "Restore artifact digest not forwarded")
+        check(native.prepareParams["compiler_identity"] as? String == compilerIdentity, "Restore compiler identity not forwarded")
+        let restored = try commit(pinned, "restore", lease: freshLease)
+        check(wireInt((restored["selfFeedback"] as? WireObject)?["step"]) == 1, "Restore must begin at step 1")
+    }
+    print("PASS Swift \(translated ? "translated Hydra" : "native WGSL") feedback host: \(malformed.count) malformed commit variants, \(badControl.count * 2) rejected control receipts, recovered Run, control and sample, pending sample fence, and lease sequence continuity")
 }
 
-try verify()
+try verify(translated: false)
+try verify(translated: true)

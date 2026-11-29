@@ -9,7 +9,7 @@ while its device is healthy.
 Save the working source as a `.vosc-draft` file. If you save after editing
 a working shader, the draft also keeps the last accepted source. Use
 **Restore preview** to run that accepted source when you reopen the draft.
-Standalone replay export is only available for GLSL and Hydra drafts.
+Standalone replay export is available for OpenGL drafts.
 
 The [optional GLSL and Hydra compiler package](WebGPU-M2b.md) lets
 supported shaders use the same WebGPU preview as WGSL. With a WGSL-only
@@ -79,6 +79,11 @@ accepted frame records input step 0 and output step 1. Frame acceptance
 requires completed GPU image work and a presentation request without an
 observable error. This measures renderer acceptance and native image
 contents. Compositor delivery is outside the renderer acknowledgement.
+
+The [single-output Hydra Feedback Echo preview](WebGPU-M2b.md#run-feedback-echo)
+uses the same texture, frame ownership, and receipts. VOSC supplies its
+translated binding through the Hydra compiler. The native WGSL interface
+above remains available for direct integer pixel loads.
 
 ## Verify the packaged renderer
 

@@ -57,6 +57,13 @@ const builtinSignatures: Record<string, string> = Object.assign(Object.create(nu
 const coordinateFunctions = new Set<string>(["rotate", "rotateDeg", "rotateRad", "modulate"]);
 const previousFrameName = "voscPrevious";
 const previousFrameSampler = "u_vosc_previous";
+const feedbackGuard = ["#ifndef VOSC_SELF_FEEDBACK",
+  "#error VOSC self-feedback requires a matching renderer", "#endif"];
+
+export function hasSingleOutputHistory(fragment: string) {
+  return fragment.startsWith(["#version 330", ...feedbackGuard, `uniform sampler2D ${previousFrameSampler};`, ""].join("\n"));
+}
+
 const currentFrameSampler = "u_vosc_current";
 const firstPassMarker = "// VOSC pass o0";
 const secondPassMarker = "// VOSC pass o1";
@@ -173,8 +180,7 @@ function emitHydraPass(program: unknown, sourceLines: string[], graphSampler?: s
   }
   const lines = ["#version 330"];
   if (feedback) {
-    lines.push("#ifndef VOSC_SELF_FEEDBACK", "#error VOSC self-feedback requires a matching renderer",
-      "#endif", `uniform sampler2D ${sampler};`);
+    lines.push(...feedbackGuard, `uniform sampler2D ${sampler};`);
   }
   lines.push("uniform float time;", "uniform vec2 resolution;");
   const allowed = new Set(["st", "clamp"]);

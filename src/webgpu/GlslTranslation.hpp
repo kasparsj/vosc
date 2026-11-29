@@ -26,15 +26,19 @@ struct GlslControl {
     bool active = true;
 };
 
+enum class GlslDraftProfile { Ordinary, HydraSelfFeedback };
+
 struct GlslProfileResult {
     enum class Status { Ready, Unsupported, Error };
     Status status = Status::Error;
     std::vector<GlslDiagnostic> diagnostics;
     std::vector<GlslControl> controls;
     std::string adaptedSource;
+    // Guard-masked GLSL for validation when translating compiler-owned Hydra.
+    std::string validationSource;
 };
 
-GlslProfileResult classifyGlsl(std::string_view source);
+GlslProfileResult classifyGlsl(std::string_view source, GlslDraftProfile profile = GlslDraftProfile::Ordinary);
 struct WgslDraftInterface {
     std::vector<GlslControl> controls;
     bool selfFeedback = false;
@@ -55,6 +59,7 @@ struct GlslTranslationResult {
     std::string wgsl;
     std::string artifactDigest;
     std::string compilerIdentity;
+    bool selfFeedback = false;
 };
 
 class GlslTranslationJob {
@@ -66,7 +71,7 @@ public:
 
     // A canceled result must still be collected before another job can start.
     bool start(GlslTranslationTools tools, std::string source,
-               std::chrono::steady_clock::time_point deadline);
+               std::chrono::steady_clock::time_point deadline, GlslDraftProfile profile = GlslDraftProfile::Ordinary);
     void cancel();
     std::optional<GlslTranslationResult> take();
     bool busy() const { return static_cast<bool>(state); }
