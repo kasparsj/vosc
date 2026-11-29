@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type TLSSocket } from "node:tls";
 import { parseDocument, parseProject, replay, sourceName, sourceWithText, titleFor, writeReplay } from "../src/draft-project";
-import { feedbackExample, feedbackExampleSource } from "../src/feedback-example";
+import { builtInHydraExamples, feedbackExample, feedbackExampleSource, feedbackRelayExample } from "../src/feedback-example";
 import { hash, HostError } from "../src/local-state";
 import { readSample } from "../src/osc-samples";
 import { TRIODE_COMPILER_ID } from "vosc-triode-identity";
@@ -1207,6 +1207,28 @@ test("Hydra saves, exports and restores the accepted two-output artifact without
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("Feedback Relay opens as an editable Library patch and runs both passes on demand", async () => {
+  const entry = builtInHydraExamples.find(({ item }) => item.id === feedbackRelayExample.id)!;
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient, async source => compilePatch(source));
+  const opened = await workspace.openSource(entry.source(), "hydra-js");
+  assert.equal(opened.document?.source.name, "Feedback Relay (OpenGL)");
+  assert.equal(opened.document?.language, "hydra-js");
+  assert.equal(opened.document?.acceptedArtifact, null);
+  await workspace.run("automatic");
+  assert.equal(candidateCalls(host).length, 0);
+
+  const run = await workspace.run();
+  assert.equal(run.run.phase, "drawn");
+  const generated = run.run.attempt!.generated!;
+  const [, previous, display] = generated.source.split(/\/\/ VOSC pass o[01]\n/);
+  assert.match(previous, /texture\(u_vosc_previous,/);
+  assert.match(previous, /uniform float u_hydra_trail/);
+  assert.match(display, /texture\(u_vosc_current,/);
+  assert.match(display, /relayPalette\(voscPrevious\(st\)\)/);
+  assert.equal(candidateCalls(host).at(-2)?.params.sha256, generated.digest);
 });
 
 test("Feedback Echo stays cold until manual Run and retains accepted GLSL across offline save, export and Restore", async () => {

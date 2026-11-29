@@ -4,11 +4,14 @@ The original milestones and their acceptance evidence are in the [M1–M5 archiv
 
 ## Feature follow-ups
 
-- **Two-output Hydra** is in progress. Qualify pass order, texture routing, feedback history, and standalone replay for the two-output slice. [Work in progress evidence](../../.omx/evidence/vosc-editor-two-output/)
 - **Audio or pointer callback sources.** Define sampling, source loss, and frozen export for the first source selected.
 - **Media and Triode-specific 3D.** Define the resource model before adding support.
 - **Timeline.** Plan separate tracks with independent layers and overlapping clips. Verify scheduling, transitions, and hold and resume after Editor or network loss.
 - **AI-assisted authoring and broader Linux support.** Define scope and qualification for each before implementation.
+
+## Completed follow-ups
+
+- **Two-output Hydra** landed in `769bfd8` and passed native OpenGL qualification for pass order, texture routing, retained history, and standalone replay. Open **Feedback Relay (OpenGL)** from the Library to run the example. [Qualification report](../../.omx/evidence/vosc-editor-two-output/qualification.md)
 
 ## Deferred qualification and release decisions
 

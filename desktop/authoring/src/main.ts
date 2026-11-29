@@ -7,7 +7,7 @@ import { Importer } from "./importer";
 import { HostClient } from "./host-client";
 import { CALLBACK_UNIFORM, SOURCE_LIMIT, isDraftLanguage, type FileCommand } from "./contracts";
 import { sourceName, sourceWithText } from "./draft-project";
-import { feedbackExample, feedbackExampleSource } from "./feedback-example";
+import { builtInHydraExamples } from "./feedback-example";
 import { ElectronHydraEvaluator, HYDRA_SCHEME } from "./hydra-evaluator";
 import { HostError } from "./local-state";
 import { draftFileToken, Workspace } from "./workspace";
@@ -194,11 +194,11 @@ function installImportHandlers() {
     checkGeneration(generation);
     return workspace.openSource(importer.openStaged(batch, item));
   }));
-  handle("library:list", async () => [feedbackExample, ...await importer.listLibrary()]);
+  handle("library:list", async () => [...builtInHydraExamples.map(example => example.item), ...await importer.listLibrary()]);
   handle("library:open", (id, generation) => navigate(async () => {
     checkGeneration(generation);
-    const example = id === feedbackExample.id;
-    const source = example ? feedbackExampleSource() : await importer.openLibrary(id);
+    const example = builtInHydraExamples.find(example => example.item.id === id);
+    const source = example ? example.source() : await importer.openLibrary(id);
     if (!await mayReplace()) return workspace.view();
     checkGeneration(generation);
     return workspace.openSource(source, example ? "hydra-js" : "glsl");
