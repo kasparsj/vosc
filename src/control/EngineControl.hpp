@@ -92,7 +92,13 @@ private:
     const Receipt* findReceipt(const std::string& id) const;
     void validate(const std::string& method, const ofJson& params) const;
     void execute(const std::string& id);
+#ifdef VOSC_WEBGPU_M1
+    struct WebGpuScene;
+    ofJson scene(const WebGpuScene* prospective = nullptr, std::string_view settledId = {},
+                 std::string_view discardedId = {}) const;
+#else
     ofJson scene() const;
+#endif
     ofJson capabilities() const;
     ofJson diagnostics(uint64_t after, size_t limit) const;
     ofJson performance() const;
@@ -165,6 +171,13 @@ private:
         ofJson bindings = ofJson::object();
         std::vector<webgpu::M1Preview::ControlLane> values() const;
     };
+    struct WebGpuScene {
+        const webgpu::M1Preview& preview;
+        const WebGpuDraftControls& controls;
+        const ofJson& activation;
+        uint64_t revision, frame, step, sampleSequence, externalEpoch;
+        float time;
+    };
 #endif
     struct DraftCandidate {
         Shader::DraftProgram program;
@@ -182,6 +195,7 @@ private:
         std::optional<float> fixedTime;
         bool needsTranslation = false;
         bool wgslStarted = false;
+        bool selfFeedback = false;
 #endif
     };
     struct DraftDraw {
@@ -210,6 +224,7 @@ private:
     bool settleDraftDraw();
     void discardDraftCandidate(const char* code = "stale_candidate");
 #ifdef VOSC_WEBGPU_M1
+    void releaseWebGpuDraftCandidate() noexcept;
     ofJson m1Status() const;
     void drawM1Preview();
     void completeM1OpenGlHandoff();
@@ -219,8 +234,19 @@ private:
     void pollDraftWebGpuPrepare();
     void reconcileWebGpuControls(DraftCandidate& candidate, const ofJson& requested);
     void stageWebGpuControl(const std::string& id, const std::string& method, const ofJson& params);
-    bool settleWebGpuControl();
-    ofJson reflectedWebGpuControls() const;
+    enum class WebGpuControlOutcome { idle, rejected, accepted, stateLost };
+    WebGpuControlOutcome settleWebGpuControl();
+    void correlateWebGpuControlRejection(Receipt& entry, uint64_t rejectedFrame) const;
+    ofJson reflectedWebGpuControls(const WebGpuScene& observation) const;
+    struct PreparedWebGpuReceipt {
+        ofJson response;
+        std::optional<Receipt> retained;
+        PreparedWebGpuReceipt(const Receipt& original, ofJson reply, bool retain);
+        void setFailure(std::string_view message, bool indeterminate);
+        void install(Receipt& entry, std::optional<Receipt>& retention) && noexcept;
+    };
+    ofJson webGpuPublicationFailure(const std::string& id, const ofJson& method,
+                                    const ofJson& baseline, bool lost) const;
     webgpu::GlslTranslationTools translationTools = webgpu::GlslTranslationTools::fromEnvironment();
     webgpu::GlslTranslationJob translationJob;
     std::string translationRequest;
@@ -235,8 +261,22 @@ private:
     };
     std::optional<WebGpuControlWrite> draftWebGpuControlWrite;
     uint64_t draftWebGpuFrame = 0;
+    uint64_t draftWebGpuRejectedControlFrame = 0;
+    bool draftWebGpuLost = false;
 #ifdef VOSC_RECOVERY_TESTING
-    bool draftWebGpuRejectNext = false;
+    enum class WebGpuTestFailure { none, early, late, afterPresent };
+    WebGpuTestFailure draftWebGpuRejectNext = WebGpuTestFailure::none;
+    WebGpuTestFailure draftWebGpuRejectControl = WebGpuTestFailure::none;
+    struct WebGpuTestTrace {
+        std::string attemptId, token, sourceDigest, retainedCommitId;
+        uint64_t retainedStep = 0, contextId = 0, frame = 0;
+        webgpu::M1Preview::PublicationTrace trace;
+    };
+    std::optional<WebGpuTestTrace> draftWebGpuTestTrace;
+    void beginWebGpuTestTrace(webgpu::M1Preview& context, const std::string& attemptId,
+                              const std::string& token, const std::string& sourceDigest);
+    void finishWebGpuTestTrace(const webgpu::M1Preview& context) noexcept;
+    ofJson webGpuTestTrace() const;
 #endif
     std::unique_ptr<webgpu::M1Preview> m1Preview;
     std::string m1Switch;

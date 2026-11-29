@@ -751,7 +751,7 @@ GlslProfileResult classifyGlsl(std::string_view source) {
     return Profile(source, tokens).run();
 }
 
-std::vector<GlslControl> catalogWgslControls(std::string_view source) {
+WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
     if (source.size() > MaxShaderBytes || source.find('\0') != source.npos)
         throw std::invalid_argument("Invalid WGSL shader source");
     std::vector<Token> tokens;
@@ -778,25 +778,48 @@ std::vector<GlslControl> catalogWgslControls(std::string_view source) {
         return !token.empty() && letter(token.front()) && token.size() <= 128;
     };
 
+    const auto resource = [&](std::size_t index, unsigned bindingIndex) -> std::size_t {
+        if (const auto group = attribute(index, "group", 0))
+            return attribute(group, "binding", bindingIndex);
+        if (const auto binding = attribute(index, "binding", bindingIndex))
+            return attribute(binding, "group", 0);
+        return 0;
+    };
+    WgslDraftInterface result;
+    bool unknownResource = false;
+    bool hasRendererUniform = false;
     // The draft control interface is a named uniform struct at group 0, binding 1.
     std::size_t declaration = tokens.size();
     for (std::size_t index = 0; index < tokens.size(); ++index) {
-        const auto group = attribute(index, "group", 0);
-        auto after = group ? attribute(group, "binding", 1) : 0;
-        if (!after) {
-            const auto binding = attribute(index, "binding", 1);
-            after = binding ? attribute(binding, "group", 0) : 0;
+        if (const auto after = resource(index, 1)) {
+            if (declaration != tokens.size())
+                throw std::invalid_argument("Declare only one WGSL control block at group 0 binding 1");
+            if (at(after) != "var" || at(after + 1) != "<" || at(after + 2) != "uniform" || at(after + 3) != ">" ||
+                !identifier(after + 4) || at(after + 5) != ":" || !identifier(after + 6) || at(after + 7) != ";")
+                throw std::invalid_argument("WGSL group 0 binding 1 must be a var<uniform> of a named control struct");
+            declaration = after + 4;
+            index = after + 7;
+        } else if (const auto after = resource(index, 2)) {
+            if (result.selfFeedback)
+                throw std::invalid_argument("Declare only one WGSL history texture at group 0 binding 2");
+            if (at(after) != "var" || !identifier(after + 1) || at(after + 2) != ":" ||
+                at(after + 3) != "texture_2d" || at(after + 4) != "<" || at(after + 5) != "f32" ||
+                at(after + 6) != ">" || at(after + 7) != ";")
+                throw std::invalid_argument("WGSL group 0 binding 2 must be a texture_2d<f32> history texture");
+            result.selfFeedback = true;
+            index = after + 7;
+        } else if (const auto after = resource(index, 0)) {
+            unknownResource |= hasRendererUniform || at(after) != "var" || at(after + 1) != "<" ||
+                at(after + 2) != "uniform" || at(after + 3) != ">";
+            hasRendererUniform = true;
+            index = after - 1;
+        } else if (at(index) == "@" && (at(index + 1) == "group" || at(index + 1) == "binding")) {
+            unknownResource = true;
         }
-        if (!after) continue;
-        if (declaration != tokens.size())
-            throw std::invalid_argument("Declare only one WGSL control block at group 0 binding 1");
-        if (at(after) != "var" || at(after + 1) != "<" || at(after + 2) != "uniform" || at(after + 3) != ">" ||
-            !identifier(after + 4) || at(after + 5) != ":" || !identifier(after + 6) || at(after + 7) != ";")
-            throw std::invalid_argument("WGSL group 0 binding 1 must be a var<uniform> of a named control struct");
-        declaration = after + 4;
-        index = after + 7;
     }
-    if (declaration == tokens.size()) return {};
+    if (result.selfFeedback && unknownResource)
+        throw std::invalid_argument("WGSL self-feedback supports only group 0 bindings 0, 1, and 2");
+    if (declaration == tokens.size()) return result;
     const auto block = at(declaration);
     const auto type = at(declaration + 2);
     std::size_t member = 0;
@@ -808,7 +831,7 @@ std::vector<GlslControl> catalogWgslControls(std::string_view source) {
     }
     if (!member) throw std::invalid_argument("Declare a struct for the WGSL control block type");
 
-    std::vector<GlslControl> controls;
+    auto& controls = result.controls;
     std::set<std::string_view> names;
     while (at(member) != "}") {
         member = attribute(member, "align", 16);
@@ -852,7 +875,7 @@ std::vector<GlslControl> catalogWgslControls(std::string_view source) {
         else wholeBlock = true;
     }
     for (auto& control : controls) control.active = wholeBlock || references.contains(control.name);
-    return controls;
+    return result;
 }
 
 GlslTranslationTools GlslTranslationTools::fromEnvironment() {

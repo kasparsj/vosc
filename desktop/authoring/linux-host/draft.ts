@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { TextDecoder } from "node:util";
+import type { WebGpuFeedbackDescriptor, WebGpuFeedbackFrame } from "../src/contracts";
 import { NativeCleanupError, NativeRenderer, type NativeObject as Row } from "./native-renderer";
 import { requireFields, WireError, type WireRequest } from "./transport";
 
@@ -17,12 +18,18 @@ type Candidate = {
   controlDigest: string;
   wgsl: boolean;
   render?: Render;
+  feedback?: WebGpuFeedbackDescriptor;
   slots: Map<string, Slot>;
   bindings: Map<string, Component[]>;
   attempt: Attempt;
 };
 type ControlChange = { slot: Slot } | { name: string; components: Component[] };
-type Mutation = { candidate: Candidate } | { lease: string; revision: number; change: ControlChange };
+type Activation = Attempt & Partial<Omit<Render, "backend">> & {
+  lease: string; token: string; controlDigest: string; commitID: string; sourceDigest: string;
+};
+type Sample = { lease: string; revision: number; sequence: number; value: number; slot?: string };
+type Mutation = { candidate: Candidate } | { lease: string; revision: number; change: ControlChange } |
+  { feedbackSample: Sample };
 type Outcome = { ok: true; result: Row } | { ok: false; error: unknown };
 
 const sourceLimit = 128 * 1024;
@@ -33,7 +40,14 @@ const scalarTypes = new Map([[0x1406, "float"], [0x8b50, "vec2"], [0x8b51, "vec3
 const uncertainCodes = new Set(["renderer_timeout", "renderer_transport", "renderer_protocol", "request_not_found"]);
 const sha256 = (value: Buffer | string) => createHash("sha256").update(value).digest("hex");
 const errorCode = (error: unknown) => error instanceof WireError ? error.code : undefined;
-const isUncertain = (error: unknown) => uncertainCodes.has(errorCode(error) ?? "");
+const isUncertain = (error: unknown) =>
+  !(error instanceof FeedbackReceiptError) && uncertainCodes.has(errorCode(error) ?? "");
+
+class FeedbackReceiptError extends WireError {
+  constructor() {
+    super("renderer_protocol", "Native WebGPU feedback receipt does not match the prepared or active draft");
+  }
+}
 
 function object(value: unknown): Row | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Row : undefined;
@@ -58,6 +72,49 @@ function digest(value: unknown): value is string {
 function matchesRender(row: Row, render: Render) {
   return row.backend === render.backend && row.artifact_digest === render.artifactDigest &&
     row.compiler_identity === render.compilerIdentity;
+}
+
+function feedbackDescriptor(value: unknown): WebGpuFeedbackDescriptor | undefined {
+  const { enabled, interface_version, context_id, width, height, format } = object(value) ?? {};
+  if (enabled === true && interface_version === 1 && integer(context_id) && context_id > 0 &&
+      integer(width) && width > 0 && integer(height) && height > 0 &&
+      (format === "bgra8unorm" || format === "rgba8unorm")) {
+    return { enabled, interface_version, context_id, width, height, format };
+  }
+}
+
+function feedbackFrame(raw: unknown, descriptor: WebGpuFeedbackDescriptor, commitID: string): WebGpuFeedbackFrame {
+  const observed = feedbackDescriptor(raw);
+  const { step, input_step, commit_id } = object(raw) ?? {};
+  if (!observed || observed.context_id !== descriptor.context_id || observed.width !== descriptor.width ||
+      observed.height !== descriptor.height || observed.format !== descriptor.format ||
+      !integer(step) || step <= 0 || input_step !== step - 1 || commit_id !== commitID) {
+    throw new FeedbackReceiptError();
+  }
+  return { ...observed, step, input_step, commit_id };
+}
+
+function confirmedFeedback(scene: Row, result: Row | undefined, descriptor: WebGpuFeedbackDescriptor | undefined,
+                           identity: Activation | undefined, minimumStep: number, fresh = false) {
+  const active = object(scene.draft_activation);
+  if (!descriptor) {
+    if ((scene.backend === "webgpu" || result?.backend === "webgpu") &&
+        (result?.self_feedback !== undefined || active?.self_feedback !== undefined ||
+          scene.self_feedback !== undefined)) throw new FeedbackReceiptError();
+    return;
+  }
+  if (!identity || scene.backend !== "webgpu" || scene.draft_device_lost === true ||
+      scene.width !== descriptor.width || scene.height !== descriptor.height ||
+      active?.backend !== "webgpu" || active.lease !== identity.lease || active.token !== identity.token ||
+      active.source_digest !== identity.sourceDigest || active.control_digest !== identity.controlDigest ||
+      active.commit_id !== identity.commitID) throw new FeedbackReceiptError();
+  const activation = feedbackFrame(active.self_feedback, descriptor, identity.commitID);
+  const drawn = feedbackFrame(scene.self_feedback, descriptor, identity.commitID);
+  if (activation.step !== 1 || drawn.step < minimumStep || (fresh && drawn.step !== 1) ||
+      (result && feedbackFrame(result.self_feedback, descriptor, identity.commitID).step !== drawn.step)) {
+    throw new FeedbackReceiptError();
+  }
+  return drawn;
 }
 
 function slotID(value: unknown): value is string {
@@ -124,11 +181,12 @@ function uniforms(scene: Row): Uniform[] {
   return result;
 }
 
-function drawnScene(receipt: Row, previous: number, message: string) {
+function drawnScene(receipt: Row, previous: number, message: string, feedback: boolean) {
   const result = object(receipt.result);
   const scene = object(result?.scene);
   if (!result || !scene || !integer(receipt.revision) || receipt.revision <= previous ||
       !integer(receipt.frame) || scene.frame !== receipt.frame || scene.rendered_revision !== receipt.revision) {
+    if (feedback) throw new FeedbackReceiptError();
     throw new WireError("renderer_protocol", message);
   }
   return { result, scene, revision: receipt.revision };
@@ -144,7 +202,9 @@ export class Draft {
   private validationIdle?: ReturnType<typeof setTimeout>;
   private epoch = randomUUID();
   private revision = 0;
-  private activation?: Attempt & Partial<Omit<Render, "backend">> & { lease: string; token: string; controlDigest: string; commitID: string; sourceDigest: string };
+  private activation?: Activation;
+  private activeFeedback?: WebGpuFeedbackFrame;
+  private feedbackSampleSequence = 0;
   private slots = new Map<string, Slot>();
   private bindings = new Map<string, Component[]>();
   private fenced = new Set<string>();
@@ -164,6 +224,8 @@ export class Draft {
     this.epoch = randomUUID();
     this.revision = 0;
     this.activation = undefined;
+    this.activeFeedback = undefined;
+    this.feedbackSampleSequence = 0;
     this.slots.clear();
     this.bindings.clear();
     this.fenced.clear();
@@ -201,18 +263,21 @@ export class Draft {
         if (!child) return this.snapshot({});
         const scene = await child.query("get_scene");
         this.assertRenderer(child);
-        return this.snapshot(scene);
+        const feedback = scene.draft_device_lost === true ? undefined :
+          confirmedFeedback(scene, undefined, this.activeFeedback, this.activation, this.activeFeedback?.step ?? 0);
+        if (feedback) this.activeFeedback = feedback;
+        return this.snapshot(scene, undefined, feedback);
       }
       case "run.prepare":
-        await this.settleUnknown();
+        await this.settleUnknown(true);
         this.expected(request);
         return this.prepare(request);
       case "run.commit":
-        await this.settleUnknown();
+        await this.settleUnknown(true);
         this.expected(request);
         return this.commit(request);
       case "run.cancel": {
-        await this.settleUnknown();
+        await this.settleUnknown(true);
         requireFields(request, ["lease", "token"]);
         this.expected(request);
         const staged = this.candidate;
@@ -225,7 +290,7 @@ export class Draft {
       case "uniform.set":
       case "sample":
       case "callback.sample":
-        await this.settleUnknown();
+        await this.settleUnknown(true);
         this.expected(request);
         if (!this.activation || this.fenced.has(this.activation.lease)) {
           throw new WireError("restore_required", "Run or restore this draft before changing its controls");
@@ -393,6 +458,12 @@ export class Draft {
       throw new WireError("renderer_protocol", "Native preparation returned an unmatched token");
     }
     let render: Render | undefined;
+    const rawFeedback = object(result.self_feedback);
+    const feedback = feedbackDescriptor(rawFeedback);
+    if (result.self_feedback !== undefined &&
+        (!feedback || !wgsl || result.backend !== "webgpu" || Object.keys(rawFeedback!).length !== 6)) {
+      throw new FeedbackReceiptError();
+    }
     if (preference !== undefined) {
       const { backend: actual, artifact_digest: artifact, compiler_identity: compiler } = result;
       const translated = actual === "webgpu" && !wgsl;
@@ -419,14 +490,15 @@ export class Draft {
     const controlDigest = sha256(sortedJSON({ slots: sortedSlots, bindings: effective }));
     const attempt = { documentId, generation, editSequence, runSequence };
     const staged = { lease, token: request.id, nativeRevision: baseline.revision, deadline: performance.now() + 20_000,
-      sourceDigest: source.digest, controlDigest, wgsl, render, slots, bindings: applied, attempt };
+      sourceDigest: source.digest, controlDigest, wgsl, render, feedback, slots, bindings: applied, attempt };
     if (this.fenced.has(lease)) {
       await this.discard(staged);
       throw new WireError("stale_lease", "The draft lease was fenced");
     }
     this.candidate = staged;
     return { ...attempt, target: this.target, epoch: this.epoch, revision: this.revision, lease, token: request.id,
-      sourceDigest: source.digest, controlDigest, bindings: effective, conflicts: result.conflicts, ...render };
+      sourceDigest: source.digest, controlDigest, bindings: effective, conflicts: result.conflicts, ...render,
+      ...(feedback ? { selfFeedback: feedback } : {}) };
   }
 
   private async commit(request: WireRequest): Promise<Row> {
@@ -464,7 +536,7 @@ export class Draft {
     }
   }
 
-  private async settleUnknown() {
+  private async settleUnknown(beforeMutation = false) {
     const unknown = this.uncertain;
     if (!unknown) return;
     const child = this.currentRenderer();
@@ -477,6 +549,9 @@ export class Draft {
     } catch (error) {
       if (this.renderer !== child) throw new WireError("draft_state_lost", "The draft renderer changed during recovery");
       if (isUncertain(error)) {
+        if (beforeMutation && "feedbackSample" in unknown.mutation) {
+          throw new WireError("prior_draw_unconfirmed", "The earlier WebGPU sample is unconfirmed");
+        }
         throw new WireError("renderer_uncertain", "The native draw is unconfirmed. Recheck the same host or restart the draft service");
       }
       if (errorCode(error) === "draft_state_lost") await this.reset();
@@ -486,11 +561,19 @@ export class Draft {
   }
 
   private confirm(mutation: Mutation, id: string, receipt: Row): Row {
+    if ("feedbackSample" in mutation) return this.confirmSample(mutation.feedbackSample, receipt);
     if ("candidate" in mutation) {
       const staged = mutation.candidate;
       const message = "The native draw did not confirm the prepared draft";
-      const { result, scene, revision } = drawnScene(receipt, staged.nativeRevision, message);
+      const { result, scene, revision } = drawnScene(receipt, staged.nativeRevision, message, !!staged.feedback);
       const activation = object(scene.draft_activation);
+      const identity: Activation = { ...staged.attempt, lease: staged.lease, token: staged.token,
+        controlDigest: staged.controlDigest, commitID: id, sourceDigest: staged.sourceDigest,
+        ...(staged.render?.artifactDigest ? { artifactDigest: staged.render.artifactDigest,
+          compilerIdentity: staged.render.compilerIdentity } : {}) };
+      const feedback = confirmedFeedback(scene, result, staged.feedback, identity, 1, true);
+      const sampleSequence = scene.draft_sample_sequence;
+      if (feedback && (!integer(sampleSequence) || sampleSequence < 0)) throw new FeedbackReceiptError();
       if (result.lease !== staged.lease || result.token !== staged.token || result.source_digest !== staged.sourceDigest ||
           result.control_digest !== staged.controlDigest || result.commit_id !== id ||
           (staged.render && (!matchesRender(result, staged.render) || scene.backend !== staged.render.backend ||
@@ -500,25 +583,30 @@ export class Draft {
             activation.commit_id !== id)) ||
           ((staged.wgsl || staged.render?.backend === "webgpu") && (result.backend !== "webgpu" || scene.backend !== "webgpu" ||
             object(scene.draft_activation)?.backend !== "webgpu" || result.first_frame !== receipt.frame ||
-            scene.draft_device_lost === true))) {
+            scene.draft_device_lost === true)) ||
+          (feedback && activation?.first_frame !== receipt.frame)) {
+        if (feedback) throw new FeedbackReceiptError();
         throw new WireError("renderer_protocol", message);
       }
       this.revision = revision;
       this.slots = staged.slots;
       this.bindings = staged.bindings;
-      this.activation = { ...staged.attempt, lease: staged.lease, token: staged.token,
-        controlDigest: staged.controlDigest, commitID: id, sourceDigest: staged.sourceDigest,
-        ...(staged.render?.artifactDigest ? { artifactDigest: staged.render.artifactDigest,
-          compilerIdentity: staged.render.compilerIdentity } : {}) };
+      this.activation = identity;
+      this.activeFeedback = feedback;
+      this.feedbackSampleSequence = feedback ? sampleSequence as number : 0;
       this.lastSampleTime = -Infinity;
-      return this.snapshot(scene, receipt);
+      return this.snapshot(scene, receipt, feedback);
     }
     const { lease, revision: previous, change } = mutation;
     const message = "Native draw did not confirm the requested control change";
-    const { result, scene, revision } = drawnScene(receipt, previous, message);
+    const { result, scene, revision } = drawnScene(receipt, previous, message, !!this.activeFeedback);
+    const feedback = confirmedFeedback(scene, result, this.activeFeedback, this.activation,
+      (this.activeFeedback?.step ?? 0) + 1);
     if (result.lease !== lease || object(scene.draft_activation)?.lease !== lease) {
+      if (feedback) throw new FeedbackReceiptError();
       throw new WireError("renderer_protocol", message);
     }
+    if (feedback && scene.draft_sample_sequence !== this.feedbackSampleSequence) throw new FeedbackReceiptError();
     const samples = object(scene.draft_slots) ?? {};
     if ("slot" in change) {
       const observed = samples[change.slot.id];
@@ -545,7 +633,8 @@ export class Draft {
     }
     this.candidate = undefined;
     this.revision = revision;
-    return this.snapshot(scene, receipt);
+    this.activeFeedback = feedback;
+    return this.snapshot(scene, receipt, feedback);
   }
 
   private async stopValidator() {
@@ -671,15 +760,26 @@ export class Draft {
     if (now - this.lastSampleTime < 15) throw new WireError("sample_rate", "Sample relay rate exceeded");
     this.lastSampleTime = now;
     const child = this.currentRenderer();
-    const receipt = await child.mutate(callback ? "draft_callback" : "draft_sample",
-      { lease, revision: this.revision, sequence, value, ...(callback ? {} : { slot }) }, request.id);
+    const sample: Sample = { lease, revision: this.revision, sequence, value, ...(slotID(slot) ? { slot } : {}) };
+    if (this.activeFeedback && !callback) {
+      return this.applyMutation({ feedbackSample: sample }, child, "draft_sample", sample, request.id);
+    }
+    const receipt = await child.mutate(callback ? "draft_callback" : "draft_sample", sample, request.id).catch(async error => {
+      if (this.renderer === child && errorCode(error) === "draft_state_lost") await this.reset();
+      throw error;
+    });
     this.assertRenderer(child);
+    return this.confirmSample(sample, receipt);
+  }
+
+  private confirmSample({ lease, revision, sequence, slot, value }: Sample, receipt: Row): Row {
     const result = object(receipt.result);
     const scene = object(result?.scene);
     if (result?.lease !== lease || result.sequence !== sequence || !scene || !integer(receipt.frame) ||
-        scene.frame !== receipt.frame || receipt.revision !== this.revision) {
+        scene.frame !== receipt.frame || receipt.revision !== revision) {
       throw new WireError("sample_unobserved", "The native renderer did not draw the tagged sample");
     }
+    const callback = slot === undefined;
     if (callback) {
       const readback = uniforms(scene).find(item => item.name === callbackUniform)?.values;
       if (object(scene.draft_activation)?.callback_uniform !== callbackUniform ||
@@ -693,10 +793,17 @@ export class Draft {
         object(scene.draft_slots)?.[slot] !== Math.fround(value))) {
       throw new WireError("sample_unobserved", "The native WebGPU draw did not confirm the OSC sample");
     }
-    return this.snapshot(scene, callback || webgpu ? receipt : undefined);
+    const feedback = confirmedFeedback(scene, result, this.activeFeedback, this.activation,
+      (this.activeFeedback?.step ?? 0) + 1);
+    if (feedback && (scene.draft_sample_sequence !== sequence || sequence <= this.feedbackSampleSequence)) {
+      throw new FeedbackReceiptError();
+    }
+    if (feedback) this.feedbackSampleSequence = sequence;
+    this.activeFeedback = feedback;
+    return this.snapshot(scene, callback || webgpu ? receipt : undefined, feedback);
   }
 
-  private snapshot(scene: Row, receipt?: Row): Row {
+  private snapshot(scene: Row, receipt?: Row, feedback?: WebGpuFeedbackFrame): Row {
     const samples = object(scene.draft_slots);
     return {
       role: "draft", version: wireVersion, target: this.target, epoch: this.epoch, revision: this.revision,
@@ -709,6 +816,7 @@ export class Draft {
       ...(scene.backend === "webgpu" || scene.backend === "opengl" ? { backend: scene.backend } : {}),
       ...(samples ? { samples } : {}),
       ...(receipt ? { receipt } : {}),
+      ...(feedback ? { selfFeedback: feedback } : {}),
       ...this.activation,
     };
   }

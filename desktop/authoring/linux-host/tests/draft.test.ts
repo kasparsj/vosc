@@ -475,6 +475,217 @@ test("Linux host forwards WGSL mappings, reflects WebGPU controls, and returns t
   }
 });
 
+test("Linux host confirms feedback across first draw, live frames, controls and recovered receipts", async t => {
+  const draft = new Draft(target, "/unused");
+  const descriptor = { enabled: true, interface_version: 1, context_id: 4, width: 640, height: 480, format: "bgra8unorm" };
+  const feedback = (commit_id: string, step: number) => ({ ...descriptor, commit_id, step, input_step: step - 1 });
+  let scene: NativeObject = { revision: 7 };
+  let prepareFeedback: unknown = descriptor;
+  let editReceipt: ((receipt: NativeObject) => void) | undefined;
+  let loseReply = false;
+  let saved: NativeObject | undefined;
+  let recoveries = 0;
+  let recoveryPending = false;
+  const mutations: string[] = [];
+  const native = {
+    running: true, supportsDraftWgsl: true, supportsDraftWebgpuAuto: true, stop: async () => {},
+    query: async () => scene,
+    async mutate(method: string, params: NativeObject, id: string) {
+      mutations.push(id);
+      if (method === "draft_prepare") {
+        return { id, result: { token: id, bindings: {}, conflicts: [], backend: "webgpu", self_feedback: prepareFeedback } };
+      }
+      const frame = Number(scene.frame ?? 100) + 1;
+      const revision = Number(scene.revision) + (method === "draft_sample" ? 0 : 1);
+      let result: NativeObject;
+      let next: NativeObject;
+      if (method === "draft_commit") {
+        const identity = { backend: "webgpu", first_frame: frame, lease, token: params.token,
+          source_digest: wgslIntent.sha256, control_digest: params.control_digest, commit_id: id };
+        next = { backend: "webgpu", revision, rendered_revision: revision, frame, width: 640, height: 480,
+          draft_sample_sequence: scene.draft_sample_sequence ?? 0,
+          draft_controls: { gain: { gl_type: 0x1406, writable: true, rendered_value: [0.25] } },
+          layers: [], draft_activation: { ...identity, self_feedback: feedback(id, 1) }, self_feedback: feedback(id, 1) };
+        result = { ...identity, self_feedback: feedback(id, 1), scene: next };
+      } else {
+        assert.ok(method === "draft_configure_slot" || method === "draft_sample" || method === "draft_bind_uniform");
+        const current = scene.self_feedback as ReturnType<typeof feedback>;
+        const step = feedback(current.commit_id, current.step + 3);
+        const sample = method === "draft_sample";
+        next = { ...scene, revision, rendered_revision: revision, frame, self_feedback: { ...step },
+          ...(method === "draft_bind_uniform" ? {} : {
+            draft_slots: { [slot.id]: Math.fround(Number(sample ? params.value : params.initial)) },
+          }),
+          ...(sample ? { draft_sample_sequence: params.sequence } : {}) };
+        result = { scene: next, lease, self_feedback: { ...step },
+          ...(sample ? { sequence: params.sequence } : {}) };
+      }
+      saved = { id, frame, revision, status: "rendered", result };
+      if (editReceipt) editReceipt(saved);
+      else scene = next;
+      if (loseReply) throw new WireError("renderer_timeout", "Reply lost");
+      return saved;
+    },
+    async recover(id: string) {
+      assert.equal(saved?.id, id);
+      ++recoveries;
+      if (recoveryPending) throw new WireError("renderer_timeout", "Receipt still pending");
+      return saved;
+    },
+  };
+  t.mock.method(NativeRenderer, "start", async () => native as unknown as NativeRenderer);
+  const prepare = (state: NativeObject, id: string) =>
+    draft.execute(request("run.prepare", state, { ...wgslIntent, slots: [], backend: "webgpu" }, id));
+  const commit = (prepared: NativeObject, id: string) =>
+    draft.execute(request("run.commit", prepared, { lease, token: prepared.token }, id));
+  const protocol = { code: "renderer_protocol" };
+  try {
+    const cold = await draft.execute(request("reflect"));
+    const preparedErrors = {
+      enabled: 1, interface_version: 2, context_id: 0, width: -1, height: 0.5, format: "rgba8unorm-srgb",
+    };
+    for (const [field, value] of Object.entries(preparedErrors)) {
+      prepareFeedback = { ...descriptor, [field]: value };
+      await assert.rejects(prepare(cold, "bad-prepare"), protocol, field);
+      prepareFeedback = { ...descriptor, [field]: undefined };
+      await assert.rejects(prepare(cold, "incomplete-prepare"), protocol, field);
+    }
+    prepareFeedback = feedback("premature", 1);
+    await assert.rejects(prepare(cold, "premature-prepare"), protocol);
+    prepareFeedback = descriptor;
+    const prepared = await prepare(cold, "prepare-first");
+    assert.deepEqual(prepared.selfFeedback, descriptor);
+    loseReply = true;
+    const accepted = await commit(prepared, "first");
+    assert.deepEqual(accepted.selfFeedback, feedback("first", 1));
+    assert.equal(recoveries, 1);
+
+    const receiptErrors: Record<string, unknown> = {
+      enabled: false, interface_version: 2, context_id: 5, width: 700, height: 700,
+      format: "rgba8unorm", commit_id: "earlier", step: 2, input_step: -1,
+    };
+    for (const location of ["result", "scene", "activation"]) {
+      const errors = [...Object.entries(receiptErrors), ["self_feedback", undefined]];
+      for (const [field, value] of errors) {
+        const next = await prepare(accepted, "prepare-next");
+        editReceipt = receipt => {
+          const result = receipt.result as NativeObject;
+          const drawn = result.scene as NativeObject;
+          const owner = location === "result" ? result : location === "scene" ? drawn : drawn.draft_activation as NativeObject;
+          if (field === "self_feedback") delete owner.self_feedback;
+          else Object.assign(owner.self_feedback as NativeObject, { [String(field)]: value });
+        };
+        loseReply = location === "activation";
+        await assert.rejects(commit(next, "bad-next"), protocol, location + "." + field);
+        const reflected = await draft.execute(request("reflect"));
+        assert.deepEqual(reflected.selfFeedback, feedback("first", 1));
+        assert.equal(reflected.revision, accepted.revision);
+      }
+    }
+    loseReply = false;
+    for (const field of ["first_frame", "lease", "token", "source_digest", "control_digest", "commit_id"]) {
+      const next = await prepare(accepted, "prepare-identity");
+      editReceipt = receipt => {
+        const result = receipt.result as NativeObject;
+        const drawn = result.scene as NativeObject;
+        (drawn.draft_activation as NativeObject)[field] = "other";
+      };
+      await assert.rejects(commit(next, "bad-identity"), protocol, field);
+    }
+
+    editReceipt = receipt => {
+      const result = receipt.result as NativeObject;
+      (result.self_feedback as NativeObject).input_step = 99;
+    };
+    await assert.rejects(draft.execute(request("slot.configure", accepted, slot)), protocol);
+    const before = await draft.execute(request("reflect"));
+    assert.deepEqual(before.slots, []);
+    assert.equal(before.revision, accepted.revision);
+    editReceipt = undefined;
+    loseReply = true;
+    const controlled = await draft.execute(request("slot.configure", accepted, slot));
+    loseReply = false;
+    assert.deepEqual(controlled.selfFeedback, feedback("first", 4));
+
+    const sample = (sequence: number) => draft.execute(request("sample", controlled, {
+      lease, sequence, slot: slot.id, value: 0.5,
+    }, "sample-" + sequence));
+    editReceipt = receipt => {
+      const result = receipt.result as NativeObject;
+      (result.scene as NativeObject).draft_sample_sequence = 44;
+    };
+    await assert.rejects(sample(1), protocol);
+    editReceipt = undefined;
+    await delay(20);
+    let beforeRecoveries = recoveries;
+    loseReply = true;
+    const sampled = await sample(2);
+    loseReply = false;
+    assert.equal(scene.draft_sample_sequence, 2);
+    assert.equal(recoveries - beforeRecoveries, 1);
+    assert.equal((sampled.receipt as NativeObject).id, "sample-2");
+    assert.deepEqual(await draft.recoverMutation("sample-2"), sampled);
+    assert.equal(mutations.filter(id => id === "sample-2").length, 1);
+    assert.deepEqual(sampled.selfFeedback, feedback("first", 7));
+
+    const fixed = { name: "gain", component: 0, mode: "fixed", value: 0.25 };
+    const mapped = { name: "gain", component: 0, mode: "range", slot: slot.id, low: 0, high: 0.5 };
+    for (const edit of ["lease", "stale sequence", "missing sequence"]) {
+      for (const [recover, binding] of [[false, fixed], [true, mapped]] as const) {
+        loseReply = recover;
+        editReceipt = receipt => {
+          const result = receipt.result as NativeObject;
+          const drawn = result.scene as NativeObject;
+          if (edit === "lease") result.lease = "other";
+          else if (edit === "missing sequence") delete drawn.draft_sample_sequence;
+          else drawn.draft_sample_sequence = 1;
+        };
+        const beforeRecoveries = recoveries;
+        await assert.rejects(draft.execute(request("uniform.set", sampled, binding)), protocol, edit);
+        assert.equal(recoveries - beforeRecoveries, recover ? 1 : 0);
+        const retained = await draft.execute(request("reflect"));
+        assert.equal(retained.revision, sampled.revision);
+        assert.deepEqual(retained.selfFeedback, sampled.selfFeedback);
+        assert.deepEqual(retained.samples, sampled.samples);
+      }
+    }
+    editReceipt = undefined;
+    loseReply = false;
+    await draft.execute(request("uniform.set", sampled, fixed));
+    scene = { ...scene, self_feedback: feedback("first", 12) };
+    const live = await draft.execute(request("reflect"));
+    assert.deepEqual(live.selfFeedback, feedback("first", 12));
+    await delay(20);
+    recoveryPending = true;
+    loseReply = true;
+    beforeRecoveries = recoveries;
+    await assert.rejects(draft.execute(request("sample", live, {
+      lease, sequence: 3, slot: slot.id, value: 0.25,
+    }, "pending-sample")), { code: "renderer_uncertain" });
+    assert.equal(scene.draft_sample_sequence, 3);
+    await assert.rejects(draft.execute(request("uniform.set", live, fixed, "fenced-control")),
+      { code: "prior_draw_unconfirmed" });
+    assert.ok(!mutations.includes("fenced-control"));
+    assert.equal(recoveries - beforeRecoveries, 2);
+    recoveryPending = false;
+    loseReply = false;
+    const unfenced = await draft.execute(request("uniform.set", live, fixed, "unfenced-control"));
+    assert.deepEqual(unfenced.selfFeedback, feedback("first", 18));
+    assert.equal(((await draft.recoverMutation("pending-sample"))?.receipt as NativeObject).id, "pending-sample");
+    assert.equal(mutations.filter(id => id === "pending-sample").length, 1);
+    const repeated = await prepare(unfenced, "prepare-repeat");
+    const drawn = await commit(repeated, "repeat");
+    assert.deepEqual(drawn.selfFeedback, feedback("repeat", 1));
+    assert.deepEqual((await draft.execute(request("slot.configure", drawn, slot))).selfFeedback, feedback("repeat", 4));
+    scene = { ...scene, draft_device_lost: true };
+    const lost = await draft.execute(request("reflect"));
+    assert.equal(lost.needsRestore, true);
+    assert.equal(lost.selfFeedback, undefined);
+  } finally {
+    await draft.reset();
+  }
+});
+
 for (const selected of ["webgpu", "opengl"] as const) {
   test(`Linux host correlates negotiated ${selected} prepare, commit, and activation`, async t => {
     const draft = new Draft(target, "/unused");

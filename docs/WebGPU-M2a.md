@@ -42,8 +42,43 @@ VOSC uses a fragment-visible layout with a 16-byte buffer. The framebuffer
 resolution in pixels starts at byte 0. Elapsed preview time in seconds
 starts at byte 8. The final four bytes are padding. WGSL previews use one
 fragment pass. Add an optional second block for
-[Inspector and OSC controls](WebGPU-M2b.md#edit-webgpu-controls). Textures and
-feedback are outside this profile.
+[Inspector and OSC controls](WebGPU-M2b.md#edit-webgpu-controls).
+
+### Read the previous frame
+
+In a native WGSL Editor preview, declare one optional
+`texture_2d<f32>` at group 0 binding 2. Read it with `textureLoad` at mip 0
+using integer framebuffer pixels from the top left. The texture dimensions
+match the preview framebuffer. Its format is linear BGRA8Unorm or
+RGBA8Unorm, with normalized RGBA values in the shader. The preview supplies
+only this history texture at binding 2.
+
+```wgsl
+@group(0) @binding(2) var previous: texture_2d<f32>;
+
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let old = textureLoad(previous, vec2i(position.xy), 0);
+    return vec4f(fract(old.rgb + vec3f(0.03, 0.02, 0.01)), 1.0);
+}
+```
+
+Each successful **Run** or **Restore preview** starts from transparent black,
+even with unchanged source in the same renderer. Each accepted frame reads
+its activation's previous completed image and writes to a separate image.
+Inspector and OSC updates apply to the next accepted frame. Capture and
+re-presentation leave the history step unchanged. A candidate that fails
+before presentation retains the accepted pipeline, image and history.
+When the renderer detects an error after entering presentation, the Host
+reports state loss and a fresh preview is required.
+
+The installed renderer advertises `draft_wgsl_self_feedback` when built with
+Dawn. Prepare receipts include a `self_feedback` descriptor with the interface
+version, WebGPU context, framebuffer dimensions and format. Draw receipts
+associate the activation's commit ID with `input_step` and `step`. The first
+accepted frame records input step 0 and output step 1. Frame acceptance
+requires completed GPU image work and a presentation request without an
+observable error. This measures renderer acceptance and native image
+contents. Compositor delivery is outside the renderer acknowledgement.
 
 ## Verify the packaged renderer
 
@@ -89,3 +124,11 @@ command in `VOSC_PROFILE_MAKE`. On macOS, pass
 `'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) VOSC_RECOVERY_TESTING=1'` to the
 Xcode build. The injection fails the first-frame path before displaying the
 candidate. The verifier checks that the previous revision can still present.
+
+For the self-feedback witness, the private recovery build can hold automatic
+feedback advancement with `VOSC_DRAFT_WEBGPU_TEST_HOLD=1` and a fixed
+`VOSC_DRAFT_WEBGPU_TEST_TIME`. The harness draws explicit steps through the
+native preview renderer and ties PNGs to the requested revision, activation
+and history step. The late test fault occurs after the candidate surface copy
+completes and before presentation. Its trace records a retained-image copy
+and presentation without running the retained shader again.
