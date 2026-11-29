@@ -16,9 +16,10 @@ const options = parseArgs({ options: {
   output: { type: "string" },
   electron: { type: "string" },
   editor: { type: "string" },
+  conversion: { type: "boolean" },
 } }).values;
 if (!options.host || !options.output) {
-  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <linux launcher or test host app executable> --output <new evidence directory>");
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion]");
 }
 
 const exec = promisify(execFile);
@@ -32,6 +33,7 @@ const expectedBackend = linux ? "Vulkan" : "Metal";
 const records = { backend: expectedBackend, previews: [], draws: {}, failures: {} };
 const profile = resolve(output, "editor-profile");
 const dialogFile = resolve(output, "dialog.json");
+const dialogLog = resolve(output, "dialogs.jsonl");
 const childLog = resolve(output, "editor.log");
 const hostLog = resolve(output, "host.log");
 const testTime = "0.25";
@@ -219,17 +221,29 @@ async function startEditor() {
   const port = await availablePort();
   const shim = resolve(output, "editor-dialogs.cjs");
   // Drive the actual Editor app, including its real CodeMirror, preload, IPC, and
-  // HostClient. Only platform file pickers receive fixture paths instead of clicks.
+  // HostClient. Native dialogs receive scripted responses.
   await writeFile(shim, [
     'const { dialog } = require("electron");',
-    'const { readFileSync } = require("node:fs");',
+    'const { appendFileSync, readFileSync } = require("node:fs");',
     'const file = ' + JSON.stringify(dialogFile) + ';',
-    'const path = () => JSON.parse(readFileSync(file, "utf8")).path;',
-    'dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path()] });',
-    'dialog.showSaveDialog = async () => ({ canceled: false, filePath: path() });',
+    'const log = ' + JSON.stringify(dialogLog) + ';',
+    'const settings = () => JSON.parse(readFileSync(file, "utf8"));',
+    'const record = event => appendFileSync(log, JSON.stringify(event) + "\\n");',
+    'dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [settings().path] });',
+    'dialog.showSaveDialog = async () => {',
+    '  const { path, cancelSave = false } = settings();',
+    '  record({ picker: true, canceled: cancelSave });',
+    '  return { canceled: cancelSave, filePath: cancelSave ? undefined : path };',
+    '};',
     'const showMessageBox = dialog.showMessageBox.bind(dialog);',
-    'dialog.showMessageBox = async (window, options) => options.message === "Save changes to this draft?"',
-    '  ? { response: 1 } : showMessageBox(window, options);',
+    'dialog.showMessageBox = async (window, options) => {',
+    '  if (options.message !== "Save changes to this draft?") return showMessageBox(window, options);',
+    '  const { buttons } = options;',
+    '  const choice = buttons.includes("Discard") ? "Discard" : settings().choice ?? "Cancel";',
+    '  record({ buttons, choice });',
+    '  const response = buttons.indexOf(choice);',
+    '  return { response: response >= 0 ? response : options.cancelId };',
+    '};',
     'require(' + JSON.stringify(resolve(editorApp, "main.cjs")) + ');',
   ].join("\n"));
   const flags = ["--user-data-dir=" + profile, "--remote-debugging-address=127.0.0.1",
@@ -375,9 +389,11 @@ async function capture(label, native, view, expected, { receipt = view.drawnRece
   pngPixels.forEach((rgba, i) => closePixel(rgba, expectedPixels[i], label + " PNG"));
   records.draws[label] = {
     receipt, sequence: result.sample_sequence, revision: result.revision, capturedFrame: result.frame,
+    width: result.width, height: result.height,
     values: view.reflected.uniforms, samples: view.reflected.samples, expectedPixels, pngPixels, png: label + ".png",
     pngSha256: createHash("sha256").update(png).digest("hex"),
   };
+  return records.draws[label];
 }
 
 async function after(editor, label, predicate) {
@@ -496,11 +512,16 @@ async function sample(editor, fixture, amplitude, value) {
 }
 
 async function save(editor, path) {
+  const { id, source, acceptedArtifact } = (await editor.view()).document;
   await writeFile(dialogFile, JSON.stringify({ path }));
   await editor.click("Save draft…");
   return until("saved draft " + path, async () => {
     const document = JSON.parse(await readFile(path, "utf8"));
-    return (await editor.view()).document?.dirty === false ? document : null;
+    const current = (await editor.view()).document;
+    if (current?.id !== id || current.dirty || document.id !== id || document.source.digest !== source.digest) return null;
+    if (!acceptedArtifact) return document.accepted === null ? document : null;
+    return current.acceptedArtifact?.saved && document.accepted?.id === acceptedArtifact.id &&
+      document.accepted.project.source.digest === acceptedArtifact.sourceDigest ? document : null;
   });
 }
 
@@ -726,6 +747,285 @@ async function vectorProof(editor, native) {
   await capture("wgsl-no-control-block", native, noControls, scalar(0.63));
 }
 
+const sha256 = input => createHash("sha256").update(input).digest("hex");
+
+async function generatedPanel(editor) {
+  return editor.evaluate("(() => { const code = document.querySelector('dialog[open] .generated-source code');" +
+    " if (!code) return null; const dialog = code.closest('dialog');" +
+    " return { source: code.textContent, title: dialog.querySelector('h2').textContent, body: dialog.textContent }; })()");
+}
+
+async function inspectGenerated(editor, generated, patchDigest, label) {
+  await editor.click("Generated GLSL");
+  const panel = await until("Generated GLSL dialog", () => generatedPanel(editor));
+  assert.equal(panel.source, generated.source);
+  assert.ok(panel.source.endsWith("\n"), "Generated GLSL includes the final newline");
+  assert.ok(panel.title.includes(label), panel.title);
+  assert.ok(panel.body.includes("Hydra patch SHA-256 " + patchDigest), panel.body);
+  assert.ok(panel.body.includes("GLSL SHA-256 " + generated.digest), panel.body);
+  assert.equal(sha256(panel.source), generated.digest);
+  return panel;
+}
+
+async function closeGenerated(editor) {
+  await until("close Generated GLSL", () => editor.evaluate(
+    "(() => { const close = document.querySelector('dialog[open] button[aria-label^=\"Close Generated GLSL\"]');" +
+    " if (!close) return false; close.click(); return true; })()"));
+  await until("Generated GLSL dialog closed", async () => !await generatedPanel(editor));
+}
+
+async function dialogEvents() {
+  const contents = await readFile(dialogLog, "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  return contents.trimEnd().split("\n").filter(Boolean).map(line => JSON.parse(line));
+}
+
+async function openAsGlsl(editor, settings = {}, expectedDialogs = []) {
+  const before = await editor.view();
+  const eventCount = (await dialogEvents()).length;
+  await writeFile(dialogFile, JSON.stringify(settings));
+  await editor.click("Open as GLSL draft", "dialog[open] button");
+  let result;
+  if (settings.choice === "Cancel" || settings.cancelSave) {
+    await until("conversion cancelled", async () =>
+      (await dialogEvents()).length >= eventCount + expectedDialogs.length &&
+      await editor.evaluate("Array.from(document.querySelectorAll('dialog[open] button')).some(button =>" +
+        " button.textContent.trim() === 'Open as GLSL draft' && !button.disabled)"));
+    result = await editor.view();
+    assert.deepEqual(result.document, before.document);
+    assert.equal(result.drawnReceipt?.id, before.drawnReceipt?.id);
+  } else {
+    result = await after(editor, "converted GLSL draft", view =>
+      view.document?.id !== before.document.id && view.document?.language === "glsl");
+    await until("focus the new GLSL editor", () => editor.evaluate(
+      "!document.querySelector('dialog[open]') && document.activeElement?.matches('.cm-content')"));
+    assert.equal(result.document.dirty, true);
+    assert.equal(result.document.acceptedArtifact, null);
+    assert.equal(result.document.destination, null);
+    assert.equal(result.drawnReceipt, null);
+    assert.equal(result.previewReady, false);
+    assert.equal(result.run.manualReady, false);
+    assert.equal(result.run.attempt, null);
+    assert.equal(result.samplePort, null);
+    assert.equal(await editor.evaluate("document.querySelector('.auto-control')?.getAttribute('aria-pressed')"), "false");
+  }
+  assert.deepEqual((await dialogEvents()).slice(eventCount), expectedDialogs);
+  return result;
+}
+
+async function drawing(native) {
+  const { result: scene, error } = await rpc(native.socket, "get_scene");
+  assert.ok(scene, JSON.stringify(error));
+  const { result: status } = await rpc(native.socket, "draft_m1_status");
+  assert.equal(status.pid, native.pid);
+  assert.equal(status.webgpu_context, native.webgpu_context);
+  assert.match(status.backend, new RegExp(expectedBackend, "i"));
+  assert.equal(status.webgpu_visible, true);
+  return { revision: scene.rendered_revision, activation: scene.draft_activation, frame: scene.frame,
+    pid: native.pid, socket: native.socket, context: native.webgpu_context };
+}
+
+async function retainedDrawing(label, native, prior) {
+  const current = await until("advancing native frames " + label, async () => {
+    const state = await drawing(native);
+    assert.equal(state.revision, prior.revision);
+    assert.deepEqual(state.activation, prior.activation);
+    const { result, error } = await rpc(native.socket, "draft_webgpu_test_frame", { revision: state.revision });
+    assert.ok(result, JSON.stringify(error));
+    return result.frame > prior.frame ? { ...state, frame: result.frame } : null;
+  });
+  records.conversion.continuity[label] = current;
+  return current;
+}
+
+function assertConvertedFile(saved, generated, patchDigest) {
+  assert.equal(saved.language, "glsl");
+  assert.equal(saved.source.digest, generated.digest);
+  assert.deepEqual(Buffer.from(saved.source.base64, "base64"), Buffer.from(generated.source, "utf8"));
+  assert.ok(saved.source.origin.includes(patchDigest));
+  assert.deepEqual(saved.source.provenance, {
+    provider: "hydra", originalDigest: patchDigest, convertedDigest: generated.digest,
+  });
+  assert.deepEqual(saved.controls, { slots: [], bindings: [], signatures: [] });
+  assert.equal(saved.destination, null);
+  assert.equal(saved.accepted, null);
+}
+
+async function conversionProof(editor, host) {
+  const fixture = { ...fixtures[2], path: resolve(output, "hydra-source.vosc-draft"), low: 0.37, high: 0.84 };
+  const failedDraft = { language: "glsl", path: resolve(output, "glsl-from-attempt.vosc-draft") };
+  const acceptedPath = resolve(output, "glsl-from-accepted.vosc-draft");
+  const noEmission = "const =\n";
+  const sourceB = fixture.source.replace('param("mix", 0.37)', 'param("mix", 0.61)');
+  const sourceC = fixture.source.replace('param("mix", 0.37)', 'param("mix", 0.52)');
+  const [digestA, digestB, digestC] = [fixture.source, sourceB, sourceC].map(sha256);
+  assert.equal(new Set([digestA, digestB, digestC]).size, 3);
+  records.conversion = { patches: { A: digestA, B: digestB, C: digestC }, continuity: {} };
+  const prompt = choice => ({ buttons: ["Save", "Cancel"], choice });
+  const noGeneratedButton = () => editor.evaluate(
+    "!Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === 'Generated GLSL')");
+
+  log("Hydra conversion availability and retained native draw");
+  await newDraft(editor, { ...fixture, source: noEmission });
+  assert.ok(await noGeneratedButton());
+  const first = await run(editor, "failed");
+  assert.equal(first.run.attempt.generated, undefined);
+  assert.equal(first.document.acceptedArtifact, null);
+  assert.ok(await noGeneratedButton());
+  await editor.edit(fixture.source);
+  await run(editor);
+  const native = await connectNative(host, editor);
+  fixture.slot = await map(editor, controlName, 0, "Hydra source mix", fixture.low, fixture.high);
+  const prior = await sample(editor, fixture, 0, fixture.low);
+  const drawnA = await capture("hydra-A", native, prior, scalar(fixture.low));
+  const generatedA = prior.document.acceptedArtifact.generated;
+  const previousDrawing = await drawing(native);
+  assert.equal(previousDrawing.activation.source_digest, generatedA.digest);
+  records.conversion.continuity.beforeConversion = previousDrawing;
+
+  await editor.edit(noEmission);
+  const beforeEmission = await run(editor, "failed");
+  assert.equal(beforeEmission.run.attempt.generated, undefined);
+  await inspectGenerated(editor, generatedA, digestA, "Accepted");
+  await closeGenerated(editor);
+  await editor.edit(sourceB);
+  const rejection = await rpc(native.socket, "draft_webgpu_test_reject_next");
+  assert.ok(rejection.ok, JSON.stringify(rejection.error));
+  const failed = await run(editor, "failed");
+  assert.match(failed.run.message, /Injected WebGPU first-frame failure/);
+  assert.equal(failed.drawnReceipt.id, prior.drawnReceipt.id);
+  assert.equal(failed.document.acceptedArtifact.id, prior.document.acceptedArtifact.id);
+  const generatedB = failed.run.attempt.generated;
+  assert.notEqual(generatedB.digest, generatedA.digest);
+  records.failures.hydraConversion = failed.run;
+
+  log("Convert the failed Run snapshot, with Save and both cancellation paths");
+  await editor.edit(sourceC);
+  const panelB = await inspectGenerated(editor, generatedB, digestB, "Run " + failed.run.attempt.runSequence);
+  await openAsGlsl(editor, { choice: "Cancel" }, [prompt("Cancel")]);
+  assert.deepEqual(await generatedPanel(editor), panelB);
+  let retained = await retainedDrawing("cancel prompt", native, previousDrawing);
+  await openAsGlsl(editor, { choice: "Save", cancelSave: true }, [prompt("Save"), { picker: true, canceled: true }]);
+  assert.deepEqual(await generatedPanel(editor), panelB);
+  retained = await retainedDrawing("cancel picker", native, retained);
+  const openedB = await openAsGlsl(editor, { choice: "Save", path: fixture.path },
+    [prompt("Save"), { picker: true, canceled: false }]);
+  assert.equal(openedB.document.source.text, panelB.source);
+  assert.equal(openedB.document.source.digest, generatedB.digest);
+  fixture.saved = JSON.parse(await readFile(fixture.path, "utf8"));
+  assert.equal(fixture.saved.id, prior.document.id);
+  assert.equal(fixture.saved.source.digest, digestC);
+  assert.equal(fixture.saved.accepted.id, prior.document.acceptedArtifact.id);
+  assert.equal(fixture.saved.accepted.hydra.patch.digest, digestA);
+  assert.equal(fixture.saved.accepted.project.source.digest, generatedA.digest);
+  for (const controls of [fixture.saved.controls, fixture.saved.accepted.project]) {
+    assert.deepEqual(controls.slots, prior.project.slots);
+    assert.deepEqual(controls.bindings, prior.project.bindings);
+    assert.deepEqual(controls.bindings[0].binding, {
+      mode: "range", slot: fixture.slot, low: fixture.low, high: fixture.high,
+    });
+  }
+  retained = await retainedDrawing("opened failed output", native, retained);
+  const untouchedB = await save(editor, failedDraft.path);
+  assertConvertedFile(untouchedB, { source: panelB.source, digest: generatedB.digest }, digestB);
+
+  const declaration = new RegExp("uniform float " + controlName + " = [^;]+;");
+  assert.match(panelB.source, declaration);
+  const editedSource = panelB.source.replace(declaration, "uniform float " + controlName + " = 0.76;");
+  const editedDigest = sha256(editedSource);
+  assert.notEqual(editedDigest, generatedB.digest);
+  await editor.edit(editedSource);
+  failedDraft.saved = await save(editor, failedDraft.path);
+  const reopenedB = await openDraft(editor, failedDraft);
+  assert.equal(reopenedB.document.id, openedB.document.id);
+  assert.equal(reopenedB.document.acceptedArtifact, null);
+  assert.equal(failedDraft.saved.source.digest, editedDigest);
+  assert.deepEqual(failedDraft.saved.source.provenance, untouchedB.source.provenance);
+  retained = await retainedDrawing("saved and reopened failed output", native, retained);
+  const editedDraw = await run(editor);
+  assert.equal(editedDraw.reflected.sourceDigest, editedDigest);
+  assert.ok(editedDraw.drawnReceipt.revision > retained.revision);
+  assert.notEqual(editedDraw.reflected.commitID, retained.activation.commit_id);
+  await capture("converted-B-edited", native, editedDraw, scalar(0.76));
+  failedDraft.saved = await save(editor, failedDraft.path);
+  assert.equal(failedDraft.saved.source.digest, editedDigest);
+  assert.equal(failedDraft.saved.accepted.project.source.digest, editedDigest);
+  assert.deepEqual(failedDraft.saved.source.provenance, untouchedB.source.provenance);
+  assert.deepEqual(failedDraft.saved.controls, { slots: [], bindings: [], signatures: [] });
+
+  const reopenedHydra = await openDraft(editor, fixture);
+  assert.equal(reopenedHydra.document.source.digest, digestC);
+  assert.equal(reopenedHydra.document.acceptedArtifact.id, fixture.saved.accepted.id);
+  assert.deepEqual(reopenedHydra.project.slots, prior.project.slots);
+  assert.deepEqual(reopenedHydra.project.bindings, prior.project.bindings);
+  assert.deepEqual(JSON.parse(await readFile(fixture.path, "utf8")), fixture.saved);
+  const reopenedEdited = await openDraft(editor, failedDraft);
+  assert.equal(reopenedEdited.document.id, openedB.document.id);
+  assert.equal(reopenedEdited.document.source.digest, editedDigest);
+  assert.equal(reopenedEdited.document.acceptedArtifact.id, failedDraft.saved.accepted.id);
+  assert.equal(reopenedEdited.document.acceptedArtifact.sourceDigest, editedDigest);
+
+  log("Convert the exact accepted GLSL and compare the new draw with Hydra");
+  const fromDisk = await openDraft(editor, fixture);
+  assert.equal(fromDisk.run.phase, "idle");
+  assert.equal(fromDisk.document.source.digest, digestC);
+  const panelA = await inspectGenerated(editor, generatedA, digestA, "Accepted");
+  assert.deepEqual(Buffer.from(panelA.source, "utf8"), Buffer.from(fixture.saved.accepted.project.source.base64, "base64"));
+  const beforeA = await drawing(native);
+  const openedA = await openAsGlsl(editor);
+  assert.equal(openedA.document.source.digest, generatedA.digest);
+  assert.equal(openedA.document.source.text, panelA.source);
+  assertConvertedFile(await save(editor, acceptedPath), { source: panelA.source, digest: generatedA.digest }, digestA);
+  const retainedA = await retainedDrawing("saved accepted output", native, beforeA);
+  const convertedDraw = await run(editor);
+  assert.equal(convertedDraw.reflected.sourceDigest, generatedA.digest);
+  assert.ok(convertedDraw.drawnReceipt.revision > retainedA.revision);
+  assert.ok(valueIs(convertedDraw, controlName, 0, fixture.low));
+  const drawnConversion = await capture("converted-A-untouched", native, convertedDraw, scalar(fixture.low));
+  assert.deepEqual([drawnConversion.width, drawnConversion.height], [drawnA.width, drawnA.height]);
+  drawnConversion.pngPixels.forEach((pixel, i) => closePixel(pixel, drawnA.pngPixels[i], "Hydra and converted GLSL"));
+  assert.deepEqual(JSON.parse(await readFile(fixture.path, "utf8")), fixture.saved);
+
+  log("Protect a first failed Run and an unsaved accepted artifact");
+  const previousId = (await editor.view()).document.id;
+  await editor.click("New");
+  await editor.click("Hydra patch");
+  const template = await after(editor, "new Hydra template", view =>
+    view.document?.id !== previousId && view.document?.language === "hydra-js");
+  const rejectFirst = await rpc(native.socket, "draft_webgpu_test_reject_next");
+  assert.ok(rejectFirst.ok, JSON.stringify(rejectFirst.error));
+  const firstGeneratedFailure = await run(editor, "failed");
+  assert.match(firstGeneratedFailure.run.message, /Injected WebGPU first-frame failure/);
+  assert.equal(firstGeneratedFailure.document.dirty, false);
+  assert.equal(firstGeneratedFailure.document.acceptedArtifact, null);
+  await inspectGenerated(editor, firstGeneratedFailure.run.attempt.generated, template.document.source.digest, "Run ");
+  await openAsGlsl(editor, { choice: "Cancel" }, [prompt("Cancel")]);
+  await closeGenerated(editor);
+  await run(editor);
+  const templatePath = resolve(output, "hydra-template.vosc-draft");
+  const templateSaved = await save(editor, templatePath);
+  const acceptedOnly = await run(editor);
+  assert.equal(acceptedOnly.document.dirty, false);
+  assert.equal(acceptedOnly.document.acceptedArtifact.saved, false);
+  assert.notEqual(acceptedOnly.document.acceptedArtifact.id, templateSaved.accepted.id);
+  await inspectGenerated(editor, acceptedOnly.run.attempt.generated, template.document.source.digest, "Run ");
+  await openAsGlsl(editor, { choice: "Cancel" }, [prompt("Cancel")]);
+  await closeGenerated(editor);
+
+  log("Save an edited source to its known path before converting");
+  const knownSource = template.document.source.text + "// Save to known path\n";
+  await editor.edit(knownSource);
+  await inspectGenerated(editor, acceptedOnly.run.attempt.generated, template.document.source.digest, "Run ");
+  await openAsGlsl(editor, { choice: "Save" }, [prompt("Save")]);
+  const knownFile = JSON.parse(await readFile(templatePath, "utf8"));
+  assert.equal(knownFile.source.digest, sha256(knownSource));
+  assert.equal(knownFile.accepted.id, acceptedOnly.document.acceptedArtifact.id);
+  assert.equal(knownFile.accepted.hydra.patch.digest, template.document.source.digest);
+  records.conversion.generated = { A: generatedA.digest, B: generatedB.digest, editedB: editedDigest };
+}
+
 async function main() {
   await mkdir(output, { mode: 0o700 });
   const host = await startHost();
@@ -733,6 +1033,11 @@ async function main() {
   try {
     editor = await startEditor();
     await pair(editor, host);
+    if (options.conversion) {
+      await conversionProof(editor, host);
+      log("PASS " + expectedBackend + " paired Editor Hydra to GLSL (" + Object.keys(records.draws).length + " captured draws)");
+      return;
+    }
     await scalarProof(editor, host);
     await editor.close();
     editor = null;

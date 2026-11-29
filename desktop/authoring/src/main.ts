@@ -128,21 +128,23 @@ async function saveDocument(saveAs: boolean, capture = workspace.captureSave()):
   }
 }
 
-async function mayReplace() {
+async function mayReplace(preserveDraft = false) {
   if (!window) return false;
-  if (!workspace.needsSave()) return true;
+  if (!workspace.needsSave() && (!preserveDraft || workspace.destinationForSave().path)) return true;
   const { generation, editSequence } = workspace.documentContext();
+  const buttons = preserveDraft ? ["Save", "Cancel"] : ["Save", "Discard", "Cancel"];
+  const cancelId = buttons.length - 1;
   const { response } = await dialog.showMessageBox(window, {
     type: "question", message: "Save changes to this draft?",
-    buttons: ["Save", "Discard", "Cancel"], defaultId: 0, cancelId: 2,
+    buttons, defaultId: 0, cancelId,
   });
-  if (response === 2) return false;
+  if (response === cancelId) return false;
   checkGeneration(generation);
-  if (response === 0) return await saveDocument(false) !== null && !workspace.needsSave();
-  if (workspace.documentContext().editSequence !== editSequence) {
+  const save = response === 0;
+  if ((preserveDraft || !save) && workspace.documentContext().editSequence !== editSequence) {
     throw new HostError("stale_document", "The draft changed during the prompt. Try again.");
   }
-  return true;
+  return !save || (await saveDocument(false) !== null && !workspace.needsSave());
 }
 
 function installMenu() {
@@ -244,6 +246,8 @@ function installDraftHandlers() {
     if (!isDraftLanguage(language)) throw new HostError("invalid_request", "Choose a draft language.");
     return await mayReplace() ? workspace.create(language) : workspace.view();
   }));
+  handle("draft:open-generated", selection => navigate(() =>
+    workspace.openGeneratedDraft(selection, () => mayReplace(true))));
   handle("draft:open", () => navigate(async () => {
     if (!window) return workspace.view();
     const generation = workspace.documentContext().generation;

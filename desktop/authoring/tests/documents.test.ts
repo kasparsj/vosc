@@ -83,6 +83,63 @@ test("untouched and undone source preserves original line endings and provenance
   }
 });
 
+test("opening saved legacy Hydra output offline preserves its raw bytes and patch provenance", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vosc-generated-glsl-"));
+  const workspace = new Workspace(offline as unknown as HostClient);
+  try {
+    const fixture = parseDocument(JSON.parse(await readFile("tests/fixtures/hydra/legacy-m4.vosc-draft", "utf8")));
+    const artifact = fixture.accepted!;
+    const patch = artifact.hydra!;
+    const fragment = Buffer.from(artifact.project.source.base64, "base64").toString("utf8").replace(/\r?\n/g, "\r\n");
+    const generated = sourceWithText(artifact.project.source, fragment);
+    const working = sourceWithText(fixture.source, "osc().out();\n");
+    const hydra = { ...fixture, source: working, accepted: { ...artifact,
+      project: { ...artifact.project, source: generated }, hydra: { ...patch, generatedDigest: generated.digest } } };
+    const input = join(root, "Hydra.vosc-draft");
+    const output = join(root, "GLSL.vosc-draft");
+    const hydraFile = JSON.stringify(hydra);
+    await writeFile(input, hydraFile);
+    const opened = await workspace.open(input);
+    const displayed = opened.document!.acceptedArtifact!.generated!;
+    assert.equal(opened.run.attempt, null);
+    assert.equal(opened.document!.source.digest, working.digest);
+    assert.notEqual(working.digest, patch.patch.digest);
+    assert.equal(displayed.source, fragment);
+    assert.equal(displayed.selection.kind, "accepted");
+    assert.equal(displayed.selection.patchDigest, patch.patch.digest);
+
+    const converted = await workspace.openGeneratedDraft(displayed.selection, async () => true);
+    const draft = converted.document!;
+    assert.equal(draft.language, "glsl");
+    assert.notEqual(draft.id, opened.document!.id);
+    assert.equal(draft.source.digest, generated.digest);
+    assert(draft.source.origin.includes(patch.patch.digest));
+    assert.equal(draft.dirty, true);
+    assert.equal(workspace.needsSave(), true);
+    assert.equal(workspace.destinationForSave().path, null);
+    await workspace.save(output);
+    const saved = parseDocument(JSON.parse(await readFile(output, "utf8")));
+    assert.equal(saved.source.base64, generated.base64);
+    assert.deepEqual(saved.source.provenance, { provider: "hydra",
+      originalDigest: patch.patch.digest, convertedDigest: displayed.digest });
+    assert.deepEqual(saved.controls, { slots: [], bindings: [], signatures: [] });
+
+    const reopened = (await workspace.open(output)).document!;
+    assert.equal(reopened.source.text, fragment.replace(/\r\n/g, "\n"));
+    assert.equal(reopened.source.digest, generated.digest);
+    const edited = edit(workspace, reopened, reopened.source.text + "\n// GLSL edit\n");
+    await workspace.save(output);
+    const savedEdit = parseDocument(JSON.parse(await readFile(output, "utf8")));
+    assert.notEqual(edited.source.digest, displayed.digest);
+    assert.equal(savedEdit.source.digest, edited.source.digest);
+    assert.equal(savedEdit.source.origin, saved.source.origin);
+    assert.deepEqual(savedEdit.source.provenance, saved.source.provenance);
+    assert.equal(await readFile(input, "utf8"), hydraFile);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("v1 opens as a historical artifact and remains unchanged through v2 Save As and export", async () => {
   const root = await mkdtemp(join(tmpdir(), "vosc-legacy-"));
   const workspace = new Workspace(offline as unknown as HostClient);

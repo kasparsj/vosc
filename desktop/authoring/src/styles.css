@@ -314,6 +314,8 @@ pre { max-height: 15rem; overflow: auto; padding: .85rem; background: var(--surf
   .run-command kbd { display: none; }
 }
 
+.generated-digest { overflow-wrap: anywhere; }
+
 .generated-source {
   max-block-size: 55vh;
   overflow: auto;
