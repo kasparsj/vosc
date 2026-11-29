@@ -194,6 +194,7 @@ private:
         ofJson conflicts = ofJson::array();
         std::optional<float> fixedTime;
         bool needsTranslation = false;
+        webgpu::GlslDraftProfile translationProfile = webgpu::GlslDraftProfile::Ordinary;
         bool wgslStarted = false;
         bool selfFeedback = false;
 #endif

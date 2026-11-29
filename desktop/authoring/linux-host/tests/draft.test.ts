@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Draft } from "../draft";
 import { NativeCleanupError, NativeRenderer, type NativeObject } from "../native-renderer";
@@ -475,12 +475,19 @@ test("Linux host forwards WGSL mappings, reflects WebGPU controls, and returns t
   }
 });
 
-test("Linux host confirms feedback across first draw, live frames, controls and recovered receipts", async t => {
+const translationProfile = "hydra-self-feedback-v1";
+const artifactDigest = "a".repeat(64);
+const compilerIdentity = "b".repeat(64);
+
+async function verifyFeedback(t: TestContext, translated: boolean) {
   const draft = new Draft(target, "/unused");
+  const sourceIntent = translated ? intent : wgslIntent;
+  const nativeArtifact = translated ? { artifact_digest: artifactDigest, compiler_identity: compilerIdentity } : {};
   const descriptor = { enabled: true, interface_version: 1, context_id: 4, width: 640, height: 480, format: "bgra8unorm" };
   const feedback = (commit_id: string, step: number) => ({ ...descriptor, commit_id, step, input_step: step - 1 });
   let scene: NativeObject = { revision: 7 };
   let prepareFeedback: unknown = descriptor;
+  let prepareFields: NativeObject = {};
   let editReceipt: ((receipt: NativeObject) => void) | undefined;
   let loseReply = false;
   let saved: NativeObject | undefined;
@@ -488,12 +495,20 @@ test("Linux host confirms feedback across first draw, live frames, controls and 
   let recoveryPending = false;
   const mutations: string[] = [];
   const native = {
-    running: true, supportsDraftWgsl: true, supportsDraftWebgpuAuto: true, stop: async () => {},
+    running: true, supportsDraftWgsl: true, supportsDraftWebgpuAuto: true, supportsDraftHydraSelfFeedback: true,
+    stop: async () => {},
     query: async () => scene,
     async mutate(method: string, params: NativeObject, id: string) {
       mutations.push(id);
       if (method === "draft_prepare") {
-        return { id, result: { token: id, bindings: {}, conflicts: [], backend: "webgpu", self_feedback: prepareFeedback } };
+        assert.equal(params.translation_profile, translated && id !== "ordinary-glsl" ? translationProfile : undefined);
+        if (id === "restore") {
+          assert.equal(params.backend, "webgpu");
+          assert.equal(params.artifact_digest, artifactDigest);
+          assert.equal(params.compiler_identity, compilerIdentity);
+        }
+        return { id, result: { token: id, bindings: {}, conflicts: [], backend: "webgpu",
+          self_feedback: prepareFeedback, ...nativeArtifact, ...prepareFields } };
       }
       const frame = Number(scene.frame ?? 100) + 1;
       const revision = Number(scene.revision) + (method === "draft_sample" ? 0 : 1);
@@ -501,7 +516,7 @@ test("Linux host confirms feedback across first draw, live frames, controls and 
       let next: NativeObject;
       if (method === "draft_commit") {
         const identity = { backend: "webgpu", first_frame: frame, lease, token: params.token,
-          source_digest: wgslIntent.sha256, control_digest: params.control_digest, commit_id: id };
+          source_digest: sourceIntent.sha256, control_digest: params.control_digest, commit_id: id, ...nativeArtifact };
         next = { backend: "webgpu", revision, rendered_revision: revision, frame, width: 640, height: 480,
           draft_sample_sequence: scene.draft_sample_sequence ?? 0,
           draft_controls: { gain: { gl_type: 0x1406, writable: true, rendered_value: [0.25] } },
@@ -533,14 +548,19 @@ test("Linux host confirms feedback across first draw, live frames, controls and 
       return saved;
     },
   };
-  t.mock.method(NativeRenderer, "start", async () => native as unknown as NativeRenderer);
+  const startup = t.mock.method(NativeRenderer, "start", async () => native as unknown as NativeRenderer);
+  const feedbackIntent = translated ?
+    { ...sourceIntent, slots: [], backend: "auto", translationProfile } :
+    { ...sourceIntent, slots: [], backend: "webgpu" };
   const prepare = (state: NativeObject, id: string) =>
-    draft.execute(request("run.prepare", state, { ...wgslIntent, slots: [], backend: "webgpu" }, id));
+    draft.execute(request("run.prepare", state, feedbackIntent, id));
   const commit = (prepared: NativeObject, id: string) =>
     draft.execute(request("run.commit", prepared, { lease, token: prepared.token }, id));
   const protocol = { code: "renderer_protocol" };
   try {
     const cold = await draft.execute(request("reflect"));
+    assert.equal(startup.mock.callCount(), 0);
+    assert.equal(cold.hydraSelfFeedback, true);
     const preparedErrors = {
       enabled: 1, interface_version: 2, context_id: 0, width: -1, height: 0.5, format: "rgba8unorm-srgb",
     };
@@ -553,6 +573,16 @@ test("Linux host confirms feedback across first draw, live frames, controls and 
     prepareFeedback = feedback("premature", 1);
     await assert.rejects(prepare(cold, "premature-prepare"), protocol);
     prepareFeedback = descriptor;
+    if (translated) {
+      await assert.rejects(draft.execute(request("run.prepare", cold, { ...intent, backend: "auto" }, "ordinary-glsl")), protocol);
+      for (const fields of [{ self_feedback: undefined }, { artifact_digest: undefined },
+        { compiler_identity: "malformed" }, { backend: "opengl", artifact_digest: undefined, compiler_identity: undefined },
+        { backend: "opengl", self_feedback: undefined }]) {
+        prepareFields = fields;
+        await assert.rejects(prepare(cold, "bad-translated-prepare"), protocol);
+      }
+      prepareFields = {};
+    }
     const prepared = await prepare(cold, "prepare-first");
     assert.deepEqual(prepared.selfFeedback, descriptor);
     loseReply = true;
@@ -677,6 +707,12 @@ test("Linux host confirms feedback across first draw, live frames, controls and 
     const drawn = await commit(repeated, "repeat");
     assert.deepEqual(drawn.selfFeedback, feedback("repeat", 1));
     assert.deepEqual((await draft.execute(request("slot.configure", drawn, slot))).selfFeedback, feedback("repeat", 4));
+    if (translated) {
+      const current = await draft.execute(request("reflect"));
+      const restore = await draft.execute(request("run.prepare", current,
+        { ...feedbackIntent, backend: "webgpu", artifactDigest, compilerIdentity }, "restore"));
+      assert.deepEqual((await commit(restore, "restored")).selfFeedback, feedback("restored", 1));
+    }
     scene = { ...scene, draft_device_lost: true };
     const lost = await draft.execute(request("reflect"));
     assert.equal(lost.needsRestore, true);
@@ -684,7 +720,10 @@ test("Linux host confirms feedback across first draw, live frames, controls and 
   } finally {
     await draft.reset();
   }
-});
+}
+
+test("Linux host confirms native WGSL feedback across draws, controls and recovery", t => verifyFeedback(t, false));
+test("Linux host confirms translated Hydra feedback across draws, controls, recovery and Restore", t => verifyFeedback(t, true));
 
 for (const selected of ["webgpu", "opengl"] as const) {
   test(`Linux host correlates negotiated ${selected} prepare, commit, and activation`, async t => {
@@ -757,11 +796,14 @@ for (const selected of ["webgpu", "opengl"] as const) {
   });
 }
 
-test("A new Linux host uses legacy GLSL on an older renderer and refuses unpinned fallback", async t => {
+test("A new Linux host uses legacy GLSL on an older renderer and refuses translated Hydra Restore", async t => {
   const draft = new Draft(target, "/unused");
-  const mutate = t.mock.fn(async (_method: string, params: NativeObject) => {
+  let legacyIdentity: NativeObject = {};
+  const mutate = t.mock.fn(async (method: string, params: NativeObject) => {
+    assert.equal(method, "draft_prepare");
     assert.equal(Object.hasOwn(params, "backend"), false);
-    return { result: { token: params.token, bindings: {}, conflicts: [] } };
+    assert.equal(Object.hasOwn(params, "translation_profile"), false);
+    return { result: { token: params.token, bindings: {}, conflicts: [], ...legacyIdentity } };
   });
   t.mock.method(NativeRenderer, "start", async () => ({
     running: true, supportsDraftWebgpuAuto: false, mutate, query: async () => ({ revision: 6, backend: "opengl" }),
@@ -771,11 +813,54 @@ test("A new Linux host uses legacy GLSL on an older renderer and refuses unpinne
     const cold = await draft.execute(request("health"));
     assert.equal(cold.webgpuAuto, true);
     await assert.rejects(draft.execute(request("run.prepare", cold, { ...intent, backend: "webgpu",
-      artifactDigest: "a".repeat(64), compilerIdentity: "b".repeat(64) }, "restore")), { code: "translation_unavailable" });
+      artifactDigest, compilerIdentity, translationProfile }, "restore")), { code: "translation_unavailable" });
     assert.equal(mutate.mock.callCount(), 0);
-    const result = await draft.execute(request("run.prepare", cold, { ...intent, backend: "auto" }, "auto"));
+    for (const [field, value] of [["artifact_digest", artifactDigest], ["compiler_identity", compilerIdentity]]) {
+      const token = "legacy-" + field;
+      legacyIdentity = { [field]: value };
+      await assert.rejects(draft.execute(request("run.prepare", cold, intent, token)), { code: "renderer_protocol" });
+      const prepares = mutate.mock.callCount();
+      await assert.rejects(draft.execute(request("run.commit", cold, { lease, token })), { code: "stale_candidate" });
+      assert.equal(mutate.mock.callCount(), prepares);
+    }
+    legacyIdentity = {};
+    const result = await draft.execute(request("run.prepare", cold, { ...intent, backend: "auto", translationProfile }, "auto"));
     assert.equal(result.backend, undefined);
-    assert.equal(mutate.mock.callCount(), 1);
+    assert.equal(mutate.mock.callCount(), 3);
+  } finally {
+    await draft.reset();
+  }
+});
+
+test("Linux host admits OpenGL auto fallback when Hydra translation tools are unavailable", async t => {
+  const draft = new Draft(target, "/unused");
+  const fallbackIntent = { ...intent, backend: "auto", translationProfile };
+  let toolsConfigured = false;
+  let activeBackend = "opengl";
+  const mutate = t.mock.fn(async (method: string, params: NativeObject) => {
+    if (method === "draft_cancel") return { result: {} };
+    assert.equal(method, "draft_prepare");
+    assert.equal(params.translation_profile, toolsConfigured ? translationProfile : undefined);
+    if (activeBackend === "webgpu") throw new WireError("backend_switch_required", "Close the WebGPU preview");
+    return { result: { token: params.token, bindings: {}, conflicts: [], backend: "opengl" } };
+  });
+  t.mock.method(NativeRenderer, "start", async () => ({
+    running: true, supportsDraftWebgpuAuto: true,
+    get supportsDraftHydraSelfFeedback() { return toolsConfigured; },
+    mutate, query: async () => ({ revision: 6, backend: activeBackend }),
+    stop: async () => {},
+  } as unknown as NativeRenderer));
+  try {
+    const cold = await draft.execute(request("reflect"));
+    await assert.rejects(draft.execute(request("run.prepare", cold,
+      { ...fallbackIntent, backend: "webgpu", artifactDigest, compilerIdentity }, "restore")), { code: "translation_unavailable" });
+    assert.equal(mutate.mock.callCount(), 0);
+    assert.equal((await draft.execute(request("run.prepare", cold, fallbackIntent, "without-tools"))).backend, "opengl");
+    toolsConfigured = true;
+    assert.equal((await draft.execute(request("run.prepare", cold, fallbackIntent, "compiler-unavailable"))).backend, "opengl");
+    activeBackend = "webgpu";
+    await assert.rejects(draft.execute(request("run.prepare", cold, fallbackIntent, "retained-webgpu")),
+      { code: "backend_switch_required" });
   } finally {
     await draft.reset();
   }

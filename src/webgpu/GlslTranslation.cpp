@@ -45,6 +45,14 @@ constexpr std::size_t MaxControls = 128;
 constexpr std::size_t MaxDiagnostics = 16;
 constexpr auto GlslangVersion = "15.1.0";
 constexpr auto TintVersion = "e4775a0d00343d02d32daecd45e1eb683224214b";
+constexpr std::string_view HydraVersion = "#version 330\n";
+constexpr std::string_view HydraHistoryGuard =
+    "#ifndef VOSC_SELF_FEEDBACK\n"
+    "#error VOSC self-feedback requires a matching renderer\n"
+    "#endif\n";
+constexpr std::string_view HydraHistoryDeclaration = "uniform sampler2D u_vosc_previous;\n";
+constexpr std::string_view HydraHistorySampler = "u_vosc_previous";
+constexpr std::string_view HydraHistoryHelper = "voscPrevious";
 
 bool digit(char c) { return c >= '0' && c <= '9'; }
 bool letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
@@ -184,7 +192,8 @@ struct Edit {
 
 class Profile {
 public:
-    Profile(std::string_view source, const std::vector<Token>& tokens) : source(source), tokens(tokens) {}
+    Profile(std::string_view source, const std::vector<Token>& tokens, bool hydraSelfFeedback)
+        : source(source), tokens(tokens), hydraSelfFeedback(hydraSelfFeedback) {}
     GlslProfileResult run();
 
 private:
@@ -193,6 +202,7 @@ private:
     std::optional<GlslProfileResult> initializer(std::size_t& index, std::string_view type, GlslControl& field);
     std::string_view source;
     const std::vector<Token>& tokens;
+    bool hydraSelfFeedback;
     std::vector<Edit> edits;
     std::vector<GlslControl> controls;
     std::set<std::string_view> uniformNames;
@@ -277,7 +287,7 @@ std::optional<GlslProfileResult> Profile::uniform(std::size_t& index) {
             else if (name == "resolution" && type == "vec2") hasResolution = true;
             else return profileFailure(ProfileStatus::Unsupported, "Renderer uniforms require float time and vec2 resolution", line);
         } else {
-            if (rendererUniform(name))
+            if (rendererUniform(name) || (hydraSelfFeedback && name == HydraHistoryHelper))
                 return profileFailure(ProfileStatus::Unsupported, "Renderer uniform '" + std::string(name) + "' is outside the WebGPU profile", line);
             if (size == 0)
                 return profileFailure(ProfileStatus::Unsupported, "Uniform type '" + std::string(type) + "' is outside the WebGPU profile", line);
@@ -305,8 +315,15 @@ GlslProfileResult Profile::run() {
     int braces = 0;
     int parens = 0;
     std::string coord;
+    std::size_t historyReferences = 0;
     for (const auto& token : tokens) {
         if (letter(token.text.front())) identifiers.insert(token.text);
+        if (hydraSelfFeedback && (token.text == "u_vosc_current" || token.text == "u_vosc_callback"))
+            return profileFailure(ProfileStatus::Unsupported,
+                "Current outputs and callbacks are outside the WebGPU Hydra self-feedback profile", token.line);
+        if (hydraSelfFeedback && token.text == HydraHistorySampler && ++historyReferences > 2)
+            return profileFailure(ProfileStatus::Unsupported,
+                "Use the compiler's previous-frame helper for WebGPU Hydra self-feedback", token.line);
     }
     std::string prefix;
     for (int suffix = 0;; ++suffix) {
@@ -314,6 +331,8 @@ GlslProfileResult Profile::run() {
         const auto found = identifiers.lower_bound(prefix);
         if (found == identifiers.end() || !found->starts_with(prefix)) break;
     }
+    bool historyHelper = false;
+    bool historyRead = false;
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const auto& token = tokens[index];
         const auto kind = token.text;
@@ -349,6 +368,24 @@ GlslProfileResult Profile::run() {
             continue;
         }
         if (braces == 0 && parens == 0) {
+            if (hydraSelfFeedback && token.begin == HydraVersion.size() + HydraHistoryGuard.size()) {
+                // classifyGlsl checks the exact compiler-owned declaration before tokenization.
+                index += 3;
+                edits.push_back({token.begin, tokens[index].end, {}});
+                continue;
+            }
+            if (hydraSelfFeedback && at(index + 1) == HydraHistoryHelper) {
+                constexpr std::string_view helper[] = {"vec4", HydraHistoryHelper, "(", "vec2", "st", ")", "{",
+                    "return", "texture", "(", HydraHistorySampler, ",", "st", ")", ";", "}"};
+                if (historyHelper || main || std::size(helper) > tokens.size() - index ||
+                    !std::equal(std::begin(helper), std::end(helper), tokens.begin() + index,
+                        [](std::string_view expected, const Token& actual) { return expected == actual.text; }))
+                    return unsupported("Expected the compiler's canonical Hydra previous-frame helper");
+                historyHelper = true;
+                index += std::size(helper) - 1;
+                edits.push_back({token.begin, tokens[index].end, {}});
+                continue;
+            }
             if (kind == "struct" && !at(index + 1).empty() && at(index + 2) == "{")
                 structNames.insert(at(index + 1));
             if (kind == "layout") {
@@ -387,6 +424,12 @@ GlslProfileResult Profile::run() {
                 }
             }
         }
+        if (hydraSelfFeedback && kind == HydraHistoryHelper) {
+            if (!historyHelper || !main || braces != 1 || at(index + 1) != "(" ||
+                (index && at(index - 1) == "."))
+                return unsupported("Use the compiler's previous-frame helper in the Hydra output expression");
+            historyRead = true;
+        }
         if (kind == "gl_FragCoord") {
             if (at(index + 1) == "." && at(index + 2).empty()) return invalid("Expected a gl_FragCoord component");
             if (at(index + 1) != "." || (at(index + 2) != "xy" && at(index + 2) != "x" && at(index + 2) != "y"))
@@ -409,10 +452,15 @@ GlslProfileResult Profile::run() {
     if (!version) return profileFailure(ProfileStatus::Error, "Expected #version 330 at the start of the fragment shader", 1);
     if (!main) return profileFailure(ProfileStatus::Error, "Missing void main() fragment entry point");
     if (!output) return profileFailure(ProfileStatus::Error, "Missing out vec4 fragment output");
+    if (hydraSelfFeedback && (!historyHelper || !historyRead))
+        return profileFailure(ProfileStatus::Unsupported,
+            "WebGPU Hydra self-feedback requires the compiler's previous-frame helper and an output that reads it");
 
     const auto resolution = hasResolution ? "resolution" : prefix + "Resolution";
     const auto time = hasTime ? "time" : prefix + "Time";
-    std::string adapted = "#version 450\nlayout(std140, set = 0, binding = 0) uniform " + prefix + "Frame {\n" +
+    std::string adapted = "#version 450\n";
+    if (hydraSelfFeedback) adapted += "#extension GL_EXT_samplerless_texture_functions : require\n";
+    adapted += "layout(std140, set = 0, binding = 0) uniform " + prefix + "Frame {\n" +
         "    vec2 " + resolution + ";\n    float " + time + ";\n    float " + prefix + "Padding;\n};\n";
     if (!controls.empty()) {
         constexpr std::string_view types[] = {"float", "vec2", "vec3", "vec4"};
@@ -425,6 +473,25 @@ GlslProfileResult Profile::run() {
         adapted += "};\n";
     }
     if (!coord.empty()) adapted += "vec2 " + coord + " { return vec2(gl_FragCoord.x, " + resolution + ".y - gl_FragCoord.y); }\n";
+    if (hydraSelfFeedback) {
+        const auto history = prefix + "History";
+        // History is stored top-left. Four level-zero loads implement the source's linear clamp sampling.
+        adapted += "layout(set = 0, binding = 2) uniform texture2D " + history + ";\n" +
+            "vec4 voscPrevious(vec2 st) {\n"
+            "    vec2 uv = clamp(vec2(st.x, 1.0 - st.y), vec2(0.0), vec2(1.0));\n"
+            "    vec2 pixel = uv * " + resolution + " - 0.5;\n"
+            "    ivec2 base = ivec2(floor(pixel));\n"
+            "    ivec2 last = ivec2(" + resolution + ") - 1;\n"
+            "    ivec2 lo = clamp(base, ivec2(0), last);\n"
+            "    ivec2 hi = clamp(base + 1, ivec2(0), last);\n"
+            "    vec2 weight = fract(pixel);\n"
+            "    vec4 a = texelFetch(" + history + ", lo, 0);\n"
+            "    vec4 b = texelFetch(" + history + ", ivec2(hi.x, lo.y), 0);\n"
+            "    vec4 c = texelFetch(" + history + ", ivec2(lo.x, hi.y), 0);\n"
+            "    vec4 d = texelFetch(" + history + ", hi, 0);\n"
+            "    return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);\n"
+            "}\n";
+    }
     adapted += "#line 1 0\n";
     std::size_t pos = 0;
     for (const auto& edit : edits) {
@@ -528,10 +595,13 @@ private:
 #endif
 };
 
+WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional<bool> translatedControls);
+
 class Compiler {
 public:
     Compiler(const std::atomic<bool>& canceled, Clock::time_point deadline) : canceled(canceled), deadline(deadline) {}
-    GlslTranslationResult run(const GlslTranslationTools& tools, const std::string& source) const;
+    GlslTranslationResult run(const GlslTranslationTools& tools, const std::string& source,
+                              GlslDraftProfile draftProfile) const;
 
 private:
     void checkCanceled() const;
@@ -690,23 +760,30 @@ void Compiler::invoke(std::vector<std::string> arguments, const fs::path& log, c
     }
 }
 
-void markActiveGlslControls(std::vector<GlslControl>& controls, const fs::path& log) {
+void reflectGlslUniforms(std::vector<GlslControl>& controls, const fs::path& log, bool requireHistory) {
     std::istringstream lines(readBounded(log, MaxReflectionBytes));
     std::string line;
     while (std::getline(lines, line) && line != "Uniform reflection:") {}
     if (!lines) fail(JobStatus::Error, "The shader compiler did not provide uniform reflection");
     std::set<std::string> active;
+    bool hasHistory = false;
     while (std::getline(lines, line) && !line.empty()) {
         const auto end = line.find(": offset ");
-        if (end != line.npos) active.insert(line.substr(0, end));
+        if (end == line.npos) continue;
+        active.insert(line.substr(0, end));
+        hasHistory |= line.find(", binding 2, ", end) != line.npos;
     }
+    if (requireHistory && !hasHistory)
+        fail(JobStatus::Error, "The translated Hydra shader does not read its previous frame");
     for (auto& control : controls) control.active = active.contains(control.name);
 }
 
-GlslTranslationResult Compiler::run(const GlslTranslationTools& tools, const std::string& source) const {
+GlslTranslationResult Compiler::run(const GlslTranslationTools& tools, const std::string& source,
+                                    GlslDraftProfile draftProfile) const {
     checkCanceled();
-    auto profile = classifyGlsl(source);
+    auto profile = classifyGlsl(source, draftProfile);
     if (profile.status != ProfileStatus::Ready) throw Failure{JobStatus::Error, std::move(profile.diagnostics)};
+    const bool selfFeedback = draftProfile == GlslDraftProfile::HydraSelfFeedback;
     verifyTools(tools.directory);
     checkCanceled();
     ScratchDirectory scratch;
@@ -717,18 +794,19 @@ GlslTranslationResult Compiler::run(const GlslTranslationTools& tools, const std
     const auto wgsl = (scratch.path / "shader.wgsl").string();
     const auto glslang = (tools.directory / "glslang").string();
     const auto tint = (tools.directory / "tint").string();
-    writeSource(original, source);
+    writeSource(original, selfFeedback ? profile.validationSource : source);
     writeSource(adapted, profile.adaptedSource);
     invoke({glslang, "-S", "frag", original}, log, {}, "GLSL", original);
     invoke({glslang, "-V", "-S", "frag", "-l", "-q", "-o", spirv, adapted}, log, spirv,
            "GLSL to SPIR-V", adapted, MaxReflectionBytes);
-    if (!profile.controls.empty()) markActiveGlslControls(profile.controls, log);
+    if (selfFeedback || !profile.controls.empty()) reflectGlslUniforms(profile.controls, log, selfFeedback);
     invoke({tint, "--format", "wgsl", "--validate", "true", "-o", wgsl, spirv}, log, wgsl, "SPIR-V to WGSL");
     checkCanceled();
     GlslTranslationResult result;
     result.wgsl = readBounded(wgsl, MaxShaderBytes);
     if (result.wgsl.empty() || result.wgsl.find('\0') != result.wgsl.npos)
         fail(JobStatus::Error, "The shader compiler produced invalid WGSL output");
+    if (selfFeedback) scanWgslDraftInterface(result.wgsl, !profile.controls.empty());
     Sha256 hash;
     hash.add(result.wgsl);
     result.artifactDigest = hash.finish();
@@ -736,22 +814,43 @@ GlslTranslationResult Compiler::run(const GlslTranslationTools& tools, const std
     identity.add(std::string("glslang/") + GlslangVersion + "+tint/" + TintVersion);
     result.compilerIdentity = identity.finish();
     result.controls = std::move(profile.controls);
+    result.selfFeedback = selfFeedback;
     result.status = JobStatus::Success;
     return result;
 }
 
 } // namespace
 
-GlslProfileResult classifyGlsl(std::string_view source) {
+GlslProfileResult classifyGlsl(std::string_view source, GlslDraftProfile draftProfile) {
     if (source.size() > MaxShaderBytes) return profileFailure(ProfileStatus::Error, "GLSL exceeds the 128 KiB shader limit");
     if (source.find('\0') != source.npos) return profileFailure(ProfileStatus::Error, "Unexpected NUL in GLSL source");
+    const bool selfFeedback = draftProfile == GlslDraftProfile::HydraSelfFeedback;
+    std::string validationSource;
+    if (selfFeedback) {
+        const auto prelude = HydraVersion.size();
+        const auto declaration = prelude + HydraHistoryGuard.size();
+        if (!source.starts_with(HydraVersion) || !source.substr(prelude).starts_with(HydraHistoryGuard) ||
+            !source.substr(declaration).starts_with(HydraHistoryDeclaration))
+            return profileFailure(ProfileStatus::Unsupported,
+                "WebGPU Hydra self-feedback requires the compiler's single-output previous-frame declaration", 1);
+        validationSource = source;
+        // Keep the original compiler line numbers and the GLSL sampler declaration for source validation.
+        for (auto index = prelude; index < declaration; ++index) {
+            if (validationSource[index] != '\n') validationSource[index] = ' ';
+        }
+        source = validationSource;
+    }
     std::vector<Token> tokens;
     std::size_t line;
     if (!tokenize(source, tokens, line)) return profileFailure(ProfileStatus::Error, "Unterminated GLSL block comment", line);
-    return Profile(source, tokens).run();
+    auto result = Profile(source, tokens, selfFeedback).run();
+    if (result.status == ProfileStatus::Ready) result.validationSource = std::move(validationSource);
+    return result;
 }
 
-WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
+namespace {
+
+WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional<bool> translatedControls) {
     if (source.size() > MaxShaderBytes || source.find('\0') != source.npos)
         throw std::invalid_argument("Invalid WGSL shader source");
     std::vector<Token> tokens;
@@ -785,17 +884,28 @@ WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
             return attribute(binding, "group", 0);
         return 0;
     };
+    const auto uniformDeclaration = [&](std::size_t after) {
+        return at(after) == "var" && at(after + 1) == "<" && at(after + 2) == "uniform" && at(after + 3) == ">" &&
+            identifier(after + 4) && at(after + 5) == ":" && identifier(after + 6) && at(after + 7) == ";";
+    };
+    const auto structMembers = [&](std::string_view type) -> std::size_t {
+        for (std::size_t index = 0; index < tokens.size(); ++index) {
+            if (at(index) == "struct" && at(index + 1) == type && at(index + 2) == "{")
+                return index + 3;
+        }
+        return 0;
+    };
     WgslDraftInterface result;
     bool unknownResource = false;
     bool hasRendererUniform = false;
+    std::string_view rendererType;
     // The draft control interface is a named uniform struct at group 0, binding 1.
     std::size_t declaration = tokens.size();
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         if (const auto after = resource(index, 1)) {
             if (declaration != tokens.size())
                 throw std::invalid_argument("Declare only one WGSL control block at group 0 binding 1");
-            if (at(after) != "var" || at(after + 1) != "<" || at(after + 2) != "uniform" || at(after + 3) != ">" ||
-                !identifier(after + 4) || at(after + 5) != ":" || !identifier(after + 6) || at(after + 7) != ";")
+            if (!uniformDeclaration(after))
                 throw std::invalid_argument("WGSL group 0 binding 1 must be a var<uniform> of a named control struct");
             declaration = after + 4;
             index = after + 7;
@@ -811,24 +921,29 @@ WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
         } else if (const auto after = resource(index, 0)) {
             unknownResource |= hasRendererUniform || at(after) != "var" || at(after + 1) != "<" ||
                 at(after + 2) != "uniform" || at(after + 3) != ">";
+            if (translatedControls) {
+                unknownResource |= !uniformDeclaration(after);
+                rendererType = at(after + 6);
+            }
             hasRendererUniform = true;
             index = after - 1;
         } else if (at(index) == "@" && (at(index + 1) == "group" || at(index + 1) == "binding")) {
             unknownResource = true;
         }
     }
+    if (translatedControls) {
+        if (unknownResource || !result.selfFeedback || !hasRendererUniform ||
+            (declaration != tokens.size()) != *translatedControls ||
+            !structMembers(rendererType) || (*translatedControls && !structMembers(at(declaration + 2))))
+            throw std::invalid_argument("Translated Hydra self-feedback has an unexpected WGSL resource layout");
+        // Keep the control defaults and offsets reflected by glslang for translated shaders.
+        return result;
+    }
     if (result.selfFeedback && unknownResource)
         throw std::invalid_argument("WGSL self-feedback supports only group 0 bindings 0, 1, and 2");
     if (declaration == tokens.size()) return result;
     const auto block = at(declaration);
-    const auto type = at(declaration + 2);
-    std::size_t member = 0;
-    for (std::size_t index = 0; index < tokens.size(); ++index) {
-        if (at(index) == "struct" && at(index + 1) == type && at(index + 2) == "{") {
-            member = index + 3;
-            break;
-        }
-    }
+    auto member = structMembers(at(declaration + 2));
     if (!member) throw std::invalid_argument("Declare a struct for the WGSL control block type");
 
     auto& controls = result.controls;
@@ -878,6 +993,12 @@ WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
     return result;
 }
 
+} // namespace
+
+WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
+    return scanWgslDraftInterface(source, std::nullopt);
+}
+
 GlslTranslationTools GlslTranslationTools::fromEnvironment() {
     const auto* path = std::getenv("VOSC_DRAFT_SHADER_TOOLS");
     if (!path) return {};
@@ -898,12 +1019,13 @@ GlslTranslationJob::~GlslTranslationJob() {
     if (worker.joinable()) worker.join();
 }
 
-bool GlslTranslationJob::start(GlslTranslationTools tools, std::string source, Clock::time_point deadline) {
+bool GlslTranslationJob::start(GlslTranslationTools tools, std::string source, Clock::time_point deadline,
+                               GlslDraftProfile profile) {
     if (state) return false;
     auto next = std::make_shared<State>();
-    worker = std::thread([next, tools = std::move(tools), source = std::move(source), deadline] {
+    worker = std::thread([next, tools = std::move(tools), source = std::move(source), deadline, profile] {
         try {
-            next->result = Compiler(next->canceled, deadline).run(tools, source);
+            next->result = Compiler(next->canceled, deadline).run(tools, source, profile);
         } catch (Failure& failure) {
             next->result.status = failure.status;
             next->result.diagnostics = std::move(failure.diagnostics);

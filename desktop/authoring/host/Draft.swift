@@ -2,6 +2,7 @@ import Foundation
 import CoreFoundation
 
 private let callbackUniform = "u_vosc_callback"
+private let hydraFeedbackProfile = "hydra-self-feedback-v1"
 
 final class Draft {
     private let target: String
@@ -305,7 +306,7 @@ final class Draft {
     private func prepare(_ request: Request) throws -> WireObject {
         try request.require(["source", "sha256", "lease", "documentId", "generation", "editSequence",
                              "runSequence", "slots", "bindings"],
-                            optional: ["language", "backend", "artifactDigest", "compilerIdentity"])
+                            optional: ["language", "backend", "artifactDigest", "compilerIdentity", "translationProfile"])
         let language = request.params["language"] ?? "glsl"
         guard let language = language as? String, language == "glsl" || language == "wgsl" else {
             throw WireError("invalid_request", "Unsupported fragment language")
@@ -318,6 +319,13 @@ final class Draft {
                 throw WireError("invalid_request", "Invalid draft backend")
             }
             backend = preference
+        }
+        let feedbackProfileRequested = request.params["translationProfile"] != nil
+        if feedbackProfileRequested {
+            guard request.params["translationProfile"] as? String == hydraFeedbackProfile, !wgsl,
+                  backend == "auto" || backend == "webgpu" else {
+                throw WireError("invalid_request", "Invalid Hydra feedback translation profile or backend")
+            }
         }
         let restoringTranslation = !wgsl && backend == "webgpu"
         let artifactDigest = digest(request.params["artifactDigest"])
@@ -354,6 +362,10 @@ final class Draft {
                 throw WireError("translation_unavailable", "Install the matching VOSC renderer and shader tools to restore this draft")
             }
             let preference = child.supportsDraftWebgpuAuto ? backend : nil
+            let forwardFeedbackProfile = feedbackProfileRequested && preference != nil && child.supportsDraftHydraSelfFeedback
+            if restoringTranslation && feedbackProfileRequested && !forwardFeedbackProfile {
+                throw WireError("translation_unavailable", "Install the matching VOSC renderer and shader tools to restore this WebGPU Hydra feedback draft")
+            }
             let baseline = try child.query("get_scene")
             if !wgsl && preference != "auto" && preference != "webgpu" && baseline["backend"] as? String == "webgpu" {
                 throw WireError("backend_switch_required", "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again")
@@ -369,6 +381,7 @@ final class Draft {
             ]
             if wgsl { params["language"] = language }
             params["backend"] = preference
+            if forwardFeedbackProfile { params["translation_profile"] = hydraFeedbackProfile }
             if restoringTranslation {
                 params["artifact_digest"] = artifactDigest
                 params["compiler_identity"] = compilerIdentity
@@ -382,22 +395,25 @@ final class Draft {
             var render: Render?
             let rawFeedback = result["self_feedback"] as? WireObject
             let feedback = FeedbackDescriptor(rawFeedback)
-            if result["self_feedback"] != nil,
-               feedback == nil || !wgsl || result["backend"] as? String != "webgpu" || rawFeedback?.count != 6 {
+            let actual = result["backend"] as? String
+            let actualWebGpu = actual == "webgpu"
+            if (actualWebGpu && feedbackProfileRequested && (!forwardFeedbackProfile || feedback == nil)) ||
+                (result["self_feedback"] != nil &&
+                 (feedback == nil || !(wgsl || forwardFeedbackProfile) || !actualWebGpu || rawFeedback?.count != 6)) {
                 throw FeedbackReceiptError().wire
             }
+            let translated = preference != nil && actualWebGpu && !wgsl
+            let artifact = digest(result["artifact_digest"])
+            let compiler = digest(result["compiler_identity"])
+            guard translated ? (artifact != nil && compiler != nil) :
+                    (result["artifact_digest"] == nil && result["compiler_identity"] == nil),
+                  !restoringTranslation || (artifact == artifactDigest && compiler == compilerIdentity) else {
+                throw WireError("renderer_protocol", "Native preparation did not confirm the requested artifact")
+            }
             if let preference = preference {
-                guard let actual = result["backend"] as? String, ["opengl", "webgpu"].contains(actual),
+                guard let actual = actual, ["opengl", "webgpu"].contains(actual),
                       !wgsl || actual == "webgpu", preference == "auto" || preference == actual else {
                     throw WireError("renderer_protocol", "Native preparation did not confirm the requested backend")
-                }
-                let translated = actual == "webgpu" && !wgsl
-                let artifact = digest(result["artifact_digest"])
-                let compiler = digest(result["compiler_identity"])
-                guard translated ? (artifact != nil && compiler != nil) :
-                        (result["artifact_digest"] == nil && result["compiler_identity"] == nil),
-                      !restoringTranslation || (artifact == artifactDigest && compiler == compilerIdentity) else {
-                    throw WireError("renderer_protocol", "Native preparation did not confirm the requested artifact")
                 }
                 render = Render(backend: actual, artifactDigest: artifact, compilerIdentity: compiler)
             }
@@ -870,6 +886,7 @@ final class Draft {
     private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
         var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
                                   "revision": revision, "uniforms": uniforms(scene), "webgpuAuto": true,
+                                  "hydraSelfFeedback": true,
                                   "slots": slots.keys.sorted().compactMap { slots[$0] },
                                   "needsRestore": needsRestore || scene["draft_device_lost"] as? Bool == true]
         if let frame = wireInt(scene["frame"]) { result["frame"] = frame }

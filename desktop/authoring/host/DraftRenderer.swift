@@ -35,6 +35,7 @@ final class DraftRenderer {
     let process: Process
     private(set) var supportsDraftWgsl = false
     private(set) var supportsDraftWebgpuAuto = false
+    private(set) var supportsDraftHydraSelfFeedback = false
     private let root: URL
     private let controlPath: String
     private let logPath: URL
@@ -116,6 +117,9 @@ final class DraftRenderer {
             supportsDraftWgsl = features?["draft_wgsl"] as? Bool == true
             if let auto = features?["draft_webgpu_auto"] as? NSNumber {
                 supportsDraftWebgpuAuto = CFGetTypeID(auto) == CFBooleanGetTypeID() && auto.boolValue
+            }
+            if let feedback = features?["draft_webgpu_hydra_self_feedback"] as? NSNumber {
+                supportsDraftHydraSelfFeedback = CFGetTypeID(feedback) == CFBooleanGetTypeID() && feedback.boolValue
             }
             _ = try mutate("configure_layers", ["count": 1, "layout": "stack"])
         } catch {

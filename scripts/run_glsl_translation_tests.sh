@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-  printf 'Usage: %s GLSLANG TINT [CURRENT_HYDRA_GLSL]\n' "$0" >&2
+if [[ $# -lt 2 || $# -gt 4 ]]; then
+  printf 'Usage: %s GLSLANG TINT [CURRENT_HYDRA_GLSL] [HYDRA_FEEDBACK_GLSL]\n' "$0" >&2
   exit 2
 fi
 
@@ -19,7 +19,7 @@ else
 fi
 "${CXX:-c++}" "${flags[@]}" -I"$root/src" \
   "$root/tests/webgpu/GlslTranslationTests.cpp" "$root/src/webgpu/GlslTranslation.cpp" \
-  "${libraries[@]}" -o "$scratch/GlslTranslationTests"
+  ${libraries[@]+"${libraries[@]}"} -o "$scratch/GlslTranslationTests"
 
 python3 - "$scratch" "$root" "$1" "$2" <<'PY'
 import base64
@@ -31,13 +31,16 @@ import sys
 
 scratch, root, glslang, tint = map(Path, sys.argv[1:])
 versions = {"glslang": "15.1.0", "tint": "e4775a0d00343d02d32daecd45e1eb683224214b"}
-for package in ("real", "slow", "large", "mismatch"):
+for package in ("real", "slow", "large", "mismatch", "resource-shape"):
     tools = scratch / package
     tools.mkdir()
     manifest = {"format": "vosc.webgpu-tools", "version": 1}
     for name, source in (("glslang", glslang), ("tint", tint)):
         binary = tools / name
-        supplied = source if package == "real" or name == "tint" else scratch / "GlslTranslationTests"
+        fake = (package == "resource-shape" and name == "tint") or (
+            package in ("slow", "large", "mismatch") and name == "glslang"
+        )
+        supplied = scratch / "GlslTranslationTests" if fake else source
         shutil.copy2(supplied, binary)
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         if package == "mismatch" and name == "glslang":
@@ -52,8 +55,11 @@ source = json.loads(legacy.read_text())["accepted"]["project"]["source"]["base64
 (fixtures / "legacy-hydra.frag").write_bytes(base64.b64decode(source))
 PY
 
-if [[ $# == 3 ]]; then
+if [[ -n "${3:-}" ]]; then
   cp "$3" "$scratch/fixtures/current-hydra.frag"
+fi
+if [[ $# == 4 ]]; then
+  cp "$4" "$scratch/fixtures/hydra-feedback.frag"
 fi
 
 "$scratch/GlslTranslationTests" "$scratch/real" "$scratch/fixtures" "$scratch"

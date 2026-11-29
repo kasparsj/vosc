@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 using namespace std::chrono_literals;
+using webgpu::GlslDraftProfile;
 using webgpu::GlslProfileResult;
 using webgpu::GlslTranslationJob;
 using webgpu::GlslTranslationResult;
@@ -52,6 +53,31 @@ const std::string IntegerDefaults = Prefix +
     "uniform lowp float negatedUnsigned = -1u;\n"
     "void main() { color = vec4(signedHex, unsignedHex, negatedUnsigned, 1.0); }\n";
 
+const std::string FeedbackSource =
+    "#version 330\n"
+    "#ifndef VOSC_SELF_FEEDBACK\n"
+    "#error VOSC self-feedback requires a matching renderer\n"
+    "#endif\n"
+    "uniform sampler2D u_vosc_previous;\n"
+    "uniform float time;\n"
+    "uniform vec2 resolution;\n"
+    "uniform float u_hydra_gain = 0.25;\n"
+    "out vec4 hydraColor;\n"
+    "vec4 voscPrevious(vec2 st) {\n"
+    "    return texture(u_vosc_previous, st);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 st = gl_FragCoord.xy / resolution;\n"
+    "    hydraColor = voscPrevious(st) + vec4(u_hydra_gain);\n"
+    "}\n";
+
+std::string modifiedFeedback(std::string_view original, std::string_view replacement) {
+    auto shader = FeedbackSource;
+    const auto pos = shader.find(original);
+    assert(pos != shader.npos);
+    return shader.replace(pos, original.size(), replacement);
+}
+
 std::string read(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
     assert(file);
@@ -68,11 +94,54 @@ GlslTranslationResult collect(GlslTranslationJob& job) {
     std::abort();
 }
 
-GlslTranslationResult run(const fs::path& toolPackage, std::string source, Clock::time_point deadline = Clock::now() + 3s) {
+GlslTranslationResult run(const fs::path& toolPackage, std::string source, Clock::time_point deadline = Clock::now() + 3s,
+                          GlslDraftProfile profile = GlslDraftProfile::Ordinary) {
     GlslTranslationJob job;
-    assert(job.start({toolPackage}, std::move(source), deadline));
+    assert(job.start({toolPackage}, std::move(source), deadline, profile));
     assert(!job.start({toolPackage}, Prefix + Draw, deadline));
     return collect(job);
+}
+
+void testHydraFeedbackProfile() {
+    constexpr auto profile = GlslDraftProfile::HydraSelfFeedback;
+    using webgpu::classifyGlsl;
+    assert(classifyGlsl(FeedbackSource).status == ProfileStatus::Unsupported);
+    assert(classifyGlsl(Prefix + Draw, profile).status == ProfileStatus::Unsupported);
+    const auto prepared = classifyGlsl(FeedbackSource, profile);
+    assert(prepared.status == ProfileStatus::Ready);
+    assert(prepared.controls.size() == 1 && prepared.controls.front().name == "u_hydra_gain");
+    assert(prepared.validationSource.size() == FeedbackSource.size());
+    for (std::size_t i = 0; i < FeedbackSource.size(); ++i)
+        assert((prepared.validationSource[i] == '\n') == (FeedbackSource[i] == '\n'));
+    assert(prepared.validationSource.find("#error") == prepared.validationSource.npos);
+    assert(prepared.validationSource.find("uniform sampler2D u_vosc_previous;") != prepared.validationSource.npos);
+    assert(prepared.adaptedSource.find("binding = 2) uniform texture2D voscDraft0History;") != prepared.adaptedSource.npos);
+    assert(prepared.adaptedSource.find("sampler2D") == prepared.adaptedSource.npos);
+    const auto collision = classifyGlsl(modifiedFeedback("vec2 st =",
+        "float voscDraft0History = 0.0; vec2 st ="), profile);
+    assert(collision.status == ProfileStatus::Ready);
+    assert(collision.adaptedSource.find("binding = 2) uniform texture2D voscDraft1History;") != collision.adaptedSource.npos);
+
+    for (const auto& shader : {
+             modifiedFeedback("#ifndef", "#ifdef"),
+             modifiedFeedback("#endif\n", "#endif\n#define EXTRA 1\n"),
+             modifiedFeedback("u_vosc_previous;", "u_vosc_previous[2];"),
+             modifiedFeedback("sampler2D u_vosc_previous", "samplerCube u_vosc_previous"),
+             modifiedFeedback("u_vosc_previous;", "other;"),
+             modifiedFeedback("u_vosc_previous;", "u_vosc_previous;\nuniform sampler2D u_vosc_previous;"),
+             modifiedFeedback("u_vosc_previous;", "u_vosc_previous;\nuniform sampler2D extra;"),
+             modifiedFeedback("u_vosc_previous;", "u_vosc_previous;\nuniform sampler2D u_vosc_current;"),
+             modifiedFeedback("u_vosc_previous;", "u_vosc_previous;\nuniform float u_vosc_callback;"),
+             modifiedFeedback("out vec4 hydraColor;", "out vec4 hydraColor;\nout vec4 extra;"),
+             modifiedFeedback("return texture(u_vosc_previous, st);", "return textureLod(u_vosc_previous, st, 0.0);"),
+             modifiedFeedback("voscPrevious(vec2 st)", "voscPrevious(vec2 uv)"),
+             modifiedFeedback("vec2 st = gl_FragCoord", "float u_vosc_previous = 0.0;\n    vec2 st = gl_FragCoord"),
+             modifiedFeedback("voscPrevious(st)", "texture(u_vosc_previous, st)"),
+             modifiedFeedback("voscPrevious(st)", "vec4(0.5)"),
+         }) {
+        const auto rejected = classifyGlsl(shader, profile);
+        assert(rejected.status != ProfileStatus::Ready && !rejected.diagnostics.empty());
+    }
 }
 
 void testProfile() {
@@ -206,6 +275,68 @@ void requireSuccess(const GlslTranslationResult& result) {
     assert(result.wgsl.find("fn main(") != result.wgsl.npos);
 }
 
+void testHydraFeedbackTranslation(const fs::path& tools, const std::string& source) {
+    constexpr auto profile = GlslDraftProfile::HydraSelfFeedback;
+    const auto translated = run(tools, source, Clock::now() + 3s, profile);
+    requireSuccess(translated);
+    assert(translated.selfFeedback);
+    assert(translated.controls.size() == 1);
+    const auto& control = translated.controls.front();
+    assert(control.name.starts_with("u_hydra_") && control.active && control.arity == 1 && control.offset == 0);
+    const auto expected = webgpu::classifyGlsl(source, profile);
+    assert(control.name == expected.controls.front().name && control.defaultValue == expected.controls.front().defaultValue);
+    assert(translated.wgsl.find("@group(0u) @binding(0u)") != translated.wgsl.npos);
+    assert(translated.wgsl.find("@group(0u) @binding(1u)") != translated.wgsl.npos);
+    assert(translated.wgsl.find("@group(0u) @binding(2u)") != translated.wgsl.npos);
+    assert(translated.wgsl.find("texture_2d<f32>") != translated.wgsl.npos);
+    assert(translated.wgsl.find("textureLoad(") != translated.wgsl.npos);
+    assert(translated.wgsl.find("sampler") == translated.wgsl.npos);
+    assert(run(tools, source).status == JobStatus::Error);
+    const auto repeated = run(tools, source, Clock::now() + 3s, profile);
+    requireSuccess(repeated);
+    assert(translated.artifactDigest == repeated.artifactDigest && translated.compilerIdentity == repeated.compilerIdentity);
+    std::cout << "Translated Hydra self-feedback (artifact " << translated.artifactDigest << ")\n" << translated.wgsl << '\n';
+}
+
+void testTranslatedResourceLayout(const fs::path& tools, const fs::path& fakeTintPackage) {
+    constexpr auto profile = GlslDraftProfile::HydraSelfFeedback;
+    auto withoutControl = modifiedFeedback("vec4(u_hydra_gain)", "vec4(0.25)");
+    constexpr std::string_view control = "uniform float u_hydra_gain = 0.25;\n";
+    withoutControl.erase(withoutControl.find(control), control.size());
+    const auto translated = run(tools, withoutControl, Clock::now() + 3s, profile);
+    requireSuccess(translated);
+    assert(translated.selfFeedback && translated.controls.empty());
+    assert(translated.wgsl.find("@binding(1u)") == translated.wgsl.npos);
+
+    const std::string frame = "struct Frame { resolution: vec2f, time: f32, pad: f32 }\n"
+        "@group(0) @binding(0) var<uniform> frame: Frame;\n";
+    const std::string controls = "struct Controls { gain: f32 }\n"
+        "@group(0) @binding(1) var<uniform> controls: Controls;\n";
+    const std::string history = "@group(0) @binding(2) var history: texture_2d<f32>;\n";
+    const std::string arrayAlias = "alias Lanes = array<vec4f, 1>;\n";
+    // Substitute only Tint output. A passing glslang step cannot hide unexpected WGSL resources.
+    for (const auto& wrongLayout : {
+             controls + history,
+             frame + history,
+             frame + controls,
+             frame + controls + history + history,
+             frame + controls + history + "@group(0) @binding(3) var extra: sampler_comparison;",
+             frame + controls + history + "@group(1) @binding(0) var extra: sampler;",
+             arrayAlias + "@group(0) @binding(0) var<uniform> frame: Lanes;\n" + controls + history,
+             frame + arrayAlias + "@group(0) @binding(1) var<uniform> controls: Lanes;\n" + history,
+             frame + controls + "@group(0) @binding(2) var history: texture_2d_array<f32>;",
+             frame + controls + "@group(0) @binding(2) var history: texture_storage_2d<rgba8unorm,write>;",
+             frame + controls + "@group(0) @binding(2) var history: texture_2d<i32>;",
+         }) {
+        std::ofstream output(fakeTintPackage / "output.wgsl");
+        output << wrongLayout;
+        output.close();
+        const auto rejected = run(fakeTintPackage, FeedbackSource, Clock::now() + 3s, profile);
+        assert(rejected.status == JobStatus::Error && !rejected.diagnostics.empty());
+        assert(rejected.diagnostics.front().message.find("WGSL") != rejected.diagnostics.front().message.npos);
+    }
+}
+
 void testCompilers(const fs::path& toolPackage, const fs::path& fixtureDirectory) {
     assert(setenv("VOSC_DRAFT_SHADER_TOOLS", "relative", 1) == 0);
     assert(GlslTranslationTools::fromEnvironment().directory.empty());
@@ -217,6 +348,7 @@ void testCompilers(const fs::path& toolPackage, const fs::path& fixtureDirectory
     requireSuccess(run(toolPackage, IntegerDefaults));
     const auto result = run(toolPackage, Shader);
     requireSuccess(result);
+    assert(!result.selfFeedback);
     assert(result.controls.size() == 4);
     for (const auto& control : result.controls) assert(control.active);
     assert(result.wgsl.find("@group(0u) @binding(0u)") != result.wgsl.npos);
@@ -238,9 +370,15 @@ void testCompilers(const fs::path& toolPackage, const fs::path& fixtureDirectory
 
     for (const auto& item : fs::directory_iterator(fixtureDirectory)) {
         if (item.path().extension() != ".frag") continue;
-        requireSuccess(run(toolPackage, read(item)));
+        if (item.path().filename() == "hydra-feedback.frag") testHydraFeedbackTranslation(toolPackage, read(item));
+        else requireSuccess(run(toolPackage, read(item)));
         std::cout << "Translated " << item.path().filename() << '\n';
     }
+    testHydraFeedbackTranslation(toolPackage, FeedbackSource);
+    const auto broken = modifiedFeedback("u_hydra_gain);", "undefinedName);");
+    const auto rejected = run(toolPackage, broken, Clock::now() + 3s, GlslDraftProfile::HydraSelfFeedback);
+    assert(rejected.status == JobStatus::Error && !rejected.diagnostics.empty() && rejected.diagnostics.front().line == 15);
+    assert(rejected.diagnostics.front().message.find("undefinedName") != rejected.diagnostics.front().message.npos);
 }
 
 int fakeCompiler(const fs::path& program) {
@@ -254,6 +392,16 @@ int fakeCompiler(const fs::path& program) {
     started.close();
     std::this_thread::sleep_for(6s);
     return 0;
+}
+
+int fakeTint(const fs::path& program, int argc, char** argv) {
+    for (int index = 1; index + 1 < argc; ++index) {
+        if (std::string_view(argv[index]) != "-o") continue;
+        std::ofstream output(argv[index + 1], std::ios::binary);
+        output << read(program.parent_path() / "output.wgsl");
+        return output ? 0 : 1;
+    }
+    return 1;
 }
 
 void testChild(const fs::path& scratch) {
@@ -284,10 +432,13 @@ void testChild(const fs::path& scratch) {
 int main(int argc, char** argv) {
     const fs::path program = argv[0];
     if (program.filename() == "glslang") return fakeCompiler(program);
+    if (program.filename() == "tint") return fakeTint(program, argc, argv);
     assert(argc == 4);
     testProfile();
+    testHydraFeedbackProfile();
     testNativeControlCatalog();
     testCompilers(argv[1], argv[2]);
+    testTranslatedResourceLayout(argv[1], fs::path(argv[3]) / "resource-shape");
     testChild(argv[3]);
     std::cout << "GLSL profile and compiler worker checks passed\n";
 }

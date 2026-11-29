@@ -1201,7 +1201,7 @@ void EngineControl::validate(const std::string& method, const Json& params) cons
         if (!draftPreview) throw Invalid("unknown_method", "draft operations are disabled");
         if (method == "draft_prepare")
             keys(params, {"source_base64", "source_digest", "lease", "token", "revision", "slots", "bindings"},
-                 {"language", "backend", "artifact_digest", "compiler_identity"
+                 {"language", "backend", "artifact_digest", "compiler_identity", "translation_profile"
 #if defined(VOSC_WEBGPU_M1) && defined(VOSC_RECOVERY_TESTING)
                  , "recovery_time"
 #endif
@@ -1511,6 +1511,10 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
         if (language == "wgsl" && backend == "opengl")
             throw Invalid("invalid_params", "WGSL drafts require WebGPU");
         const bool restoreTranslated = language == "glsl" && backend == "webgpu";
+        const bool hydraTranslation = params.contains("translation_profile");
+        if (hydraTranslation && (language != "glsl" || (backend != "auto" && !restoreTranslated) ||
+            params["translation_profile"] != "hydra-self-feedback-v1"))
+            throw Invalid("invalid_params", "Expected the Hydra self-feedback profile for automatic GLSL translation or WebGPU Restore");
         if (restoreTranslated != params.contains("artifact_digest") || restoreTranslated != params.contains("compiler_identity"))
             throw Invalid("invalid_params", "Translated restore requires both the artifact digest and compiler identity");
         if (restoreTranslated) {
@@ -1531,13 +1535,15 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
         candidate->bindings = Json::object();
         candidate->negotiatedBackend = !backend.empty();
 #ifdef VOSC_WEBGPU_M1
+        candidate->translationProfile = hydraTranslation ? webgpu::GlslDraftProfile::HydraSelfFeedback :
+            webgpu::GlslDraftProfile::Ordinary;
         std::string unsupported;
         bool translate = false;
         if (language == "glsl" && (backend == "auto" || restoreTranslated)) {
             if (translationTools.directory.empty()) {
                 unsupported = "The Render Host does not have the GLSL to WGSL compiler tools";
             } else {
-                auto profile = webgpu::classifyGlsl(source);
+                auto profile = webgpu::classifyGlsl(source, candidate->translationProfile);
                 if (profile.status == webgpu::GlslProfileResult::Status::Ready) {
                     const auto managed = std::find_if(profile.controls.begin(), profile.controls.end(),
                         [&](const auto& control) { return managedUniform(layer, control.name); });
@@ -1597,7 +1603,7 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
                 "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again" :
                 unsupported + ". Close the WebGPU preview window to use OpenGL.");
 #else
-        if (language == "wgsl" || restoreTranslated)
+        if (language == "wgsl" || restoreTranslated || hydraTranslation)
             throw Invalid("wgsl_unavailable", "Install a Dawn-enabled VOSC renderer on this Render Host to run WebGPU drafts");
 #endif
         discardDraftCandidate();
@@ -2400,6 +2406,7 @@ Json EngineControl::capabilities() const {
         result["features"]["draft_wgsl"] = true;
         result["features"]["draft_wgsl_self_feedback"] = true;
         result["features"]["draft_webgpu_translation"] = !translationTools.directory.empty();
+        result["features"]["draft_webgpu_hydra_self_feedback"] = !translationTools.directory.empty();
         result["operations"].push_back("draft_m1_status");
         result["operations"].push_back("draft_m1_switch");
 #endif
@@ -3104,7 +3111,8 @@ bool EngineControl::pollDraftTranslation() {
             const auto deadline = std::chrono::steady_clock::now() +
                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(remaining);
             try {
-                if (translationJob.start(translationTools, draftCandidate->webGpuSource, deadline))
+                if (translationJob.start(translationTools, draftCandidate->webGpuSource, deadline,
+                                         draftCandidate->translationProfile))
                     translationRequest = id;
             } catch (const std::system_error& error) {
                 entry.response = failure(id, "wgsl_translation_unavailable", error.what());
@@ -3160,6 +3168,7 @@ bool EngineControl::pollDraftTranslation() {
     candidate.artifactDigest = std::move(completed->artifactDigest);
     candidate.compilerIdentity = std::move(completed->compilerIdentity);
     candidate.webGpuControls.catalog = std::move(completed->controls);
+    candidate.selfFeedback = completed->selfFeedback;
     try {
         reconcileWebGpuControls(candidate, params["bindings"]);
     } catch (const Invalid& error) {

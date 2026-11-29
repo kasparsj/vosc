@@ -25,9 +25,30 @@ support scalar and vector numeric defaults. VOSC fills omitted defaults with
 zero. Each uniform uses a 16-byte lane in the second uniform buffer.
 [Native WGSL interface](WebGPU-M2a.md#shader-interface)
 
-Textures, feedback, extra passes, Editor callbacks, layer-owned uniforms,
-and other unsupported GLSL features use the OpenGL path. The WebGPU
-Inspector shows the accepted backend, frame, and control values.
+General GLSL texture bindings, extra passes, Editor callbacks, layer-owned
+uniforms, and other unsupported GLSL features use the OpenGL path. The
+WebGPU Inspector shows the accepted backend, frame, and control values.
+
+### Run Feedback Echo
+
+Open **Feedback Echo** in the Editor Library and press **Run** on a paired
+Host with Dawn and the shader compiler tools. The Inspector shows
+**WebGPU** and exposes the **trail** parameter. Change the trail value or
+map it to OSC to adjust how much of the previous output is mixed in.
+Press **Run** again to restart the echo from transparent black. **Restore
+preview** also starts fresh from the last accepted source and saved controls.
+
+Single-output Hydra patches can read their own previous completed image
+with `src(o0)`. VOSC's Hydra compiler supplies the history lookup and
+translates it to four clamped mip-zero loads from the existing WebGPU
+history texture at group 0, binding 2. This preserves lower-left normalized
+coordinates and linear clamp-to-edge sampling. History advances after
+each accepted frame and stays on the previous activation if a replacement
+fails before presentation. [History receipts](WebGPU-M2a.md#read-the-previous-frame)
+
+The **Feedback Relay (OpenGL)** two-output example uses OpenGL. Feedback
+Echo also runs on the OpenGL path when the matching translator is
+unavailable and no WebGPU preview is active.
 
 ## Edit WebGPU controls
 
@@ -183,3 +204,35 @@ sends OSC packets to the Editor's UDP relay. It saves pixel readbacks and
 drawn receipts for live controls, mapping review, rollback, and restored
 drafts. It also checks mixed vector lanes and their component order in
 GLSL and WGSL.
+
+## Verify paired Feedback Echo
+
+Use the paired setup above with the same pinned compiler inputs. Run the
+following in a logged-in desktop session on each platform. Use a fresh
+output directory for each invocation.
+
+```bash
+node desktop/authoring/tests/verify-webgpu-m2b2.mjs --echo \
+  --host "$recovery_host_launcher" --output "$scratch/echo-held"
+node desktop/authoring/tests/verify-webgpu-m2b2.mjs --echo-normal \
+  --host "$normal_host_launcher" --output "$scratch/echo-normal"
+node desktop/authoring/tests/verify-webgpu-m2b2.mjs --echo-opengl \
+  --host "$host_without_shader_tools" --output "$scratch/echo-opengl"
+```
+
+The recovery-build run checks exact history steps, captures native pixels,
+and ties prepares, draws, control updates, rejected Runs and Restore to
+their corresponding activations. It also selects the built-in patch from the Library.
+The normal-build run checks that the same Library activation advances
+without recovery hooks. Stage the OpenGL comparison with Dawn and no
+translation tools so the existing OpenGL fallback is selected. The
+verifier records the reported adapter for each run.
+
+Emit the arithmetic fixture for the standalone translation checks with
+the same pinned Triode build.
+
+```bash
+node desktop/authoring/tests/emit-webgpu-m2b-fixture.mjs "$scratch/echo.frag" \
+  desktop/authoring/tests/fixtures/hydra/feedback-echo-arithmetic.js
+bash scripts/run_glsl_translation_tests.sh "$glslang" "$tint" "" "$scratch/echo.frag"
+```

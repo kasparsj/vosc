@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
+import { verifyFeedbackEcho } from "./verify-webgpu-feedback-echo.mjs";
 import { verifySelfFeedback } from "./verify-webgpu-self-feedback.mjs";
 
 const options = parseArgs({ options: {
@@ -18,13 +19,18 @@ const options = parseArgs({ options: {
   electron: { type: "string" },
   editor: { type: "string" },
   conversion: { type: "boolean" },
+  echo: { type: "boolean" },
+  "echo-normal": { type: "boolean" },
+  "echo-opengl": { type: "boolean" },
   feedback: { type: "boolean" },
   "feedback-normal": { type: "boolean" },
   "feedback-live": { type: "boolean" },
 } }).values;
+const echoMode = options.echo ? "held" : options["echo-normal"] ? "normal" : options["echo-opengl"] ? "opengl" : null;
 if (!options.host || !options.output ||
-    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"]].filter(Boolean).length > 1) {
-  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live]");
+    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"],
+      options.echo, options["echo-normal"], options["echo-opengl"]].filter(Boolean).length > 1) {
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --echo | --echo-normal | --echo-opengl]");
 }
 
 const exec = promisify(execFile);
@@ -113,8 +119,8 @@ async function startHost() {
   const env = { ...process.env };
   delete env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
   delete env.VOSC_DRAFT_WEBGPU_TEST_TIME;
-  if (!options["feedback-normal"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
-  if (options.feedback) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
+  if (!options["feedback-normal"] && !options["echo-normal"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+  if (options.feedback || options.echo) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
   const proc = spawn(hostCommand, args, { env,
     stdio: ["pipe", "pipe", "pipe"] });
   proc.on("error", error => { records.hostError = String(error); });
@@ -1044,10 +1050,11 @@ async function main() {
   try {
     editor = await startEditor();
     await pair(editor, host);
-    if (options.feedback || options["feedback-normal"] || options["feedback-live"]) {
-      await verifySelfFeedback(editor, host, {
+    if (echoMode || options.feedback || options["feedback-normal"] || options["feedback-live"]) {
+      const verify = echoMode ? verifyFeedbackEcho : verifySelfFeedback;
+      await verify(editor, host, {
         authoring, output, records, expectedBackend, log, rpc, until, connectNative, run,
-        newDraft, save, openDraft, restore, applyFixed, map, sample,
+        newDraft, save, openDraft, restore, applyFixed, map, sample, after,
         async restartEditor() {
           await editor.close();
           editor = null;
@@ -1055,7 +1062,7 @@ async function main() {
           await pair(editor, host, true);
           return editor;
         },
-      }, options["feedback-normal"] ? "normal" : options["feedback-live"] ? "live" : "held");
+      }, echoMode ?? (options["feedback-normal"] ? "normal" : options["feedback-live"] ? "live" : "held"));
       return;
     }
     if (options.conversion) {

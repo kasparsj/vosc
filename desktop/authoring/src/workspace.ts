@@ -1,11 +1,11 @@
 import { TRIODE_COMPILER_ID } from "vosc-triode-identity";
-import { HYDRA_EMITTER_VERSION } from "./hydra-compiler";
+import { hasSingleOutputHistory, HYDRA_EMITTER_VERSION } from "./hydra-compiler";
 import type { HydraEvaluator } from "./hydra-evaluator";
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { BINDING_LIMIT, CALLBACK_UNIFORM, SLOT_LIMIT, isCallbackValue, isDraftDigest, type AcceptedRendering, type Binding, type ComponentBinding, type ControlSignature, type DocumentEdit, type DocumentView,
+import { BINDING_LIMIT, CALLBACK_UNIFORM, HYDRA_FEEDBACK_PROFILE, SLOT_LIMIT, isCallbackValue, isDraftDigest, type AcceptedRendering, type Binding, type ComponentBinding, type ControlSignature, type DocumentEdit, type DocumentView,
   type DraftBackend, type DraftControls, type DraftDocument, type DraftLanguage, type HydraProvenance, type DraftProject, type DraftSource, type DraftUniform, type DrawReceipt,
   type GeneratedSource, type GeneratedSourceSelection,
   type MappingConflict, type Peer, type PendingMapping, type ReflectedDraft, type RunIdentity, type RunMode,
@@ -1060,16 +1060,24 @@ export class Workspace {
       const wgsl = attempt.language === "wgsl";
       const rendering = attempt.rendering;
       const translation = rendering?.backend === "webgpu" && !wgsl ? rendering : undefined;
+      const hydraFeedback = !wgsl && attempt.hydra?.generatedDigest === sourceDigest &&
+        hasSingleOutputHistory(editorText(attempt.source));
+      if (translation && hydraFeedback && state.hydraSelfFeedback !== true) {
+        throw new HostError("translation_unavailable", "Install the matching Render Host and shader tools to restore this WebGPU Hydra feedback draft.");
+      }
       if (translation && state.webgpuAuto !== true) {
         throw new HostError("translation_unavailable", "This Render Host cannot restore the accepted translation. Run the source again.");
       }
       const backend = state.webgpuAuto !== true ? undefined : attempt.restoring ?
         rendering?.backend ?? (wgsl ? "webgpu" : "opengl") : wgsl ? undefined : "auto";
+      const feedbackProfile = hydraFeedback && state.hydraSelfFeedback === true &&
+        (backend === "auto" || backend === "webgpu");
       let result: unknown;
       try {
         result = await lease.host.rpc("run.prepare", { ...wireAttempt, source: attempt.source.base64,
           sha256: sourceDigest, slots: attempt.controls.slots, bindings: intent,
           ...(wgsl ? { language: "wgsl" } : {}), ...(backend ? { backend } : {}),
+          ...(feedbackProfile ? { translationProfile: HYDRA_FEEDBACK_PROFILE } : {}),
           ...(translation ? { artifactDigest: translation.artifactDigest, compilerIdentity: translation.compilerIdentity } : {}),
         }, state, id);
       } catch (error) {

@@ -69,6 +69,8 @@ export class NativeRenderer {
   get supportsDraftWgsl() { return this.draftWgsl; }
   private draftWebgpuAuto = false;
   get supportsDraftWebgpuAuto() { return this.draftWebgpuAuto; }
+  private draftHydraSelfFeedback = false;
+  get supportsDraftHydraSelfFeedback() { return this.draftHydraSelfFeedback; }
 
   private exited = false;
   private ready = false;
@@ -177,6 +179,7 @@ export class NativeRenderer {
       }
       renderer.draftWgsl = object(capabilities.features) && capabilities.features.draft_wgsl === true;
       renderer.draftWebgpuAuto = object(capabilities.features) && capabilities.features.draft_webgpu_auto === true;
+      renderer.draftHydraSelfFeedback = object(capabilities.features) && capabilities.features.draft_webgpu_hydra_self_feedback === true;
       await renderer.mutate("configure_layers", { count: 1, layout: "stack" });
       if (!renderer.running) throw new WireError("renderer_startup", "Private renderer exited during startup");
       renderer.ready = true;

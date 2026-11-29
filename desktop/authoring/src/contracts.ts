@@ -94,6 +94,7 @@ export interface WebGpuFeedbackFrame extends WebGpuFeedbackDescriptor {
   input_step: number;
 }
 export type TranslationIdentity = { artifactDigest: string; compilerIdentity: string };
+export const HYDRA_FEEDBACK_PROFILE = "hydra-self-feedback-v1";
 export type AcceptedRendering = { backend: "opengl" } |
   ({ backend: "webgpu" } & (TranslationIdentity | { artifactDigest?: never; compilerIdentity?: never }));
 
@@ -108,6 +109,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   frame?: number;
   backend?: DraftBackend;
   webgpuAuto?: boolean;
+  hydraSelfFeedback?: boolean;
   webgpuControls?: boolean;
   selfFeedback?: WebGpuFeedbackFrame;
   receipt?: DrawReceipt;

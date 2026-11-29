@@ -1784,6 +1784,63 @@ for (const language of ["glsl", "hydra-js"] as const) {
   });
 }
 
+test("Only compiler-owned single-output Hydra history selects translation on Run and Restore", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraSelfFeedback = true;
+  let evaluations = 0;
+  const workspace = new Workspace(host as unknown as HostClient, async text => {
+    evaluations++;
+    return compilePatch(text);
+  });
+  const patch = feedbackExampleSource();
+  const profile = "hydra-self-feedback-v1";
+  const directory = await mkdtemp(join(tmpdir(), "vosc-translated-feedback-"));
+  const path = join(directory, "Feedback.vosc-draft");
+  try {
+    await workspace.openSource(patch, "hydra-js");
+    assert.equal((await workspace.run()).run.phase, "drawn");
+    const first = candidateCalls(host).at(-2)!.params;
+    assert.equal(first.translationProfile, profile);
+    assert.equal(first.backend, "auto");
+
+    setSource(workspace, "broken working Hydra");
+    await workspace.save(path);
+    await workspace.open(path);
+    host.state.hydraSelfFeedback = false;
+    const before = candidateCalls(host).length;
+    assert.equal((await workspace.restore()).run.problems[0]?.code, "translation_unavailable");
+    assert.equal(candidateCalls(host).length, before);
+    host.state.hydraSelfFeedback = true;
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn");
+    assert.equal(restored.document?.source.text, "broken working Hydra");
+    const restore = candidateCalls(host).at(-2)!.params;
+    assert.equal(restore.translationProfile, profile);
+    assert.equal(restore.backend, "webgpu");
+    assert.equal(restore.source, first.source);
+    assert.equal(evaluations, 1);
+
+    host.autoBackend = "opengl";
+    const copied = Buffer.from(String(first.source), "base64").toString("utf8");
+    await workspace.openSource(sourceWithText(SOURCE, copied), "glsl");
+    assert.equal((await workspace.run()).run.phase, "drawn");
+    assert.equal(candidateCalls(host).at(-2)!.params.translationProfile, undefined);
+
+    await workspace.openSource(builtInHydraExamples.find(({ item }) => item.id === feedbackRelayExample.id)!.source(), "hydra-js");
+    assert.equal((await workspace.run()).run.phase, "drawn");
+    assert.equal(candidateCalls(host).at(-2)!.params.translationProfile, undefined);
+
+    host.state.hydraSelfFeedback = undefined;
+    await workspace.openSource(patch, "hydra-js");
+    const legacy = await workspace.run();
+    assert.equal(legacy.reflected?.backend, "opengl");
+    assert.equal(candidateCalls(host).at(-2)!.params.translationProfile, undefined);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 for (const [detection, language] of [["reflect", "glsl"], ["manual Run", "hydra-js"], ["automatic Run", "glsl"]] as const) {
   test(`Translated ${language} can switch to OpenGL after ${detection} detects a renderer restart`, async () => {
     const host = new FixtureHost();
