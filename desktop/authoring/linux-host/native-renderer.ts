@@ -125,7 +125,10 @@ export class NativeRenderer {
       if (!options.validation) {
         args.push("--draft-preview");
         const testTime = process.env.VOSC_DRAFT_WEBGPU_TEST_TIME;
-        if (testTime !== undefined) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+        if (testTime !== undefined) {
+          env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+          env.VOSC_DRAFT_WEBGPU_TEST_HOLD = process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
+        }
       }
 
       const log = await open(logPath, "wx", 0o600);

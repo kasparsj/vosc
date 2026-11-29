@@ -120,7 +120,10 @@ void testProfile() {
 }
 
 void testNativeControlCatalog() {
-    using webgpu::catalogWgslControls;
+    using webgpu::catalogWgslDraftInterface;
+    const auto catalogWgslControls = [](std::string_view source) {
+        return catalogWgslDraftInterface(source).controls;
+    };
     assert(catalogWgslControls(R"(
         /* Nested /* comment */ @group(0) @binding(1) var<uniform> ignore: f32; */
         struct Frame { resolution: vec2f, time: f32 }
@@ -172,6 +175,27 @@ void testNativeControlCatalog() {
     for (std::size_t index = 0; index < 129; ++index)
         tooMany += "@align(16) field" + std::to_string(index) + ": f32,\n";
     invalid(tooMany + "}", "at most 128");
+
+    const std::string feedback = "@binding(0x2u,) /* history */ @group(0i) var history: texture_2d<f32>;\n";
+    const auto feedbackOnly = catalogWgslDraftInterface(feedback);
+    assert(feedbackOnly.selfFeedback && feedbackOnly.controls.empty());
+    const auto withControls = catalogWgslDraftInterface(binding + feedback +
+        "struct Controls { @align(16) gain: f32 }\n"
+        "@fragment fn fs_main() -> @location(0) vec4f { return textureLoad(history, vec2i(0), 0) * controls.gain; }");
+    assert(withControls.selfFeedback && withControls.controls.size() == 1 && withControls.controls[0].active);
+    assert(!catalogWgslDraftInterface("// " + feedback).selfFeedback);
+    // Ordinary WGSL keeps the existing Dawn validation path for other resources.
+    assert(!catalogWgslDraftInterface("@group(1) @binding(2) var extra: sampler;").selfFeedback);
+    invalid(feedback + feedback, "only one WGSL history");
+    invalid("@group(0) @binding(2) var history: texture_2d<i32>;", "texture_2d<f32>");
+    invalid("@group(0) @binding(2) var history: sampler;", "texture_2d<f32>");
+    invalid("@group(0) @binding(2) var history: texture_storage_2d<rgba8unorm,write>;", "texture_2d<f32>");
+    invalid("@group(0) @binding(2) var history: texture_2d_array<f32>;", "texture_2d<f32>");
+    invalid(feedback + "@group(1) @binding(0) var other: sampler;", "only group 0 bindings");
+    invalid("@group(0) @binding(3) var other: sampler;\n" + feedback, "only group 0 bindings");
+    invalid(feedback + "@group(0) @binding(0) var other: sampler;", "only group 0 bindings");
+    invalid(feedback + "@group(0) @binding(0) var<uniform> a: Frame;"
+            "@group(0) @binding(0) var<uniform> b: Frame;", "only group 0 bindings");
 }
 
 void requireSuccess(const GlslTranslationResult& result) {

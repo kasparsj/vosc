@@ -78,8 +78,9 @@ final class DraftRenderer {
         process.currentDirectoryURL = root
         let inherited = ProcessInfo.processInfo.environment
         var env = inherited.filter { !$0.key.hasPrefix("VOSC_") }
-        if !validation {
-            env["VOSC_DRAFT_WEBGPU_TEST_TIME"] = inherited["VOSC_DRAFT_WEBGPU_TEST_TIME"]
+        if !validation, let testTime = inherited["VOSC_DRAFT_WEBGPU_TEST_TIME"] {
+            env["VOSC_DRAFT_WEBGPU_TEST_TIME"] = testTime
+            env["VOSC_DRAFT_WEBGPU_TEST_HOLD"] = inherited["VOSC_DRAFT_WEBGPU_TEST_HOLD"]
         }
         env["VOSC_CONTROL_SOCKET"] = controlPath
         env["VOSC_DRAFT_SHADER_TOOLS"] = bundle.appendingPathComponent("Contents/Resources/webgpu-tools",

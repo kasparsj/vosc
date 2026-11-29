@@ -80,6 +80,19 @@ export interface RunIdentity {
   sourceDigest: string;
 }
 export type DraftBackend = "opengl" | "webgpu";
+export interface WebGpuFeedbackDescriptor {
+  enabled: true;
+  interface_version: 1;
+  context_id: number;
+  width: number;
+  height: number;
+  format: "bgra8unorm" | "rgba8unorm";
+}
+export interface WebGpuFeedbackFrame extends WebGpuFeedbackDescriptor {
+  commit_id: string;
+  step: number;
+  input_step: number;
+}
 export type TranslationIdentity = { artifactDigest: string; compilerIdentity: string };
 export type AcceptedRendering = { backend: "opengl" } |
   ({ backend: "webgpu" } & (TranslationIdentity | { artifactDigest?: never; compilerIdentity?: never }));
@@ -96,6 +109,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   backend?: DraftBackend;
   webgpuAuto?: boolean;
   webgpuControls?: boolean;
+  selfFeedback?: WebGpuFeedbackFrame;
   receipt?: DrawReceipt;
   token?: string;
   controlDigest?: string;

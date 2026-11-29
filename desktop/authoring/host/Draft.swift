@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 private let callbackUniform = "u_vosc_callback"
 
@@ -16,6 +17,90 @@ final class Draft {
     private var bindings: [String: [WireObject]] = [:]
     private var lastSampleTime: UInt64 = 0
     private var activation: WireObject?
+    private var activeFeedback: FeedbackFrame?
+    private var feedbackSampleSequence = 0
+
+    private struct FeedbackReceiptError: Error {
+        let wire = WireError("renderer_protocol", "Native WebGPU feedback receipt does not match the prepared or active draft")
+    }
+
+    private struct FeedbackDescriptor: Equatable {
+        let context: Int
+        let width: Int
+        let height: Int
+        let format: String
+
+        init?(_ raw: Any?) {
+            guard let row = raw as? WireObject, let enabled = row["enabled"] as? NSNumber,
+                  CFGetTypeID(enabled) == CFBooleanGetTypeID(), enabled.boolValue,
+                  wireInt(row["interface_version"]) == 1,
+                  let context = wireInt(row["context_id"]), context > 0,
+                  let width = wireInt(row["width"]), width > 0,
+                  let height = wireInt(row["height"]), height > 0,
+                  let format = row["format"] as? String, ["bgra8unorm", "rgba8unorm"].contains(format) else {
+                return nil
+            }
+            self.context = context
+            self.width = width
+            self.height = height
+            self.format = format
+        }
+
+        var fields: WireObject {
+            ["enabled": true, "interface_version": 1, "context_id": context,
+             "width": width, "height": height, "format": format]
+        }
+    }
+
+    private struct FeedbackFrame {
+        let descriptor: FeedbackDescriptor
+        let commitID: String
+        let step: Int
+
+        init(_ raw: Any?, descriptor: FeedbackDescriptor, commitID: String) throws {
+            guard let row = raw as? WireObject, FeedbackDescriptor(row) == descriptor,
+                  row["commit_id"] as? String == commitID, let step = wireInt(row["step"]), step > 0,
+                  wireInt(row["input_step"]) == step - 1 else { throw FeedbackReceiptError() }
+            self.descriptor = descriptor
+            self.commitID = commitID
+            self.step = step
+        }
+
+        var fields: WireObject {
+            descriptor.fields.merging(["commit_id": commitID, "step": step, "input_step": step - 1]) { original, _ in original }
+        }
+    }
+
+    private func confirmedFeedback(_ scene: WireObject, result: WireObject? = nil,
+                                   descriptor: FeedbackDescriptor?, identity: WireObject?,
+                                   sourceDigest: String?, minimumStep: Int, fresh: Bool = false) throws -> FeedbackFrame? {
+        let active = scene["draft_activation"] as? WireObject
+        guard let descriptor = descriptor else {
+            if scene["backend"] as? String == "webgpu" || result?["backend"] as? String == "webgpu" {
+                guard scene["self_feedback"] == nil, result?["self_feedback"] == nil,
+                      active?["self_feedback"] == nil else { throw FeedbackReceiptError() }
+            }
+            return nil
+        }
+        guard let commitID = identity?["commitID"] as? String, let active = active,
+              scene["backend"] as? String == "webgpu", scene["draft_device_lost"] as? Bool != true,
+              wireInt(scene["width"]) == descriptor.width, wireInt(scene["height"]) == descriptor.height,
+              active["backend"] as? String == "webgpu", active["commit_id"] as? String == commitID,
+              active["lease"] as? String == identity?["lease"] as? String,
+              active["token"] as? String == identity?["token"] as? String,
+              active["control_digest"] as? String == identity?["controlDigest"] as? String,
+              active["source_digest"] as? String == sourceDigest else { throw FeedbackReceiptError() }
+        let first = try FeedbackFrame(active["self_feedback"], descriptor: descriptor, commitID: commitID)
+        let drawn = try FeedbackFrame(scene["self_feedback"], descriptor: descriptor, commitID: commitID)
+        guard first.step == 1, drawn.step >= minimumStep, !fresh || drawn.step == 1 else {
+            throw FeedbackReceiptError()
+        }
+        if let result = result {
+            let reply = try FeedbackFrame(result["self_feedback"], descriptor: descriptor, commitID: commitID)
+            guard drawn.step == reply.step else { throw FeedbackReceiptError() }
+        }
+        return drawn
+    }
     private struct Render {
         let backend: String
         let artifactDigest: String?
@@ -43,6 +128,7 @@ final class Draft {
         let controlDigest: String
         let wgsl: Bool
         let render: Render?
+        let feedback: FeedbackDescriptor?
         let slots: [String: WireObject]
         let bindings: [String: [WireObject]]
         let attempt: WireObject
@@ -51,9 +137,17 @@ final class Draft {
         case slot(String, WireObject, Double)
         case uniform(String, [WireObject])
     }
+    private struct Sample {
+        let lease: String
+        let revision: Int
+        let sequence: Int
+        let slot: String?
+        let amplitude: Double
+    }
     private enum Mutation {
         case run(Candidate)
         case controls(lease: String, revision: Int, change: ControlChange)
+        case feedbackSample(Sample)
     }
     private var candidate: Candidate?
     private var uncertainMutation: (id: String, mutation: Mutation)?
@@ -86,6 +180,8 @@ final class Draft {
         needsRestore = true
         activeDigest = nil
         activation = nil
+        activeFeedback = nil
+        feedbackSampleSequence = 0
         candidate = nil
         uncertainMutation = nil
         recoveredMutation = nil
@@ -107,15 +203,15 @@ final class Draft {
             try request.require(["source", "sha256"])
             return try validate(Fragment(request))
         case "run.prepare":
-            try settleUnknown()
+            try settleUnknown(beforeMutation: true)
             try expected(request)
             return try prepare(request)
         case "run.commit":
-            try settleUnknown()
+            try settleUnknown(beforeMutation: true)
             try expected(request)
             return try commit(request)
         case "run.cancel":
-            try settleUnknown()
+            try settleUnknown(beforeMutation: true)
             try request.require(["lease", "token"])
             try expected(request)
             if let staged = candidate, staged.lease == request.params["lease"] as? String,
@@ -182,7 +278,7 @@ final class Draft {
     }
 
     private func requireActive(_ request: Request) throws {
-        try settleUnknown()
+        try settleUnknown(beforeMutation: true)
         try expected(request)
         guard let lease = activation?["lease"] as? String, !isFenced(lease) else {
             throw WireError("restore_required", "Run or restore this draft before changing its controls")
@@ -284,6 +380,12 @@ final class Draft {
                 throw WireError("renderer_protocol", "Native preparation returned an unmatched token")
             }
             var render: Render?
+            let rawFeedback = result["self_feedback"] as? WireObject
+            let feedback = FeedbackDescriptor(rawFeedback)
+            if result["self_feedback"] != nil,
+               feedback == nil || !wgsl || result["backend"] as? String != "webgpu" || rawFeedback?.count != 6 {
+                throw FeedbackReceiptError().wire
+            }
             if let preference = preference {
                 guard let actual = result["backend"] as? String, ["opengl", "webgpu"].contains(actual),
                       !wgsl || actual == "webgpu", preference == "auto" || preference == actual else {
@@ -313,17 +415,20 @@ final class Draft {
                                        "editSequence": edit, "runSequence": run]
             let staged = Candidate(lease: lease, token: request.id, revision: nativeRevision,
                                    deadline: DispatchTime.now().uptimeNanoseconds + 20_000_000_000,
-                                   digest: fragment.digest, controlDigest: digest, wgsl: wgsl, render: render, slots: definitions,
+                                   digest: fragment.digest, controlDigest: digest, wgsl: wgsl, render: render,
+                                   feedback: feedback, slots: definitions,
                                    bindings: applied, attempt: attempt)
             if isFenced(lease) {
                 try discard(staged)
                 throw WireError("stale_lease", "The draft lease was fenced")
             }
             candidate = staged
-            return attempt.merging([
+            var prepared = attempt.merging([
                 "target": target, "epoch": epoch, "revision": revision, "lease": lease, "token": request.id,
                 "sourceDigest": fragment.digest, "controlDigest": digest, "bindings": effective, "conflicts": conflicts,
             ]) { old, _ in old }.merging(render?.publicFields ?? [:]) { old, _ in old }
+            prepared["selfFeedback"] = feedback?.fields
+            return prepared
         }
     }
 
@@ -349,6 +454,8 @@ final class Draft {
                                params: WireObject, id: String) throws -> WireObject {
         do {
             return try confirm(mutation, id: id, receipt: child.mutate(method, params, id: id))
+        } catch let error as FeedbackReceiptError {
+            throw error.wire
         } catch let error as WireError where isUncertain(error) {
             uncertainMutation = (id, mutation)
             try settleUnknown()
@@ -364,7 +471,7 @@ final class Draft {
         ["renderer_timeout", "renderer_transport", "renderer_protocol", "request_not_found"].contains(failure.code)
     }
 
-    private func settleUnknown() throws {
+    private func settleUnknown(beforeMutation: Bool = false) throws {
         guard let unknown = uncertainMutation else { return }
         guard let child = renderer else { throw WireError("restore_required", "The draft renderer is unavailable") }
         do {
@@ -372,7 +479,13 @@ final class Draft {
             let result = try confirm(unknown.mutation, id: unknown.id, receipt: receipt)
             uncertainMutation = nil
             recoveredMutation = (unknown.id, .success(result))
+        } catch let error as FeedbackReceiptError {
+            uncertainMutation = nil
+            recoveredMutation = (unknown.id, .failure(error.wire))
         } catch let error as WireError where isUncertain(error) {
+            if beforeMutation, case .feedbackSample = unknown.mutation {
+                throw WireError("prior_draw_unconfirmed", "The earlier WebGPU sample is unconfirmed")
+            }
             throw WireError("renderer_uncertain", "The native draw is unconfirmed. Recheck the same host or restart the draft service")
         } catch {
             if (error as? WireError)?.code == "draft_state_lost" { reset() }
@@ -397,6 +510,8 @@ final class Draft {
             return try confirmRun(staged, id: id, receipt: receipt)
         case .controls(let lease, let previousRevision, let change):
             return try confirmControls(change, lease: lease, previousRevision: previousRevision, receipt: receipt)
+        case .feedbackSample(let sample):
+            return try confirmSample(sample, receipt: receipt)
         }
     }
 
@@ -410,6 +525,7 @@ final class Draft {
               !(staged.wgsl || staged.render?.backend == "webgpu") || (result["backend"] as? String == "webgpu" && scene["backend"] as? String == "webgpu" &&
                 (scene["draft_activation"] as? WireObject)?["backend"] as? String == "webgpu" &&
                 wireInt(result["first_frame"]) == drawnFrame && scene["draft_device_lost"] as? Bool != true) else {
+            if staged.feedback != nil { throw FeedbackReceiptError() }
             throw WireError("renderer_protocol", "The native draw did not confirm the prepared draft")
         }
         if let render = staged.render {
@@ -418,22 +534,34 @@ final class Draft {
                   render.matches(active), wireInt(active["first_frame"]) == drawnFrame, active["lease"] as? String == staged.lease,
                   active["token"] as? String == staged.token, active["source_digest"] as? String == staged.digest,
                   active["control_digest"] as? String == staged.controlDigest, active["commit_id"] as? String == id else {
+                if staged.feedback != nil { throw FeedbackReceiptError() }
                 throw WireError("renderer_protocol", "The native draw did not confirm the prepared backend and artifact")
             }
+        }
+        let identity = staged.attempt.merging(["lease": staged.lease, "token": staged.token,
+                                               "controlDigest": staged.controlDigest, "commitID": id]) { old, _ in old }
+        let feedback = try confirmedFeedback(scene, result: result, descriptor: staged.feedback,
+                                             identity: identity, sourceDigest: staged.digest, minimumStep: 1, fresh: true)
+        let sampleSequence = wireInt(scene["draft_sample_sequence"])
+        if feedback != nil,
+           wireInt((scene["draft_activation"] as? WireObject)?["first_frame"]) != drawnFrame ||
+            (sampleSequence ?? -1) < 0 {
+            throw FeedbackReceiptError()
         }
         revision = nativeRevision
         slots = staged.slots
         bindings = staged.bindings
         activeDigest = staged.digest
         needsRestore = false
-        activation = staged.attempt.merging(["lease": staged.lease, "token": staged.token,
-                                             "controlDigest": staged.controlDigest, "commitID": id]) { old, _ in old }
+        activation = identity
+        activeFeedback = feedback
+        feedbackSampleSequence = feedback != nil ? sampleSequence ?? 0 : 0
         if let artifact = staged.render?.artifactDigest, let compiler = staged.render?.compilerIdentity {
             activation?["artifactDigest"] = artifact
             activation?["compilerIdentity"] = compiler
         }
         lastSampleTime = 0
-        return snapshot(scene, receipt: receipt)
+        return snapshot(scene, receipt: receipt, feedback: feedback)
     }
 
     private func stopValidator() {
@@ -559,7 +687,14 @@ final class Draft {
               wireInt(scene["rendered_revision"]) == newRevision,
               wireInt(scene["frame"]) == wireInt(receipt["frame"]),
               (scene["draft_activation"] as? WireObject)?["lease"] as? String == lease else {
+            if activeFeedback != nil { throw FeedbackReceiptError() }
             throw WireError("renderer_protocol", "Native draw did not confirm the requested control change")
+        }
+        let feedback = try confirmedFeedback(scene, result: result, descriptor: activeFeedback?.descriptor,
+                                             identity: activation, sourceDigest: activeDigest,
+                                             minimumStep: (activeFeedback?.step ?? 0) + 1)
+        if feedback != nil, wireInt(scene["draft_sample_sequence"]) != feedbackSampleSequence {
+            throw FeedbackReceiptError()
         }
         let samples = scene["draft_slots"] as? WireObject ?? [:]
         switch change {
@@ -590,7 +725,8 @@ final class Draft {
         }
         candidate = nil
         revision = newRevision
-        return snapshot(scene, receipt: receipt)
+        activeFeedback = feedback
+        return snapshot(scene, receipt: receipt, feedback: feedback)
     }
 
     private func relaySample(_ request: Request) throws -> WireObject {
@@ -609,32 +745,58 @@ final class Draft {
         }
         lastSampleTime = now
         return try withRenderer { child in
-            var params: WireObject = ["lease": lease, "revision": revision, "sequence": sequence, "value": amplitude]
-            if let slot = slot { params["slot"] = slot }
-            let receipt = try child.mutate(callback ? "draft_callback" : "draft_sample", params, id: request.id)
-            guard let result = receipt["result"] as? WireObject, result["lease"] as? String == lease,
-                  wireInt(result["sequence"]) == sequence, let scene = result["scene"] as? WireObject,
-                  wireInt(scene["frame"]) == wireInt(receipt["frame"]),
-                  wireInt(receipt["revision"]) == revision else {
-                throw WireError("sample_unobserved", "The native renderer did not draw the tagged sample")
+            let sample = Sample(lease: lease, revision: revision, sequence: sequence, slot: slot, amplitude: amplitude)
+            var params: WireObject = ["lease": lease, "revision": sample.revision, "sequence": sequence, "value": amplitude]
+            params["slot"] = slot
+            if activeFeedback != nil, !callback {
+                return try applyMutation(.feedbackSample(sample), child: child, method: "draft_sample", params: params,
+                                         id: request.id)
             }
-            if callback {
-                let observed = uniforms(scene).first { ($0["name"] as? String) == callbackUniform }?["values"] as? [Double]
-                guard ownsCallback(scene), wireInt(scene["rendered_revision"]) == revision,
-                      let values = observed, values.count == 1, abs(values[0] - Double(Float(amplitude))) <= 1e-6 else {
-                    throw WireError("sample_unobserved", "The native callback draw did not confirm the uniform value")
-                }
+            do {
+                let receipt = try child.mutate(callback ? "draft_callback" : "draft_sample", params, id: request.id)
+                return try confirmSample(sample, receipt: receipt)
+            } catch let error as FeedbackReceiptError {
+                throw error.wire
+            } catch let error as WireError where error.code == "draft_state_lost" {
+                reset()
+                throw error
             }
-            let webgpu = scene["backend"] as? String == "webgpu"
-            if webgpu {
-                let samples = scene["draft_slots"] as? WireObject
-                guard let slot = slot, wireInt(scene["rendered_revision"]) == revision,
-                      wireNumber(samples?[slot]) == Double(Float(amplitude)) else {
-                    throw WireError("sample_unobserved", "The native WebGPU draw did not confirm the OSC sample")
-                }
-            }
-            return snapshot(scene, receipt: callback || webgpu ? receipt : nil)
         }
+    }
+
+    private func confirmSample(_ sample: Sample, receipt: WireObject) throws -> WireObject {
+        guard let result = receipt["result"] as? WireObject, result["lease"] as? String == sample.lease,
+              wireInt(result["sequence"]) == sample.sequence, let scene = result["scene"] as? WireObject,
+              wireInt(scene["frame"]) == wireInt(receipt["frame"]),
+              wireInt(receipt["revision"]) == sample.revision else {
+            throw WireError("sample_unobserved", "The native renderer did not draw the tagged sample")
+        }
+        let callback = sample.slot == nil
+        if callback {
+            let observed = uniforms(scene).first { ($0["name"] as? String) == callbackUniform }?["values"] as? [Double]
+            guard ownsCallback(scene), wireInt(scene["rendered_revision"]) == sample.revision,
+                  let values = observed, values.count == 1, abs(values[0] - Double(Float(sample.amplitude))) <= 1e-6 else {
+                throw WireError("sample_unobserved", "The native callback draw did not confirm the uniform value")
+            }
+        }
+        let webgpu = scene["backend"] as? String == "webgpu"
+        if webgpu {
+            let samples = scene["draft_slots"] as? WireObject
+            guard let slot = sample.slot, wireInt(scene["rendered_revision"]) == sample.revision,
+                  wireNumber(samples?[slot]) == Double(Float(sample.amplitude)) else {
+                throw WireError("sample_unobserved", "The native WebGPU draw did not confirm the OSC sample")
+            }
+        }
+        let feedback = try confirmedFeedback(scene, result: result, descriptor: activeFeedback?.descriptor,
+                                             identity: activation, sourceDigest: activeDigest,
+                                             minimumStep: (activeFeedback?.step ?? 0) + 1)
+        if feedback != nil {
+            guard wireInt(scene["draft_sample_sequence"]) == sample.sequence,
+                  sample.sequence > feedbackSampleSequence else { throw FeedbackReceiptError() }
+            feedbackSampleSequence = sample.sequence
+        }
+        activeFeedback = feedback
+        return snapshot(scene, receipt: callback || webgpu ? receipt : nil, feedback: feedback)
     }
 
     private func withRenderer(start: Bool = false, _ operation: (DraftRenderer) throws -> WireObject) throws -> WireObject {
@@ -689,14 +851,23 @@ final class Draft {
     private func state() throws -> WireObject {
         try settleUnknown()
         let current = try renderer?.query("get_scene") ?? [:]
-        return snapshot(current)
+        if current["draft_device_lost"] as? Bool == true { return snapshot(current) }
+        do {
+            let feedback = try confirmedFeedback(current, descriptor: activeFeedback?.descriptor,
+                                                 identity: activation, sourceDigest: activeDigest,
+                                                 minimumStep: activeFeedback?.step ?? 0)
+            if let feedback = feedback { activeFeedback = feedback }
+            return snapshot(current, feedback: feedback)
+        } catch let error as FeedbackReceiptError {
+            throw error.wire
+        }
     }
 
     private func ownsCallback(_ scene: WireObject) -> Bool {
         (scene["draft_activation"] as? WireObject)?["callback_uniform"] as? String == callbackUniform
     }
 
-    private func snapshot(_ scene: WireObject, receipt: WireObject? = nil) -> WireObject {
+    private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
         var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
                                   "revision": revision, "uniforms": uniforms(scene), "webgpuAuto": true,
                                   "slots": slots.keys.sorted().compactMap { slots[$0] },
@@ -708,6 +879,7 @@ final class Draft {
         }
         if let samples = scene["draft_slots"] as? WireObject { result["samples"] = samples }
         if let receipt = receipt { result["receipt"] = receipt }
+        result["selfFeedback"] = feedback?.fields
         if ownsCallback(scene) { result["callbackUniform"] = callbackUniform }
         if let digest = activeDigest { result["sourceDigest"] = digest }
         if let active = activation { result.merge(active) { old, _ in old } }

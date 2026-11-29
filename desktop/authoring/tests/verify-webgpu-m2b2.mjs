@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
+import { verifySelfFeedback } from "./verify-webgpu-self-feedback.mjs";
 
 const options = parseArgs({ options: {
   host: { type: "string" },
@@ -17,9 +18,13 @@ const options = parseArgs({ options: {
   electron: { type: "string" },
   editor: { type: "string" },
   conversion: { type: "boolean" },
+  feedback: { type: "boolean" },
+  "feedback-normal": { type: "boolean" },
+  "feedback-live": { type: "boolean" },
 } }).values;
-if (!options.host || !options.output) {
-  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion]");
+if (!options.host || !options.output ||
+    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"]].filter(Boolean).length > 1) {
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live]");
 }
 
 const exec = promisify(execFile);
@@ -82,12 +87,12 @@ async function availablePort() {
   return port;
 }
 
-function rpc(path, method, params = {}) {
+function rpc(path, method, params = {}, id = randomUUID()) {
   return new Promise((done, reject) => {
     const connection = createConnection(path);
     connection.setTimeout(5000, () => connection.destroy(new Error("Native reply timed out")));
     connection.on("error", reject);
-    connection.on("connect", () => connection.write(JSON.stringify({ id: randomUUID(), method, params }) + "\n"));
+    connection.on("connect", () => connection.write(JSON.stringify({ id, method, params }) + "\n"));
     let text = "";
     connection.setEncoding("utf8").on("data", chunk => {
       text += chunk;
@@ -105,7 +110,12 @@ async function startHost() {
   const state = linux ? await mkdtemp("/tmp/vosc-m2b2-host-") : null;
   const args = linux ? ["serve", "--state-dir", state, "--bind", "127.0.0.1",
     "--bootstrap-port", String(ports[0]), "--rpc-port", String(ports[1]), "--no-discovery"] : [];
-  const proc = spawn(hostCommand, args, { env: { ...process.env, VOSC_DRAFT_WEBGPU_TEST_TIME: testTime },
+  const env = { ...process.env };
+  delete env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
+  delete env.VOSC_DRAFT_WEBGPU_TEST_TIME;
+  if (!options["feedback-normal"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+  if (options.feedback) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
+  const proc = spawn(hostCommand, args, { env,
     stdio: ["pipe", "pipe", "pipe"] });
   proc.on("error", error => { records.hostError = String(error); });
   if (state) proc.once("close", () => void rm(state, { recursive: true, force: true }));
@@ -291,7 +301,7 @@ async function pair(editor, host, remembered = false) {
   // via a normal New command below, which also refreshes the visible React view.
 }
 
-async function connectNative(host, editor) {
+async function connectNative(host, editor, active = "webgpu") {
   const status = await until("the paired host's own native renderer", async () => {
     const { stdout } = await exec("/bin/ps", ["-axo", "pid=,ppid=,command="]);
     for (const row of stdout.split("\n")) {
@@ -301,16 +311,17 @@ async function connectNative(host, editor) {
       const info = await lstat(path);
       assert.ok(info.isSocket() && info.uid === process.getuid() && (info.mode & 0o777) === 0o600);
       const native = await rpc(path, "draft_m1_status");
-      if (!native.ok || native.result.active !== "webgpu") continue;
+      if (!native.ok || native.result.active !== active) continue;
       assert.equal(native.result.pid, Number(child[1]));
       return { socket: path, ...native.result };
     }
     return null;
   });
-  assert.match(status.backend, new RegExp(expectedBackend, "i"));
-  assert.ok(status.webgpu_context > 0 && status.webgpu_visible);
+  assert.match(status.backend, new RegExp(active === "webgpu" ? expectedBackend : "OpenGL", "i"));
+  if (active === "webgpu") assert.ok(status.webgpu_context > 0 && status.webgpu_visible);
+  else assert.ok(status.opengl_visible && !status.webgpu_visible);
   records.previews.push({ pid: status.pid, adapter: status.adapter, backend: status.backend, context: status.webgpu_context });
-  assert.equal((await editor.view()).reflected.backend, "webgpu");
+  assert.equal((await editor.view()).reflected.backend, active);
   return status;
 }
 
@@ -489,7 +500,7 @@ async function map(editor, name, component, label, low, high) {
   return slot;
 }
 
-async function sample(editor, fixture, amplitude, value) {
+async function sample(editor, fixture, amplitude, value, name = controlName, component = 0) {
   const before = await editor.view();
   for (let attempt = 0; attempt < 5; ++attempt) {
     await delay(40);
@@ -502,7 +513,7 @@ async function sample(editor, fixture, amplitude, value) {
       assert.equal(view.samplePort, before.samplePort);
       assert.equal(view.reflected.revision, before.reflected.revision);
       if (view.drawnReceipt?.id !== before.drawnReceipt?.id && view.drawnReceipt?.result?.sequence > 0 &&
-          view.reflected.samples?.[fixture.slot] === amplitude && valueIs(view, controlName, 0, value)) {
+          view.reflected.samples?.[fixture.slot] === amplitude && valueIs(view, name, component, value)) {
         return view;
       }
       await delay(60);
@@ -1033,6 +1044,20 @@ async function main() {
   try {
     editor = await startEditor();
     await pair(editor, host);
+    if (options.feedback || options["feedback-normal"] || options["feedback-live"]) {
+      await verifySelfFeedback(editor, host, {
+        authoring, output, records, expectedBackend, log, rpc, until, connectNative, run,
+        newDraft, save, openDraft, restore, applyFixed, map, sample,
+        async restartEditor() {
+          await editor.close();
+          editor = null;
+          editor = await startEditor();
+          await pair(editor, host, true);
+          return editor;
+        },
+      }, options["feedback-normal"] ? "normal" : options["feedback-live"] ? "live" : "held");
+      return;
+    }
     if (options.conversion) {
       await conversionProof(editor, host);
       log("PASS " + expectedBackend + " paired Editor Hydra to GLSL (" + Object.keys(records.draws).length + " captured draws)");

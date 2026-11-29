@@ -35,7 +35,12 @@ struct GlslProfileResult {
 };
 
 GlslProfileResult classifyGlsl(std::string_view source);
-std::vector<GlslControl> catalogWgslControls(std::string_view source);
+struct WgslDraftInterface {
+    std::vector<GlslControl> controls;
+    bool selfFeedback = false;
+};
+
+WgslDraftInterface catalogWgslDraftInterface(std::string_view source);
 
 struct GlslTranslationTools {
     std::filesystem::path directory;
