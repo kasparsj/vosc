@@ -78,7 +78,8 @@ osc(11, 0.18, 0.7)
 ```
 
 JavaScript helpers and loops can build a chain during Run. The patch surface supports
-one output and constant transform arguments, plus the blend parameter described above.
+constant transform arguments and the blend parameter described above. It also supports
+the two-output OpenGL feedback graph below.
 
 ## Use previous-frame feedback
 
@@ -112,6 +113,17 @@ Declare one `out vec4` at location and index zero and omit additional preprocess
 #endif
 uniform sampler2D u_vosc_previous;
 ```
+
+## Run two-output feedback
+
+Open **Feedback Relay (OpenGL)** from the Editor Library and choose **Run** on a
+paired Render Host with two-output Hydra support. If a WebGPU preview is active,
+close its window before running this example.
+
+In `o0`, `src(o0)` samples the previous completed frame and blends it with an
+oscillator. In `o1`, `src(o0)` samples the new `o0` frame and colors it for display.
+Increase `trail` to keep more of the previous pattern. **Export replay** saves both
+passes together for standalone playback on a matching renderer.
 
 ## Map OSC input
 
