@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -118,6 +119,61 @@ void testProfile() {
     assert(webgpu::classifyGlsl(std::string(128 * 1024 + 1, '\n')).status == ProfileStatus::Error);
 }
 
+void testNativeControlCatalog() {
+    using webgpu::catalogWgslControls;
+    assert(catalogWgslControls(R"(
+        /* Nested /* comment */ @group(0) @binding(1) var<uniform> ignore: f32; */
+        struct Frame { resolution: vec2f, time: f32 }
+        @group(0) @binding(0) var<uniform> frame: Frame;
+    )").empty());
+    const auto mixed = catalogWgslControls(R"(
+        @binding(1u) @group(0,)
+        var<uniform> controls: Controls;
+        struct Controls {
+            @align(16) gain: f32,
+            @align(16) pair: vec2<f32>,
+            @align(16) tint: vec3f,
+            @align(16) markers: vec4<f32>
+        }
+        @fragment fn fs_main() -> @location(0) vec4f {
+            // controls.tint remains inactive and reserves its lane.
+            return vec4f((controls).pair, controls.gain, controls.markers.w);
+        }
+    )");
+    assert(mixed.size() == 4);
+    for (std::size_t index = 0; index < mixed.size(); ++index) {
+        assert(mixed[index].offset == index * 16 && mixed[index].arity == index + 1);
+        assert((mixed[index].defaultValue == std::array<float, 4>{0, 0, 0, 0}));
+        assert(mixed[index].active == (index != 2));
+    }
+    const std::string binding = "@group(0) @binding(1) var<uniform> controls: Controls;\n";
+    const auto alias = catalogWgslControls(binding + "struct Controls { @align(16) gain: f32 }\n"
+        "@fragment fn fs_main() -> @location(0) vec4f { let copy = controls; return vec4f(copy.gain); }");
+    assert(alias.size() == 1 && alias[0].active);
+    const auto called = catalogWgslControls(binding + "struct Controls { @align(16) other: f32, @align(16) shown: f32 }\n"
+        "fn transform(c: Controls) -> Controls { return Controls(0.0, c.other); }\n"
+        "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(transform((controls)).shown); }");
+    assert(called.size() == 2 && called[0].active && called[1].active);
+    const auto invalid = [&](const std::string& source, std::string_view problem) {
+        try {
+            catalogWgslControls(source);
+            assert(false);
+        } catch (const std::invalid_argument& error) {
+            assert(std::string_view(error.what()).find(problem) != std::string_view::npos);
+        }
+    };
+    invalid(binding + "struct Controls { gain: f32 }", "@align(16)");
+    invalid(binding + "struct Controls { @align(32) gain: f32 }", "@align(16)");
+    invalid(binding + "struct Controls { @align(16) gain: vec2<i32> }", "require f32");
+    invalid(binding + "struct Controls { @align(16) resolution: vec2f }", "reserved");
+    invalid(binding + binding, "only one");
+    invalid(binding + "alias Controls = f32;", "Declare a struct");
+    std::string tooMany = binding + "struct Controls {\n";
+    for (std::size_t index = 0; index < 129; ++index)
+        tooMany += "@align(16) field" + std::to_string(index) + ": f32,\n";
+    invalid(tooMany + "}", "at most 128");
+}
+
 void requireSuccess(const GlslTranslationResult& result) {
     for (const auto& item : result.diagnostics) std::cerr << item.line << ' ' << item.message << '\n';
     assert(result.status == JobStatus::Success);
@@ -138,11 +194,17 @@ void testCompilers(const fs::path& toolPackage, const fs::path& fixtureDirectory
     const auto result = run(toolPackage, Shader);
     requireSuccess(result);
     assert(result.controls.size() == 4);
+    for (const auto& control : result.controls) assert(control.active);
     assert(result.wgsl.find("@group(0u) @binding(0u)") != result.wgsl.npos);
     assert(result.wgsl.find("@group(0u) @binding(1u)") != result.wgsl.npos);
     const auto repeated = run(toolPackage, Shader);
     requireSuccess(repeated);
     assert(result.artifactDigest == repeated.artifactDigest && result.compilerIdentity == repeated.compilerIdentity);
+
+    const auto shadowed = run(toolPackage, Prefix + "uniform float gain;\n"
+        "void main() { float gain = 0.2; color = vec4(gain); }\n");
+    requireSuccess(shadowed);
+    assert(shadowed.controls.size() == 1 && !shadowed.controls.front().active);
 
     const auto error = run(toolPackage, Prefix + "uniform float value;\nvoid main() {\n    color = undefinedName;\n}\n");
     assert(error.status == JobStatus::Error && !error.diagnostics.empty() && error.diagnostics[0].line == 5);
@@ -200,6 +262,7 @@ int main(int argc, char** argv) {
     if (program.filename() == "glslang") return fakeCompiler(program);
     assert(argc == 4);
     testProfile();
+    testNativeControlCatalog();
     testCompilers(argv[1], argv[2]);
     testChild(argv[3]);
     std::cout << "GLSL profile and compiler worker checks passed\n";

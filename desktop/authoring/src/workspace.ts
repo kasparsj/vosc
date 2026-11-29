@@ -1147,7 +1147,7 @@ export class Workspace {
     const observed = this.receive(state, true);
     this.unknownCommit = null;
     const rendering: AcceptedRendering | undefined = prepared.backend === "opengl" ? { backend: "opengl" } :
-      prepared.backend === "webgpu" ? prepared.artifactDigest && prepared.compilerIdentity ?
+      webgpu ? prepared.artifactDigest && prepared.compilerIdentity ?
         { backend: "webgpu", artifactDigest: prepared.artifactDigest, compilerIdentity: prepared.compilerIdentity } :
         { backend: "webgpu" } : attempt.rendering;
     this.adopt(observed, project, pending, attempt.restoring ? this.document?.controls : undefined,
@@ -1443,16 +1443,36 @@ export class Workspace {
         !state.slots.some(item => item.id === slot)) return Promise.resolve();
     const context = this.context;
     const sequence = ++lease.sampleSequence;
-    const delivery = lease.host.rpc("sample", { lease: lease.id, sequence, slot, value }, state)
+    const id = randomUUID();
+    const current = () => context === this.context && lease === this.lease &&
+      state.epoch === this.state?.epoch && state.revision === this.state?.revision &&
+      state.commitID === this.state?.commitID && !this.unknownCommit;
+    const delivery = lease.host.rpc("sample", { lease: lease.id, sequence, slot, value }, state, id)
       .then(raw => {
-        if (context !== this.context || state.revision !== this.state?.revision || this.unknownCommit) return;
+        if (!current()) return;
         const drawn = raw as ReflectedDraft | null;
         if (!drawn || drawn.lease !== lease.id || drawn.epoch !== state.epoch || drawn.revision !== state.revision) {
           throw new HostError("sample_unobserved", "The render host did not confirm the OSC sample.");
         }
+        if (state.webgpuControls) {
+          const receipt = drawn.receipt;
+          const scene = receipt?.result?.scene;
+          const activation = scene?.draft_activation as Record<string, unknown> | undefined;
+          if (drawn.backend !== "webgpu" || drawn.target !== state.target || drawn.sourceDigest !== state.sourceDigest ||
+              drawn.commitID !== state.commitID || drawn.needsRestore ||
+              receipt?.id !== id || receipt.status !== "rendered" || receipt.revision !== state.revision ||
+              !Number.isSafeInteger(receipt.frame) || drawn.frame !== receipt.frame || scene?.frame !== receipt.frame ||
+              scene.rendered_revision !== state.revision || scene.backend !== "webgpu" ||
+              activation?.lease !== lease.id || activation.commit_id !== state.commitID ||
+              activation.source_digest !== state.sourceDigest || receipt.result?.lease !== lease.id ||
+              receipt.result.sequence !== sequence || drawn.samples?.[slot] !== Math.fround(value)) {
+            throw new HostError("sample_unobserved", "The render host did not confirm the WebGPU OSC draw.");
+          }
+          this.acknowledged = { epoch: state.epoch, revision: state.revision, receipt };
+        }
         this.receive(drawn);
       }).catch(error => {
-        if (context !== this.context || state.revision !== this.state?.revision) return;
+        if (!current()) return;
         if (error instanceof HostError && ["busy", "sample_rate", "stale_revision"].includes(error.code)) return;
         this.acknowledged = null;
         this.samples.stop();

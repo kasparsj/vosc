@@ -57,7 +57,8 @@ const server = net.createServer(connection => {
         reply({ result: {
           preview, pid: process.pid, root: process.cwd(), args: process.argv.slice(2),
           osc: process.env.VOSC_OSC_PORT ?? null, preload: process.env.LD_PRELOAD ?? null,
-          library: process.env.LD_LIBRARY_PATH, shaderTools: process.env.VOSC_DRAFT_SHADER_TOOLS, calls,
+          library: process.env.LD_LIBRARY_PATH, shaderTools: process.env.VOSC_DRAFT_SHADER_TOOLS,
+          testTime: process.env.VOSC_DRAFT_WEBGPU_TEST_TIME ?? null, calls,
         } });
         break;
       case "wrong-id":
@@ -106,6 +107,8 @@ test("private native startup, exact receipt recovery and owned cleanup", async (
   process.env.VOSC_OSC_PORT = "1337";
   const priorTools = process.env.VOSC_DRAFT_SHADER_TOOLS;
   process.env.VOSC_DRAFT_SHADER_TOOLS = "/untrusted/tools";
+  const priorTestTime = process.env.VOSC_DRAFT_WEBGPU_TEST_TIME;
+  process.env.VOSC_DRAFT_WEBGPU_TEST_TIME = "0.25";
   let renderer: NativeRenderer | undefined;
   let runtime: string | undefined;
   try {
@@ -123,6 +126,7 @@ test("private native startup, exact receipt recovery and owned cleanup", async (
     assert.equal(state.osc, null);
     assert.equal(state.library, join(installDirectory, "runtime-libs"));
     assert.equal(state.shaderTools, join(installDirectory, "renderer", "webgpu-tools"));
+    assert.equal(state.testTime, "0.25");
     const receipt = await renderer.mutate("draft_commit", {}, "exact");
     assert.equal(receipt.id, "exact");
     assert.equal(receipt.status, "rendered");
@@ -141,6 +145,8 @@ test("private native startup, exact receipt recovery and owned cleanup", async (
     else process.env.VOSC_OSC_PORT = priorPort;
     if (priorTools === undefined) delete process.env.VOSC_DRAFT_SHADER_TOOLS;
     else process.env.VOSC_DRAFT_SHADER_TOOLS = priorTools;
+    if (priorTestTime === undefined) delete process.env.VOSC_DRAFT_WEBGPU_TEST_TIME;
+    else process.env.VOSC_DRAFT_WEBGPU_TEST_TIME = priorTestTime;
     await renderer?.stop();
     await rm(installDirectory, { recursive: true, force: true });
   }

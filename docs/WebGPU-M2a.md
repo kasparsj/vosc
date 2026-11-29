@@ -40,9 +40,10 @@ struct Renderer {
 
 VOSC uses a fragment-visible layout with a 16-byte buffer. The framebuffer
 resolution in pixels starts at byte 0. Elapsed preview time in seconds
-starts at byte 8. The final four bytes are padding. WGSL previews currently
-support this renderer-owned buffer and one fragment pass. Inspector
-bindings, OSC slots, textures, and feedback are outside this profile.
+starts at byte 8. The final four bytes are padding. WGSL previews use one
+fragment pass. Add an optional second block for
+[Inspector and OSC controls](WebGPU-M2b.md#edit-webgpu-controls). Textures and
+feedback are outside this profile.
 
 ## Verify the packaged renderer
 

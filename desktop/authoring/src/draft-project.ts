@@ -259,8 +259,7 @@ export function parseDocument(value: unknown): DraftDocument {
           (value.language === "wgsl" && rendered.backend !== "webgpu") ||
           (translated ? !isDraftDigest(rendered.artifactDigest) || !isDraftDigest(rendered.compilerIdentity) :
             rendered.artifactDigest !== undefined || rendered.compilerIdentity !== undefined) ||
-          (rendered.backend === "webgpu" && (project.slots.length > 0 || project.bindings.length > 0 ||
-            artifact.callbackValue !== undefined))) {
+          (rendered.backend === "webgpu" && artifact.callbackValue !== undefined)) {
         throw new HostError("invalid_project", "The accepted draft contains invalid backend metadata.");
       }
       rendering = translated ? { backend: "webgpu", artifactDigest: rendered.artifactDigest as string,

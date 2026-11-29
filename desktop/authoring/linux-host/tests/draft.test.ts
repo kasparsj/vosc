@@ -400,6 +400,81 @@ test("Linux host recovers only a correlated WebGPU first-frame receipt and marks
   }
 });
 
+test("Linux host forwards WGSL mappings, reflects WebGPU controls, and returns the exact OSC draw", async t => {
+  const draft = new Draft(target, "/unused");
+  const mapping = { slot: slot.id, low: 0.125, high: 0.875 };
+  const bindings = { gain: { type: "float", components: [mapping] } };
+  const webgpuScene = (revision: number, frame: number, gain: number, sample = slot.default) => ({
+    ...nativeScene(revision, frame, gain, sample),
+    backend: "webgpu",
+    draft_activation: { lease, backend: "webgpu" },
+    draft_controls: {
+      gain: { gl_type: 0x1406, writable: true, rendered_value: [gain] },
+      resolution: { gl_type: 0x8b50, writable: false, rendered_value: [640, 480] },
+    },
+  });
+  let scene: NativeObject = { revision: 7 };
+  const native = {
+    running: true, supportsDraftWgsl: true, stop: async () => {},
+    query: async () => scene,
+    async mutate(method: string, params: NativeObject, id: string) {
+      if (method === "draft_prepare") {
+        assert.equal(params.language, "wgsl");
+        assert.deepEqual(params.bindings, bindings);
+        assert.deepEqual(params.slots, { [slot.id]: slot.default });
+        return { id, result: { token: params.token, bindings, conflicts: [] } };
+      }
+      if (method === "draft_commit") {
+        scene = webgpuScene(8, 101, 0.3125);
+        return { id, revision: 8, frame: 101, status: "rendered", result: {
+          scene, backend: "webgpu", first_frame: 101, lease, token: params.token,
+          source_digest: wgslIntent.sha256, control_digest: params.control_digest, commit_id: id,
+        } };
+      }
+      if (method === "draft_bind_uniform") {
+        assert.deepEqual(params.components, [{ fixed: 0.5 }]);
+        scene = webgpuScene(9, 102, 0.5);
+        return { id, revision: 9, frame: 102, status: "rendered", result: { scene, lease } };
+      }
+      assert.equal(method, "draft_sample");
+      assert.equal(params.revision, 9);
+      assert.equal(params.slot, slot.id);
+      scene = webgpuScene(9, 102 + Number(params.sequence), 0.5, 1);
+      return { id, revision: 9, frame: scene.frame, status: "rendered",
+        result: { scene, lease, sequence: params.sequence } };
+    },
+  };
+  t.mock.method(NativeRenderer, "start", async () => native as unknown as NativeRenderer);
+  try {
+    const cold = await draft.execute(request("reflect"));
+    const prepared = await draft.execute(request("run.prepare", cold, { ...wgslIntent, bindings, slots: [slot] }, "wgsl-prepare"));
+    const drawn = await draft.execute(request("run.commit", prepared, { lease, token: prepared.token }, "wgsl-commit"));
+    assert.equal(drawn.webgpuControls, true);
+    assert.deepEqual(drawn.uniforms, [
+      { name: "gain", owner: "layer", type: "float", writable: true, values: [0.3125] },
+      { name: "resolution", owner: "layer", type: "vec2", writable: false, values: [640, 480] },
+    ]);
+    await assert.rejects(draft.execute(request("uniform.set", drawn,
+      { mode: "fixed", name: "resolution", component: 0, value: 20 })), { code: "invalid_uniform" });
+    const bound = await draft.execute(request("uniform.set", drawn,
+      { mode: "fixed", name: "gain", component: 0, value: 0.5 }));
+    const sampled = await draft.execute(request("sample", bound, { lease, sequence: 1, slot: slot.id, value: 1 }, "sample-1"));
+    assert.equal(sampled.revision, 9);
+    assert.equal(sampled.commitID, "wgsl-commit");
+    assert.equal(sampled.frame, 103);
+    assert.deepEqual(sampled.samples, { [slot.id]: 1 });
+    const receipt = sampled.receipt as NativeObject;
+    assert.equal(receipt.id, "sample-1");
+    assert.equal(receipt.frame, sampled.frame);
+    assert.equal((receipt.result as NativeObject).sequence, 1);
+    await delay(20);
+    await assert.rejects(draft.execute(request("sample", sampled,
+      { lease, sequence: 2, slot: slot.id, value: 0 }, "sample-2")), { code: "sample_unobserved" });
+  } finally {
+    await draft.reset();
+  }
+});
+
 for (const selected of ["webgpu", "opengl"] as const) {
   test(`Linux host correlates negotiated ${selected} prepare, commit, and activation`, async t => {
     const draft = new Draft(target, "/unused");

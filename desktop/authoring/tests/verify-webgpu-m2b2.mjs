@@ -1,0 +1,759 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { createSocket } from "node:dgram";
+import { createWriteStream } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseArgs, promisify } from "node:util";
+
+const options = parseArgs({ options: {
+  host: { type: "string" },
+  output: { type: "string" },
+  electron: { type: "string" },
+  editor: { type: "string" },
+} }).values;
+if (!options.host || !options.output) {
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <linux launcher or test host app executable> --output <new evidence directory>");
+}
+
+const exec = promisify(execFile);
+const linux = process.platform === "linux";
+const hostCommand = resolve(options.host);
+const output = resolve(options.output);
+const authoring = fileURLToPath(new URL("../", import.meta.url));
+const electron = resolve(options.electron ?? resolve(authoring, "node_modules/.bin/electron"));
+const editorApp = resolve(options.editor ?? resolve(authoring, "build/app"));
+const expectedBackend = linux ? "Vulkan" : "Metal";
+const records = { backend: expectedBackend, previews: [], draws: {}, failures: {} };
+const profile = resolve(output, "editor-profile");
+const dialogFile = resolve(output, "dialog.json");
+const childLog = resolve(output, "editor.log");
+const hostLog = resolve(output, "host.log");
+const testTime = "0.25";
+const controlName = "u_hydra_mix";
+const fixed = 0.43;
+const scalar = value => [[value, 0.23, 0.57, 1]];
+
+const glsl = (declaration = "uniform float " + controlName + " = 0.37;", red = controlName) =>
+  "#version 330\n" + declaration + "\nout vec4 frag;\n" +
+  "void main() { frag = vec4(" + red + ", 0.23, 0.57, 1.0); }\n";
+const wgsl = "@group(0) @binding(1) var<uniform> controls: Controls;\n" +
+  "struct Controls { @align(16) " + controlName + ": f32, }\n" +
+  "@fragment fn fs_main() -> @location(0) vec4f {\n" +
+  "  return vec4f(controls." + controlName + ", 0.23, 0.57, 1.0);\n}\n";
+const hydra = 'setFunction({name:"proofDark",type:"color",inputs:[],glsl:"return vec4(0.0, 0.23, 0.57, 1.0);"});\n' +
+  'setFunction({name:"proofLight",type:"color",inputs:[],glsl:"return vec4(1.0, 0.23, 0.57, 1.0);"});\n' +
+  'osc().proofDark().blend(osc().proofLight(), param("mix", 0.37)).out();\n';
+const fixtures = [
+  { language: "glsl", button: "GLSL fragment", source: glsl(), initial: 0.37, low: 0.16, high: 0.79 },
+  { language: "wgsl", button: "WGSL fragment", source: wgsl, initial: 0, low: 0.27, high: 0.88 },
+  { language: "hydra-js", button: "Hydra patch", source: hydra, initial: 0.37, low: 0.38, high: 0.94 },
+].map(fixture => ({ ...fixture, path: resolve(output, fixture.language + ".vosc-draft") }));
+
+function log(label) {
+  process.stdout.write(label + "\n");
+}
+
+async function until(description, inspect, milliseconds = 15000) {
+  const deadline = Date.now() + milliseconds;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      const found = await inspect();
+      if (found) return found;
+    } catch (error) { last = error; }
+    await delay(60);
+  }
+  throw new Error("Timed out waiting for " + description, { cause: last });
+}
+
+async function availablePort() {
+  const server = createServer();
+  await new Promise((done, reject) => server.once("error", reject).listen(0, "127.0.0.1", done));
+  const port = server.address().port;
+  await new Promise(done => server.close(done));
+  return port;
+}
+
+function rpc(path, method, params = {}) {
+  return new Promise((done, reject) => {
+    const connection = createConnection(path);
+    connection.setTimeout(5000, () => connection.destroy(new Error("Native reply timed out")));
+    connection.on("error", reject);
+    connection.on("connect", () => connection.write(JSON.stringify({ id: randomUUID(), method, params }) + "\n"));
+    let text = "";
+    connection.setEncoding("utf8").on("data", chunk => {
+      text += chunk;
+      const end = text.indexOf("\n");
+      if (end < 0) return;
+      connection.destroy();
+      try { done(JSON.parse(text.slice(0, end))); }
+      catch (error) { reject(error); }
+    });
+  });
+}
+
+async function startHost() {
+  const ports = linux ? [await availablePort(), await availablePort()] : [];
+  const state = linux ? await mkdtemp("/tmp/vosc-m2b2-host-") : null;
+  const args = linux ? ["serve", "--state-dir", state, "--bind", "127.0.0.1",
+    "--bootstrap-port", String(ports[0]), "--rpc-port", String(ports[1]), "--no-discovery"] : [];
+  const proc = spawn(hostCommand, args, { env: { ...process.env, VOSC_DRAFT_WEBGPU_TEST_TIME: testTime },
+    stdio: ["pipe", "pipe", "pipe"] });
+  proc.on("error", error => { records.hostError = String(error); });
+  if (state) proc.once("close", () => void rm(state, { recursive: true, force: true }));
+  proc.stderr.pipe(createWriteStream(hostLog));
+  let endpoint;
+  const lines = createInterface({ input: proc.stdout });
+  lines.on("line", line => {
+    const row = JSON.parse(line);
+    if (row.event === "ready") endpoint = row;
+  });
+  const info = await until("host readiness", () => endpoint).catch(error => {
+    proc.kill();
+    throw error;
+  });
+  return { proc, info, async approve(request, fingerprint) {
+    if (linux) {
+      const { stdout } = await exec(hostCommand, ["pair", "approve", request, fingerprint, "--state-dir", state], { timeout: 5000 });
+      assert.equal(JSON.parse(stdout).fingerprint, fingerprint);
+    } else {
+      proc.stdin.write("approve " + request + " " + fingerprint + "\n");
+    }
+  } };
+}
+
+class Editor {
+  constructor(socket, proc) {
+    this.socket = socket;
+    this.proc = proc;
+    this.pending = new Map();
+    this.id = 0;
+    socket.addEventListener("message", ({ data }) => {
+      const row = JSON.parse(data);
+      if (row.id) this.pending.get(row.id)?.(row);
+    });
+  }
+
+  async command(method, params = {}) {
+    const id = ++this.id;
+    const result = await new Promise((done, reject) => {
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(method + " timed out")); }, 20000);
+      this.pending.set(id, row => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        if (row.error) reject(new Error(row.error.message));
+        else done(row.result);
+      });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+    return result;
+  }
+
+  async evaluate(expression) {
+    const result = await this.command("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  }
+
+  api(method, ...args) {
+    return this.evaluate("window.voscAuthoring[" + JSON.stringify(method) + "](..." + JSON.stringify(args) + ")");
+  }
+
+  view() { return this.api("workspace"); }
+
+  async click(label, selector = "button") {
+    await until("enabled Editor button " + label, () => this.evaluate(
+      "(() => { const button = Array.from(document.querySelectorAll(" + JSON.stringify(selector) +
+      ")).find(item => item.textContent.trim() === " + JSON.stringify(label) +
+      " && item.getClientRects().length && !item.disabled); if (!button) return false; button.click(); return true; })()"));
+  }
+
+  async field(id, value) {
+    await until("Editor field " + id, () => this.evaluate(
+      "(() => { const input = document.getElementById(" + JSON.stringify(id) +
+      "); if (!input || input.disabled) return false;" +
+      " const proto = input instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;" +
+      " Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, " + JSON.stringify(String(value)) + ");" +
+      " input.dispatchEvent(new Event(input instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true })); return true; })()"));
+  }
+
+  async edit(source) {
+    await until("CodeMirror source editor", () => this.evaluate(
+      "(() => { const editor = document.querySelector('.cm-content'); if (!editor) return false;" +
+      " editor.focus(); return document.activeElement === editor; })()"));
+    await this.command("Page.bringToFront");
+    const selectAll = { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: linux ? 2 : 4 };
+    await this.command("Input.dispatchKeyEvent", { type: "rawKeyDown", ...selectAll });
+    await this.command("Input.dispatchKeyEvent", { type: "keyUp", ...selectAll });
+    await this.command("Input.insertText", { text: source });
+    return until("edited source", async () => {
+      const view = await this.view();
+      return view.document?.source.text === source ? view : null;
+    });
+  }
+
+  async screenshot(name) {
+    const result = await this.command("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(resolve(output, name + ".png"), Buffer.from(result.data, "base64"));
+  }
+
+  async close() {
+    const done = new Promise(resolveExit => this.proc.once("exit", resolveExit));
+    try {
+      await this.api("closeDraftWindow", true).catch(() => {});
+      await Promise.race([done, delay(3000, null, { ref: false })]);
+    } finally {
+      this.socket.close();
+      if (this.proc.exitCode === null) this.proc.kill();
+    }
+  }
+}
+
+async function startEditor() {
+  const port = await availablePort();
+  const shim = resolve(output, "editor-dialogs.cjs");
+  // Drive the actual Editor app, including its real CodeMirror, preload, IPC, and
+  // HostClient. Only platform file pickers receive fixture paths instead of clicks.
+  await writeFile(shim, [
+    'const { dialog } = require("electron");',
+    'const { readFileSync } = require("node:fs");',
+    'const file = ' + JSON.stringify(dialogFile) + ';',
+    'const path = () => JSON.parse(readFileSync(file, "utf8")).path;',
+    'dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path()] });',
+    'dialog.showSaveDialog = async () => ({ canceled: false, filePath: path() });',
+    'const showMessageBox = dialog.showMessageBox.bind(dialog);',
+    'dialog.showMessageBox = async (window, options) => options.message === "Save changes to this draft?"',
+    '  ? { response: 1 } : showMessageBox(window, options);',
+    'require(' + JSON.stringify(resolve(editorApp, "main.cjs")) + ');',
+  ].join("\n"));
+  const flags = ["--user-data-dir=" + profile, "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=" + port];
+  const proc = spawn(electron, [...flags, shim], { stdio: ["ignore", "pipe", "pipe"] });
+  proc.on("error", error => { records.editorError = String(error); });
+  const logs = createWriteStream(childLog, { flags: "a" });
+  proc.stdout.pipe(logs, { end: false });
+  proc.stderr.pipe(logs, { end: false });
+  proc.once("exit", () => logs.end());
+  try {
+    const app = await until("Electron Debug Protocol", async () => {
+      if (proc.exitCode !== null) throw new Error("Editor exited with " + proc.exitCode);
+      const response = await fetch("http://127.0.0.1:" + port + "/json/list");
+      return (await response.json()).find(row => row.url === "vosc-authoring://app/");
+    });
+    const socket = new WebSocket(app.webSocketDebuggerUrl);
+    await new Promise((done, reject) => {
+      socket.addEventListener("open", done, { once: true });
+      socket.addEventListener("error", reject, { once: true });
+    });
+    const editor = new Editor(socket, proc);
+    await until("Editor preload", () => editor.evaluate("!!window.voscAuthoring"));
+    return editor;
+  } catch (error) {
+    proc.kill();
+    throw error;
+  }
+}
+
+async function pair(editor, host, remembered = false) {
+  const { info } = host;
+  const inspection = await editor.api("inspectHost", { host: "127.0.0.1", port: info.bootstrapPort }, info.target);
+  assert.equal(inspection.fingerprint, info.fingerprint);
+  if (remembered) {
+    await editor.api("connectPaired", inspection.fingerprint);
+  } else {
+    const pending = await editor.api("pairHost", inspection.fingerprint, "M2b.2 qualification Editor");
+    await host.approve(pending.request, pending.fingerprint);
+    await until("approved paired Editor", async () => (await editor.api("checkPairing")).state === "approved");
+    records.pairing = { target: info.target, hostFingerprint: info.fingerprint, controllerFingerprint: pending.fingerprint };
+  }
+  await until("paired workspace", async () => (await editor.view()).peer?.target === info.target);
+  // The view normally adopts peer changes from HostPane. Reopen the app's workspace
+  // via a normal New command below, which also refreshes the visible React view.
+}
+
+async function connectNative(host, editor) {
+  const status = await until("the paired host's own native renderer", async () => {
+    const { stdout } = await exec("/bin/ps", ["-axo", "pid=,ppid=,command="]);
+    for (const row of stdout.split("\n")) {
+      const child = row.trim().match(/^(\d+)\s+(\d+)\s+.*--draft-data-root (\/tmp\/vosc-draft-[A-Za-z0-9-]+)\/data\b.*--draft-preview\b/);
+      if (!child || Number(child[2]) !== host.proc.pid) continue;
+      const path = resolve(child[3], "control.sock");
+      const info = await lstat(path);
+      assert.ok(info.isSocket() && info.uid === process.getuid() && (info.mode & 0o777) === 0o600);
+      const native = await rpc(path, "draft_m1_status");
+      if (!native.ok || native.result.active !== "webgpu") continue;
+      assert.equal(native.result.pid, Number(child[1]));
+      return { socket: path, ...native.result };
+    }
+    return null;
+  });
+  assert.match(status.backend, new RegExp(expectedBackend, "i"));
+  assert.ok(status.webgpu_context > 0 && status.webgpu_visible);
+  records.previews.push({ pid: status.pid, adapter: status.adapter, backend: status.backend, context: status.webgpu_context });
+  assert.equal((await editor.view()).reflected.backend, "webgpu");
+  return status;
+}
+
+function sendSample(port, slot, value) {
+  const oscString = item => {
+    const bytes = Buffer.from(item);
+    const padded = Buffer.alloc(Math.ceil((bytes.length + 1) / 4) * 4);
+    bytes.copy(padded);
+    return padded;
+  };
+  const sample = Buffer.alloc(4);
+  sample.writeFloatBE(value);
+  const bytes = Buffer.concat([oscString("/input/data"), oscString(",sf"), oscString(slot), sample]);
+  return new Promise((done, reject) => {
+    const udp = createSocket("udp4");
+    udp.send(bytes, port, "127.0.0.1", error => {
+      udp.close();
+      if (error) reject(error);
+      else done();
+    });
+  });
+}
+
+function expectedPixel(expected, { x, y }, width, height) {
+  const index = expected.length === 1 ? 0 : (x >= width / 2 ? 1 : 0) + (y >= height / 2 ? 2 : 0);
+  return expected[index].map(channel => Math.round(channel * 255));
+}
+
+function closePixel(actual, expected, label) {
+  assert.equal(actual.length, 4);
+  for (let i = 0; i < actual.length; ++i) {
+    assert.ok(Math.abs(actual[i] - expected[i]) <= (i === 3 ? 0 : 2),
+      label + ": RGBA " + actual.join(",") + " differs from " + expected.join(","));
+  }
+}
+
+async function capture(label, native, view, expected, { receipt = view.drawnReceipt, sequence } = {}) {
+  const { socket } = native;
+  assert.equal(view.reflected.backend, "webgpu");
+  assert.ok(view.previewReady && receipt?.id);
+  assert.equal(receipt.status, "rendered");
+  assert.equal(receipt.revision, view.reflected.revision);
+  assert.equal(receipt.frame, receipt.result.scene.frame);
+  assert.equal(receipt.revision, receipt.result.scene.rendered_revision);
+  const status = (await rpc(socket, "draft_m1_status")).result;
+  assert.equal(status.pid, native.pid);
+  assert.equal(status.webgpu_context, native.webgpu_context);
+  const { result, error } = await rpc(socket, "draft_webgpu_test_frame", {
+    revision: receipt.revision, ...(sequence === undefined ? {} : { sample_sequence: sequence }),
+  });
+  assert.ok(result, JSON.stringify(error));
+  assert.equal(result.revision, receipt.revision);
+  assert.ok(result.frame >= receipt.frame);
+  if (sequence !== undefined) {
+    assert.equal(receipt.result.sequence, sequence);
+    assert.equal(result.sample_sequence, sequence);
+  }
+  const pixels = receipt.result.pixels;
+  assert.equal(pixels.length, 4);
+  const expectedPixels = pixels.map(pixel => expectedPixel(expected, pixel, result.width, result.height));
+  pixels.forEach((pixel, i) => closePixel(pixel.rgba, expectedPixels[i], label));
+  const path = resolve(output, label + ".png");
+  const png = Buffer.from(result.data_base64, "base64");
+  await writeFile(path, png);
+  const { stdout } = await exec("python3", ["-B", "-c", [
+    "import json,sys",
+    "from pathlib import Path",
+    "sys.path.insert(0, sys.argv[1])",
+    "from test_engine_api import png_pixels",
+    "w,h,image=png_pixels(Path(sys.argv[2]).read_bytes(),include_alpha=True)",
+    "assert [w,h] == json.loads(sys.argv[3])",
+    "print(json.dumps([image[y*w+x] for x,y in json.loads(sys.argv[4])]))",
+  ].join("\n"), resolve(authoring, "../../scripts"), path, JSON.stringify([result.width, result.height]),
+  JSON.stringify(pixels.map(({ x, y }) => [x, y]))]);
+  const pngPixels = JSON.parse(stdout);
+  pngPixels.forEach((rgba, i) => closePixel(rgba, expectedPixels[i], label + " PNG"));
+  records.draws[label] = {
+    receipt, sequence: result.sample_sequence, revision: result.revision, capturedFrame: result.frame,
+    values: view.reflected.uniforms, samples: view.reflected.samples, expectedPixels, pngPixels, png: label + ".png",
+    pngSha256: createHash("sha256").update(png).digest("hex"),
+  };
+}
+
+async function after(editor, label, predicate) {
+  return until(label, async () => {
+    const view = await editor.view();
+    return predicate(view) ? view : null;
+  });
+}
+
+function isBusy(message) {
+  return /operation is already in flight|private renderer is busy/i.test(message ?? "");
+}
+
+async function commitControl(editor, label, selector, description, predicate) {
+  for (let attempt = 0; attempt < 5; ++attempt) {
+    const alreadyDone = await editor.view();
+    if (predicate(alreadyDone)) return alreadyDone;
+    await editor.click(label, selector);
+    await delay(100);
+    const outcome = await until(description, async () => {
+      const view = await editor.view();
+      if (predicate(view)) return { view };
+      const error = await editor.evaluate("document.querySelector('#workspace-inspector [role=alert]')?.textContent");
+      return error ? { error } : null;
+    });
+    if (outcome.view) return outcome.view;
+    if (!isBusy(outcome.error)) throw new Error(description + ": " + outcome.error);
+    await delay(150);
+  }
+  throw new Error(description + ": renderer stayed busy");
+}
+
+async function run(editor, phase = "drawn") {
+  for (let attempt = 0; attempt < 5; ++attempt) {
+    const before = await editor.view();
+    await until("enabled Run button", () => editor.evaluate(
+      "(() => { const button = document.querySelector('.run-command'); if (!button || button.disabled) return false; button.click(); return true; })()"));
+    const next = await after(editor, "Run outcome " + phase, view =>
+      (view.run.phase === phase || view.run.phase === "failed") &&
+      view.run.attempt?.runSequence !== before.run.attempt?.runSequence);
+    if (next.run.phase === phase && !isBusy(next.run.message)) return next;
+    if (!isBusy(next.run.message)) throw new Error("Run failed: " + next.run.message);
+    await delay(150);
+  }
+  throw new Error("Run: renderer stayed busy");
+}
+
+async function finishReview(editor, accept, phase, firstReview) {
+  await editor.click(accept ? "Apply candidate" : "Cancel candidate");
+  const result = await after(editor, "mapping review " + phase, view =>
+    view.run.phase === phase && view.run.review?.token !== firstReview.run.review.token);
+  return result;
+}
+
+async function newDraft(editor, fixture) {
+  const before = await editor.view();
+  await editor.click("New");
+  await editor.click(fixture.button);
+  await after(editor, "new " + fixture.language + " draft", view =>
+    view.document?.id && view.document.id !== before.document?.id && view.document.language === fixture.language);
+  await editor.edit(fixture.source);
+}
+
+function valueIs(view, name, component, value) {
+  const observed = view.reflected?.uniforms.find(uniform => uniform.name === name)?.values[component];
+  return Number.isFinite(observed) && Math.abs(observed - Math.fround(value)) < 1e-6;
+}
+
+async function applyFixed(editor, name, component, value) {
+  const key = "binding-" + name + "-" + component;
+  const before = (await editor.view()).reflected.revision;
+  await editor.field(key + "-value", value);
+  return commitControl(editor, "Apply", "form:has(#" + key + "-mode) button", "drawn fixed control " + name, view =>
+    view.drawnReceipt?.revision > before && valueIs(view, name, component, value));
+}
+
+async function map(editor, name, component, label, low, high) {
+  await editor.field("slot-name", label);
+  const configured = await commitControl(editor, "Add slot", "button", "OSC slot " + label,
+    view => view.project?.slots.some(slot => slot.label === label));
+  const slot = configured.project.slots.find(slot => slot.label === label).id;
+  const key = "binding-" + name + "-" + component;
+  await editor.field(key + "-mode", "range");
+  await editor.field(key + "-slot", slot);
+  await editor.field(key + "-low", low);
+  await editor.field(key + "-high", high);
+  await commitControl(editor, "Apply", "form:has(#" + key + "-mode) button", "drawn mapping " + name,
+    view => view.project?.bindings.some(binding =>
+    binding.name === name && binding.component === component && binding.binding.mode === "range" &&
+    binding.binding.slot === slot && binding.binding.low === low && binding.binding.high === high));
+  await editor.click("Enable OSC input");
+  await after(editor, "open Editor UDP port", view => view.samplePort);
+  return slot;
+}
+
+async function sample(editor, fixture, amplitude, value) {
+  const before = await editor.view();
+  for (let attempt = 0; attempt < 5; ++attempt) {
+    await delay(40);
+    await sendSample(before.samplePort, fixture.slot, amplitude);
+    // The Editor can drop a UDP packet during reflection. Allow the draw to
+    // settle before sending another packet and require a new native receipt.
+    const deadline = Date.now() + 700;
+    while (Date.now() < deadline) {
+      const view = await editor.view();
+      assert.equal(view.samplePort, before.samplePort);
+      assert.equal(view.reflected.revision, before.reflected.revision);
+      if (view.drawnReceipt?.id !== before.drawnReceipt?.id && view.drawnReceipt?.result?.sequence > 0 &&
+          view.reflected.samples?.[fixture.slot] === amplitude && valueIs(view, controlName, 0, value)) {
+        return view;
+      }
+      await delay(60);
+    }
+  }
+  throw new Error("No drawn OSC receipt at amplitude " + amplitude);
+}
+
+async function save(editor, path) {
+  await writeFile(dialogFile, JSON.stringify({ path }));
+  await editor.click("Save draft…");
+  return until("saved draft " + path, async () => {
+    const document = JSON.parse(await readFile(path, "utf8"));
+    return (await editor.view()).document?.dirty === false ? document : null;
+  });
+}
+
+async function openDraft(editor, fixture) {
+  const generation = (await editor.view()).document?.generation;
+  await writeFile(dialogFile, JSON.stringify({ path: fixture.path }));
+  await editor.click("Open…");
+  return after(editor, "opened " + fixture.language + " draft", view =>
+    view.document?.language === fixture.language && view.document?.generation !== generation &&
+    Buffer.from(fixture.saved.source.base64, "base64").toString("utf8") === view.document?.source.text);
+}
+
+async function restore(editor, fixture) {
+  await editor.click("Restore preview");
+  return after(editor, "restored " + fixture.language + " preview", view =>
+    view.run.phase === "drawn" && view.reflected?.sourceDigest === fixture.saved.accepted.project.source.digest);
+}
+
+async function scalarProof(editor, host) {
+  let native;
+  for (const fixture of fixtures) {
+    log("Scalar controls and OSC in " + fixture.language);
+    await newDraft(editor, fixture);
+    const initial = await run(editor);
+    native ??= await connectNative(host, editor);
+    const initialControl = initial.reflected.uniforms.find(uniform => uniform.name === controlName);
+    assert.ok(initialControl.writable && valueIs(initial, controlName, 0, fixture.initial));
+    assert.equal(initial.reflected.slots.length, 0);
+    await capture(fixture.language + "-default", native, initial, scalar(fixture.initial));
+    const fixedDraw = await applyFixed(editor, controlName, 0, fixed);
+    await capture(fixture.language + "-fixed", native, fixedDraw, scalar(fixed));
+    fixture.slot = await map(editor, controlName, 0, fixture.language + " mix OSC", fixture.low, fixture.high);
+    for (const [amplitude, value] of [[0, fixture.low], [1, fixture.high]]) {
+      const drawn = await sample(editor, fixture, amplitude, value);
+      await capture(fixture.language + "-osc-" + amplitude, native, drawn, scalar(value),
+        { sequence: drawn.drawnReceipt.result.sequence });
+    }
+    const previous = fixtures.find(item => item !== fixture && item.slot);
+    if (previous) {
+      const prior = await editor.view();
+      await sendSample(prior.samplePort, previous.slot, 0);
+      await delay(150);
+      const retained = await editor.view();
+      assert.equal(retained.drawnReceipt.id, prior.drawnReceipt.id);
+      assert.deepEqual(Object.keys(retained.reflected.samples), [fixture.slot]);
+      await capture(fixture.language + "-ignores-other-draft", native, retained, scalar(fixture.high),
+        { sequence: retained.drawnReceipt.result.sequence });
+    }
+    await editor.screenshot(fixture.language + "-inspector");
+    await editor.edit(fixture.source + "\n// Compatible edit\n");
+    const compatible = await run(editor);
+    assert.equal(compatible.reflected.samples[fixture.slot], 1);
+    assert.deepEqual(compatible.project.bindings[0].binding,
+      { mode: "range", slot: fixture.slot, low: fixture.low, high: fixture.high });
+    await capture(fixture.language + "-compatible-first-draw", native, compatible, scalar(fixture.high));
+
+    await editor.edit(fixture.source + "\nINVALID_QUALIFICATION_SOURCE\n");
+    const broken = await run(editor, "failed");
+    assert.equal(broken.reflected.revision, compatible.reflected.revision);
+    assert.equal(broken.drawnReceipt.id, compatible.drawnReceipt.id);
+    await capture(fixture.language + "-broken-retained", native, broken, scalar(fixture.high));
+    fixture.saved = await save(editor, fixture.path);
+    assert.notEqual(fixture.saved.source.digest, fixture.saved.accepted.project.source.digest);
+    assert.equal(fixture.saved.accepted.rendering.backend, "webgpu");
+    assert.deepEqual(fixture.saved.accepted.project.slots.map(({ id }) => id), [fixture.slot]);
+  }
+  assert.equal(new Set(fixtures.map(({ slot }) => slot)).size, 3);
+  return native;
+}
+
+async function restoreProof(editor, host) {
+  let native;
+  for (const fixture of fixtures) {
+    log("Cold restore in " + fixture.language);
+    const opened = await openDraft(editor, fixture);
+    assert.equal(opened.previewReady, false);
+    const restored = await restore(editor, fixture);
+    native ??= await connectNative(host, editor);
+    const { rendering, project } = fixture.saved.accepted;
+    assert.equal(restored.reflected.artifactDigest, rendering.artifactDigest);
+    assert.equal(restored.reflected.compilerIdentity, rendering.compilerIdentity);
+    assert.deepEqual(restored.project.slots, project.slots);
+    assert.deepEqual(restored.project.bindings, project.bindings);
+    assert.deepEqual(restored.reflected.samples, { [fixture.slot]: 0 });
+    await capture(fixture.language + "-cold-restored", native, restored, scalar(fixture.low));
+    await editor.click("Enable OSC input");
+    await after(editor, "restored OSC port", view => view.samplePort);
+    const drawn = await sample(editor, fixture, 1, fixture.high);
+    await capture(fixture.language + "-restored-osc", native, drawn, scalar(fixture.high),
+      { sequence: drawn.drawnReceipt.result.sequence });
+    if (fixture.language === "hydra-js") {
+      assert.deepEqual(restored.document.acceptedArtifact.generated.source,
+        Buffer.from(project.source.base64, "base64").toString("utf8"));
+    }
+    await editor.edit(fixture.source + "\n// Corrected edit after restore\n");
+    const corrected = await run(editor);
+    assert.deepEqual(corrected.project.bindings, project.bindings);
+    await capture(fixture.language + "-corrected", native, corrected, scalar(fixture.high));
+  }
+  return native;
+}
+
+async function mappingProof(editor, native) {
+  log("Mapping review, cancellation, and forced first-draw rollback");
+  const [fixture] = fixtures;
+  await openDraft(editor, fixture);
+  await restore(editor, fixture);
+  await editor.click("Enable OSC input");
+  await after(editor, "mapping review OSC port", view => view.samplePort);
+  const retained = await sample(editor, fixture, 1, fixture.high);
+  const retainedSequence = retained.drawnReceipt.result.sequence;
+  for (const [label, source] of [
+    ["unused", glsl("uniform float " + controlName + " = 0.37;", "0.31")],
+    ["removed", glsl("", "0.31")],
+  ]) {
+    await editor.edit(source);
+    const review = await run(editor, "mapping_review");
+    assert.deepEqual(review.run.review.conflicts.map(({ name, reason }) => ({ name, reason })),
+      [{ name: controlName, reason: "inactive" }]);
+    records.failures[label] = review.run.review;
+    const cancelled = await finishReview(editor, false, "idle", review);
+    assert.equal(cancelled.drawnReceipt.id, retained.drawnReceipt.id);
+    assert.deepEqual(cancelled.project.bindings, retained.project.bindings);
+    await capture(label + "-cancelled", native, cancelled, scalar(fixture.high), { sequence: retainedSequence });
+  }
+  const retyped = glsl("uniform vec2 " + controlName + " = vec2(0.32, 0.41);\n" +
+    "uniform float replacement = 0.09;", "replacement + " + controlName + ".x * 0.25");
+  await editor.edit(retyped);
+  const review = await run(editor, "mapping_review");
+  assert.equal(review.run.review.conflicts[0].reason, "retyped");
+  const injection = await rpc(native.socket, "draft_webgpu_test_reject_next");
+  assert.ok(injection.ok, JSON.stringify(injection.error));
+  const failed = await finishReview(editor, true, "failed", review);
+  assert.match(failed.run.message, /Injected WebGPU first-frame failure/);
+  assert.equal(failed.drawnReceipt.id, retained.drawnReceipt.id);
+  assert.deepEqual(failed.project.bindings, retained.project.bindings);
+  await capture("retyped-rollback", native, failed, scalar(fixture.high), { sequence: retainedSequence });
+  records.failures.retyped = failed.run;
+  const stillMapped = await sample(editor, fixture, 0, fixture.low);
+  await capture("retyped-rollback-osc", native, stillMapped, scalar(fixture.low),
+    { sequence: stillMapped.drawnReceipt.result.sequence });
+  const reviewed = await run(editor, "mapping_review");
+  const accepted = await finishReview(editor, true, "drawn", reviewed);
+  assert.equal(accepted.document.pendingMappings[0].reason, "retyped");
+  assert.ok(valueIs(accepted, controlName, 0, 0.32) && valueIs(accepted, controlName, 1, 0.41));
+  await capture("retyped-accepted-fallback", native, accepted, scalar(0.17));
+  await until("compatible mapping target", () => editor.evaluate(
+    "(() => { const select = document.querySelector('.retained-mapping select'); if (!select) return false;" +
+    " select.value = 'replacement'; select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()"));
+  await editor.click("Stage remap");
+  await after(editor, "staged mapping", view => view.document?.pendingMappings.length === 0);
+  const remapped = await run(editor);
+  assert.deepEqual(remapped.project.bindings.find(binding => binding.name === "replacement").binding,
+    { mode: "range", slot: fixture.slot, low: fixture.low, high: fixture.high });
+  await capture("remapped-first-frame", native, remapped, scalar(fixture.low + 0.08));
+}
+
+const vectorNames = language => ["sentinel", "pairValue", language === "wgsl" ? "tint" : "tripleValue", "quadValue"];
+const vectorDefaults = [[0.13], [0.24, 0.36], [0.46, 0.58, 0.69], [0.71, 0.82, 0.93, 0.97]];
+function vectorSource(language) {
+  const isGlsl = language === "glsl";
+  const names = vectorNames(language);
+  const references = names.map(name => (isGlsl ? "" : "controls.") + name);
+  const [one, two, three, four] = references;
+  const color = isGlsl ? "vec4" : "vec4f";
+  const returns = isGlsl ? "frag = " : "return ";
+  const lines = [
+    "if (uv.y < 0.5 && uv.x < 0.5) { " + returns + color + "(" + one + ", " + two + ", 1.0); }",
+    "else if (uv.y < 0.5) { " + returns + color + "(" + three + ", 1.0); }",
+    "else if (uv.x < 0.5) { " + returns + color + "(" + four + ".rgb, 1.0); }",
+    "else { " + returns + color + "(" + four + ".a, " + two + ".y, " + three + ".z, 1.0); }",
+  ];
+  if (isGlsl) {
+    const types = ["float", "vec2", "vec3", "vec4"];
+    return "#version 330\nuniform vec2 resolution;\n" + types.map((type, i) => {
+      const value = vectorDefaults[i].join(", ");
+      return "uniform " + type + " " + names[i] + " = " +
+        (i === 0 ? value : type + "(" + value + ")") + ";";
+    }).join("\n") + "\nout vec4 frag;\nvoid main() {\n" +
+      "vec2 uv = vec2(gl_FragCoord.x, resolution.y - gl_FragCoord.y) / resolution;\n" +
+      lines.join("\n") + "\n}\n";
+  }
+  const types = ["f32", "vec2f", "vec3f", "vec4f"];
+  return "@group(0) @binding(1) var<uniform> controls: Controls;\nstruct Controls {\n" +
+    types.map((type, i) => "@align(16) " + names[i] + ": " + type + ",").join("\n") + "\n}\n" +
+    "@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {\n" + lines.join("\n") + "\n}\n";
+}
+
+function vectorsAsPixels([one, two, three, four]) {
+  return [[...one, ...two, 1], [...three, 1], [...four.slice(0, 3), 1], [four[3], two[1], three[2], 1]];
+}
+
+async function vectorProof(editor, native) {
+  for (const { language, button } of fixtures.slice(0, 2)) {
+    log("Mixed vector layout in " + language);
+    await newDraft(editor, { language, button, source: vectorSource(language) });
+    const initial = await run(editor);
+    const defaults = language === "glsl" ? vectorDefaults : vectorDefaults.map(lane => lane.map(() => 0));
+    await capture(language + "-vectors-default", native, initial, vectorsAsPixels(defaults));
+    assert.deepEqual(initial.reflected.uniforms.filter(item => !item.writable).map(item => item.name), ["resolution", "time"]);
+    const assigned = vectorDefaults.map(lane => lane.map(value => Number((0.99 - value).toFixed(2))));
+    let latest;
+    for (const [index, name] of vectorNames(language).entries()) {
+      for (const [component, value] of assigned[index].entries()) {
+        latest = await applyFixed(editor, name, component, value);
+      }
+    }
+    await capture(language + "-vectors-live", native, latest, vectorsAsPixels(assigned));
+    await editor.edit(vectorSource(language) + "\n// Recalculate lane values on the first frame\n");
+    await capture(language + "-vectors-first-frame", native, await run(editor), vectorsAsPixels(assigned));
+    const fixture = { language, path: resolve(output, language + "-vectors.vosc-draft") };
+    fixture.saved = await save(editor, fixture.path);
+    await openDraft(editor, fixture);
+    const restored = await restore(editor, fixture);
+    const ordered = bindings => [...bindings].sort((a, b) => a.name.localeCompare(b.name) || a.component - b.component);
+    assert.deepEqual(ordered(restored.project.bindings), ordered(fixture.saved.accepted.project.bindings));
+    await capture(language + "-vectors-restored", native, restored, vectorsAsPixels(assigned));
+  }
+  await newDraft(editor, { ...fixtures[1],
+    source: "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.63, 0.23, 0.57, 1.0); }\n" });
+  const noControls = await run(editor);
+  assert.ok(noControls.reflected.uniforms.every(item => !item.writable));
+  await capture("wgsl-no-control-block", native, noControls, scalar(0.63));
+}
+
+async function main() {
+  await mkdir(output, { mode: 0o700 });
+  const host = await startHost();
+  let editor;
+  try {
+    editor = await startEditor();
+    await pair(editor, host);
+    await scalarProof(editor, host);
+    await editor.close();
+    editor = null;
+    editor = await startEditor();
+    await pair(editor, host, true);
+    const native = await restoreProof(editor, host);
+    await mappingProof(editor, native);
+    await vectorProof(editor, native);
+    log("PASS " + expectedBackend + " paired Editor controls (" + Object.keys(records.draws).length + " drawn frames)");
+  } catch (error) {
+    if (editor) {
+      records.lastWorkspace = await editor.view().catch(() => null);
+      await editor.screenshot("last-editor").catch(() => {});
+    }
+    throw error;
+  } finally {
+    if (editor) await editor.close();
+    if (linux) host.proc.kill();
+    else host.proc.stdin.end("stop\n");
+    await writeFile(resolve(output, "evidence.json"), JSON.stringify(records, null, 2) + "\n");
+  }
+}
+
+await main();

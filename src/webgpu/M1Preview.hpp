@@ -30,15 +30,18 @@ public:
 #endif
     bool pollPreparation();
     void cancelPreparation();
+    void setPreparedControls(const std::vector<ControlLane>& controls);
     void presentPrepared(bool rejectFrame = false);
     ~M1Preview();
     void draw();
+    void drawWithControls(const std::vector<ControlLane>& controls);
     bool visible() const;
     bool shouldClose() const;
     bool hasDevice() const;
     bool deviceLost() const;
 
     std::array<Pixel, 4> pixels{};
+    float presentedTime = 0;
     std::string backend;
     std::string adapter;
     uint64_t frames = 0;

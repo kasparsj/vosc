@@ -26,9 +26,38 @@ zero. Each uniform uses a 16-byte lane in the second uniform buffer.
 [Native WGSL interface](WebGPU-M2a.md#shader-interface)
 
 Textures, feedback, extra passes, Editor callbacks, layer-owned uniforms,
-and existing editable mappings use the OpenGL path. The WebGPU Inspector
-shows the accepted backend and frame.
-Editing WebGPU uniform values and OSC mappings follows in M2b.2.
+and other unsupported GLSL features use the OpenGL path. The WebGPU
+Inspector shows the accepted backend, frame, and control values.
+
+## Edit WebGPU controls
+
+Run a draft, then use the Inspector to set a fixed value or map a component
+to an OSC slot and range. GLSL supports `float` and `vec2` through `vec4`.
+Hydra exposes scalar `param` values. Native WGSL can add a uniform struct
+at group 0, binding 1. Give each field `@align(16)` and use `f32` or
+`vec2f` through `vec4f`. The fields start at zero. The renderer supplies
+time and resolution through binding 0.
+
+```wgsl
+struct Controls {
+    @align(16) gain: f32,
+}
+@group(0) @binding(1) var<uniform> controls: Controls;
+
+@fragment fn fs_main() -> @location(0) vec4f {
+    return vec4f(controls.gain, 0.0, 0.0, 1.0);
+}
+```
+
+Each draft keeps its own slots and bindings. A successful Run keeps
+compatible mappings and the latest sample in the active draft. When a
+mapped control disappears or changes type, the Editor shows the mapping
+review before the replacement can draw. GLSL uses the compiler's active
+uniforms. A native WGSL control is available if the shader references its
+field or uses the whole control struct. Save keeps the working source and
+the last accepted source and controls. Restore uses the saved fixed
+values and slot defaults. Send a new OSC message to update the restored slot.
+[Send OSC to the Editor](../desktop/authoring/README.md#map-osc-input)
 
 ## Package the compiler tools
 
@@ -116,3 +145,41 @@ original M1 and M2a smokes.
 The Linux renderer used Release with `-fno-tree-dce` to work around the
 local GCC build failure. The macOS renderer used Xcode Debug with the
 package and tools ad hoc signed. Both builds enabled recovery testing.
+
+## Verify paired controls
+
+Build the Editor with the pinned Triode inputs. Stage a Dawn Render Host
+with `VOSC_RECOVERY_TESTING=1` in its renderer and the pinned shader tools.
+In a logged-in desktop session on each platform, run the Editor verifier
+with the path to that host's launcher and a new evidence directory.
+
+```bash
+node desktop/authoring/tests/verify-webgpu-m2b2.mjs \
+  --host "$host_launcher" --output "$scratch/paired-controls"
+```
+
+On Linux, use the staged `vosc-render-host` launcher. On macOS, use the
+following commands to build the helper app beside the staged `vosc.app`.
+The helper uses the Swift pairing and draft services with a separate test
+identity and preference domain.
+
+```bash
+test_host="$host_install/TestHost.app"
+test_identity="$scratch/QualificationHostIdentity.swift"
+mkdir -p "$test_host/Contents/MacOS"
+cp desktop/authoring/tests/webgpu-m2b2/Info.plist "$test_host/Contents/Info.plist"
+sed -e 's/com\.vosc\.render-host\.identity\.p256\.v1/org.vosc.webgpu-m2b2-qualification.identity.p256.v1/' \
+    -e 's/com\.vosc\.render-host\.certificate\.v1/org.vosc.webgpu-m2b2-qualification.certificate.v1/' \
+    desktop/authoring/host/HostIdentity.swift > "$test_identity"
+host_launcher="$test_host/Contents/MacOS/verify-webgpu-m2b2-host"
+xcrun swiftc -o "$host_launcher" \
+  desktop/authoring/host/{Wire,HostService,DraftRenderer,Draft}.swift \
+  "$test_identity" desktop/authoring/tests/webgpu-m2b2/main.swift
+codesign --force --sign - "$test_host"
+```
+
+The verifier opens a real Electron Editor, pairs it with the host, and
+sends OSC packets to the Editor's UDP relay. It saves pixel readbacks and
+drawn receipts for live controls, mapping review, rollback, and restored
+drafts. It also checks mixed vector lanes and their component order in
+GLSL and WGSL.

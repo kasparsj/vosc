@@ -122,7 +122,11 @@ export class NativeRenderer {
       env.VOSC_CONTROL_SOCKET = controlPath;
       env.VOSC_DRAFT_SHADER_TOOLS = join(options.installDirectory, "renderer", "webgpu-tools");
       const args = ["--draft-data-root", data, "--size", options.validation ? "160x120" : "640x480", "--fps", "30"];
-      if (!options.validation) args.push("--draft-preview");
+      if (!options.validation) {
+        args.push("--draft-preview");
+        const testTime = process.env.VOSC_DRAFT_WEBGPU_TEST_TIME;
+        if (testTime !== undefined) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+      }
 
       const log = await open(logPath, "wx", 0o600);
       try {

@@ -23,6 +23,7 @@ struct GlslControl {
     std::size_t arity;
     std::array<float, 4> defaultValue{};
     std::size_t offset;
+    bool active = true;
 };
 
 struct GlslProfileResult {
@@ -34,6 +35,7 @@ struct GlslProfileResult {
 };
 
 GlslProfileResult classifyGlsl(std::string_view source);
+std::vector<GlslControl> catalogWgslControls(std::string_view source);
 
 struct GlslTranslationTools {
     std::filesystem::path directory;

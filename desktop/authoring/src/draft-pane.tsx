@@ -120,10 +120,10 @@ export function DraftPane({ workspace, onWorkspace, onControl }: {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const draft = workspace?.project;
-  const webgpu = workspace?.document?.language === "wgsl" ||
-    workspace?.document?.acceptedArtifact?.backend === "webgpu";
   const reflected = workspace?.reflected;
   const ready = Boolean(workspace?.previewReady);
+  const controlsAvailable = !ready || reflected?.backend !== "webgpu" || reflected.webgpuControls === true;
+  const receiptFrame = reflected?.backend === "webgpu" ? workspace?.drawnReceipt?.frame : undefined;
   const pending = workspace?.document?.pendingMappings ?? [];
   const uniforms = ready ? reflected?.uniforms ?? [] : [];
   const callback = workspace?.callback;
@@ -161,10 +161,10 @@ export function DraftPane({ workspace, onWorkspace, onControl }: {
       <div><dt>Target</dt><dd>{reflected.target}</dd></div>
       <div><dt>Epoch</dt><dd>{reflected.epoch}</dd></div>
       <div><dt>Revision</dt><dd>{reflected.revision}</dd></div>
-      <div><dt>Frame</dt><dd>{reflected.frame ?? reflected.receipt?.frame ?? "Unavailable"}</dd></div>
+      <div><dt>Frame</dt><dd>{receiptFrame ?? reflected.frame ?? reflected.receipt?.frame ?? "Unavailable"}</dd></div>
       <div><dt>Drawn receipt</dt><dd>{workspace?.drawnReceipt?.id ?? "Unavailable"}</dd></div>
     </dl></details>}
-    {draft && !webgpu && <section className="feature-section" aria-labelledby="slots-heading">
+    {draft && controlsAvailable && <section className="feature-section" aria-labelledby="slots-heading">
       <h3 id="slots-heading">OSC slots</h3>
       <form className="form-fields" onSubmit={event => {
         event.preventDefault();
@@ -185,7 +185,7 @@ export function DraftPane({ workspace, onWorkspace, onControl }: {
           onClick={() => void act(async () => onWorkspace(await api.startSamples()))}>Enable OSC input</button>}
       </div>}
     </section>}
-    {draft && !webgpu && <section className="feature-section" aria-labelledby="uniforms-heading">
+    {draft && controlsAvailable && <section className="feature-section" aria-labelledby="uniforms-heading">
       <h3 id="uniforms-heading">Shader controls</h3>
       {callback && <div>
         <p><code>{CALLBACK_UNIFORM}</code> · {callback.active ? "Editor callback" : "Last confirmed"} · {callback.value.toFixed(4)}</p>

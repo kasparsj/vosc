@@ -247,9 +247,6 @@ final class Draft {
             definitions[id] = definition
             defaults[id] = definition["default"]
         }
-        if wgsl && (!requestedSlots.isEmpty || !intent.isEmpty) {
-            throw WireError("wgsl_controls_unsupported", "WGSL drafts currently support only the renderer uniform block")
-        }
         let fragment = try Fragment(request, wgsl: wgsl)
         stopValidator()
         return try withRenderer(start: true) { child in
@@ -628,7 +625,15 @@ final class Draft {
                     throw WireError("sample_unobserved", "The native callback draw did not confirm the uniform value")
                 }
             }
-            return snapshot(scene, receipt: callback ? receipt : nil)
+            let webgpu = scene["backend"] as? String == "webgpu"
+            if webgpu {
+                let samples = scene["draft_slots"] as? WireObject
+                guard let slot = slot, wireInt(scene["rendered_revision"]) == revision,
+                      wireNumber(samples?[slot]) == Double(Float(amplitude)) else {
+                    throw WireError("sample_unobserved", "The native WebGPU draw did not confirm the OSC sample")
+                }
+            }
+            return snapshot(scene, receipt: callback || webgpu ? receipt : nil)
         }
     }
 
@@ -659,9 +664,10 @@ final class Draft {
     }
 
     private func uniforms(_ scene: WireObject) -> [WireObject] {
-        guard let layer = (scene["layers"] as? [WireObject])?.first,
-              let shader = layer["shader"] as? WireObject,
-              let declarations = shader["uniforms"] as? WireObject else { return [] }
+        let layer = (scene["layers"] as? [WireObject])?.first
+        let shader = layer?["shader"] as? WireObject
+        let reported = scene["backend"] as? String == "webgpu" ? scene["draft_controls"] : shader?["uniforms"]
+        guard let declarations = reported as? WireObject else { return [] }
         return declarations.keys.sorted().compactMap { name in
             guard let declaration = declarations[name] as? WireObject,
                   let glType = wireInt(declaration["gl_type"]) else { return nil }
@@ -697,6 +703,9 @@ final class Draft {
                                   "needsRestore": needsRestore || scene["draft_device_lost"] as? Bool == true]
         if let frame = wireInt(scene["frame"]) { result["frame"] = frame }
         if let backend = scene["backend"] as? String { result["backend"] = backend }
+        if scene["backend"] as? String == "webgpu", scene["draft_controls"] is WireObject {
+            result["webgpuControls"] = true
+        }
         if let samples = scene["draft_slots"] as? WireObject { result["samples"] = samples }
         if let receipt = receipt { result["receipt"] = receipt }
         if ownsCallback(scene) { result["callbackUniform"] = callbackUniform }

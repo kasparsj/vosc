@@ -95,6 +95,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   frame?: number;
   backend?: DraftBackend;
   webgpuAuto?: boolean;
+  webgpuControls?: boolean;
   receipt?: DrawReceipt;
   token?: string;
   controlDigest?: string;

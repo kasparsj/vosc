@@ -121,11 +121,14 @@ struct M1Preview::State {
     wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
     wgpu::RenderPipeline pipeline;
     wgpu::Texture image;
+    wgpu::Texture controlImage;
     wgpu::Queue queue;
     wgpu::Buffer uniformBuffer;
     struct Bindings {
         wgpu::BindGroup group;
         wgpu::PipelineLayout layout;
+        wgpu::Buffer controlBuffer;
+        std::vector<ControlLane> controls;
         std::optional<float> fixedTime;
     };
     Bindings frameBindings;
@@ -145,12 +148,17 @@ struct M1Preview::State {
 
     void configure(uint32_t& width, uint32_t& height);
     Bindings makeBindings(const std::vector<ControlLane>& controls);
+    void writeControls(const Bindings& bindings, const std::vector<ControlLane>& controls);
     void compile();
+    float frameTime(const Bindings& bindings) const;
     void render(wgpu::CommandEncoder encoder, const wgpu::RenderPipeline& program,
-                const Bindings& bindings, const wgpu::Texture& target);
+                const Bindings& bindings, const wgpu::Texture& target, float time);
+    std::array<Pixel, 4> renderAndRead(const wgpu::RenderPipeline& program, const Bindings& bindings,
+                                     wgpu::Texture& target, uint32_t width, uint32_t height,
+                                     float time, Clock::time_point deadline);
     void gpuDone(Clock::time_point deadline);
     void checkValidation(Clock::time_point deadline);
-    void copyToSurface(const wgpu::Texture& target, const Clock::time_point* deadline);
+    void copyToSurface(const wgpu::Texture& target, const Clock::time_point* deadline, float time = 0);
 };
 
 M1Preview::M1Preview(GLFWwindow* outgoing) : state(std::make_unique<State>(outgoing)) {
@@ -308,6 +316,7 @@ void M1Preview::State::configure(uint32_t& width, uint32_t& height) {
 }
 
 M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<ControlLane>& controls) {
+    Bindings bindings;
     std::array<wgpu::BindGroupLayoutEntry, 2> entries{};
     std::array<wgpu::BindGroupEntry, 2> resources{};
     entries[0].binding = 0;
@@ -322,14 +331,15 @@ M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<Cont
         wgpu::BufferDescriptor descriptor;
         descriptor.size = controls.size() * sizeof(ControlLane);
         descriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::Uniform;
-        auto controlBuffer = device.CreateBuffer(&descriptor);
-        queue.WriteBuffer(controlBuffer, 0, controls.data(), descriptor.size);
+        bindings.controlBuffer = device.CreateBuffer(&descriptor);
+        bindings.controls = controls;
+        writeControls(bindings, controls);
         entries[1].binding = 1;
         entries[1].visibility = wgpu::ShaderStage::Fragment;
         entries[1].buffer.type = wgpu::BufferBindingType::Uniform;
         entries[1].buffer.minBindingSize = descriptor.size;
         resources[1].binding = 1;
-        resources[1].buffer = std::move(controlBuffer);
+        resources[1].buffer = bindings.controlBuffer;
         resources[1].size = descriptor.size;
     }
     const size_t count = controls.empty() ? 1 : 2;
@@ -344,7 +354,24 @@ M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<Cont
     wgpu::PipelineLayoutDescriptor layoutDescriptor;
     layoutDescriptor.bindGroupLayoutCount = 1;
     layoutDescriptor.bindGroupLayouts = &groupLayout;
-    return {device.CreateBindGroup(&bindDescriptor), device.CreatePipelineLayout(&layoutDescriptor), {}};
+    bindings.group = device.CreateBindGroup(&bindDescriptor);
+    bindings.layout = device.CreatePipelineLayout(&layoutDescriptor);
+    return bindings;
+}
+
+void M1Preview::State::writeControls(const Bindings& bindings, const std::vector<ControlLane>& controls) {
+    if (bindings.controls.size() != controls.size())
+        throw std::invalid_argument("The WebGPU control values do not match the prepared layout");
+    if (!controls.empty()) queue.WriteBuffer(bindings.controlBuffer, 0, controls.data(), controls.size() * sizeof(ControlLane));
+}
+
+void M1Preview::setPreparedControls(const std::vector<ControlLane>& controls) {
+    auto& gpu = *state;
+    if (gpu.phase != State::Preparation::ready)
+        throw std::runtime_error("There is no prepared WebGPU pipeline");
+    auto values = controls;
+    gpu.writeControls(gpu.candidateBindings, values);
+    gpu.candidateBindings.controls.swap(values);
 }
 
 void M1Preview::State::compile() {
@@ -383,45 +410,33 @@ M1Preview::M1Preview(GLFWwindow* outgoing, const std::string& fragment) : M1Prev
     presentPrepared();
 }
 
-void M1Preview::presentPrepared(bool rejectFrame) {
-    auto& gpu = *state;
-    if (gpu.phase != State::Preparation::ready)
-        throw std::runtime_error("There is no prepared WebGPU pipeline");
-    if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
-    if (deviceLost()) throw std::runtime_error("WebGPU device was lost");
-    const auto deadline = Clock::now() + frameTimeout;
-    auto stage = [&](auto work) {
-        gpu.device.PushErrorScope(wgpu::ErrorFilter::Validation);
-        try {
-            work();
-        } catch (...) {
-            gpu.checkValidation(deadline);
-            throw;
+std::array<M1Preview::Pixel, 4> M1Preview::State::renderAndRead(
+        const wgpu::RenderPipeline& program, const Bindings& bindings, wgpu::Texture& target,
+        uint32_t width, uint32_t height, float time, Clock::time_point deadline) {
+    std::array<Pixel, 4> samples{};
+    device.PushErrorScope(wgpu::ErrorFilter::Validation);
+    try {
+        if (!target) {
+            wgpu::TextureDescriptor imageDescriptor;
+            imageDescriptor.format = format;
+            imageDescriptor.size = {width, height, 1};
+            imageDescriptor.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
+            target = device.CreateTexture(&imageDescriptor);
         }
-        gpu.checkValidation(deadline);
-    };
-    wgpu::Texture candidateImage;
-    std::array<Pixel, 4> candidatePixels{};
-    stage([&] {
-        wgpu::TextureDescriptor imageDescriptor;
-        imageDescriptor.format = gpu.format;
-        imageDescriptor.size = {width, height, 1};
-        imageDescriptor.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
-        candidateImage = gpu.device.CreateTexture(&imageDescriptor);
         // Read four pixels from the same GPU image that the surface will present.
-        candidatePixels = {{{width / 4, height / 4, {}}, {3 * width / 4, height / 4, {}},
-                   {width / 4, 3 * height / 4, {}}, {3 * width / 4, 3 * height / 4, {}}}};
+        samples = {{{width / 4, height / 4, {}}, {3 * width / 4, height / 4, {}},
+                    {width / 4, 3 * height / 4, {}}, {3 * width / 4, 3 * height / 4, {}}}};
         wgpu::BufferDescriptor readbackDescriptor;
-        readbackDescriptor.size = bytesPerRow * candidatePixels.size();
+        readbackDescriptor.size = bytesPerRow * samples.size();
         readbackDescriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
-        auto readback = gpu.device.CreateBuffer(&readbackDescriptor);
-        auto encoder = gpu.device.CreateCommandEncoder();
-        gpu.render(encoder, gpu.compiled->handle, gpu.candidateBindings, candidateImage);
+        auto readback = device.CreateBuffer(&readbackDescriptor);
+        auto encoder = device.CreateCommandEncoder();
+        render(encoder, program, bindings, target, time);
         const wgpu::Extent3D onePixel{1, 1, 1};
-        for (size_t i = 0; i < candidatePixels.size(); ++i) {
+        for (size_t i = 0; i < samples.size(); ++i) {
             wgpu::TexelCopyTextureInfo from;
-            from.texture = candidateImage;
-            from.origin = {candidatePixels[i].x, candidatePixels[i].y, 0};
+            from.texture = target;
+            from.origin = {samples[i].x, samples[i].y, 0};
             wgpu::TexelCopyBufferInfo to;
             to.buffer = readback;
             to.layout.offset = i * bytesPerRow;
@@ -429,20 +444,38 @@ void M1Preview::presentPrepared(bool rejectFrame) {
             encoder.CopyTextureToBuffer(&from, &to, &onePixel);
         }
         auto commands = encoder.Finish();
-        gpu.queue.Submit(1, &commands);
+        queue.Submit(1, &commands);
         auto mapped = std::make_shared<bool>(false);
         auto map = readback.MapAsync(wgpu::MapMode::Read, 0, readbackDescriptor.size, waitOnly,
             [mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { *mapped = status == wgpu::MapAsyncStatus::Success; });
-        wait(gpu.instance, map, deadline, "WebGPU readback");
+        wait(instance, map, deadline, "WebGPU readback");
         if (!*mapped) throw std::runtime_error("Could not map the staged WebGPU image");
-        for (size_t i = 0; i < candidatePixels.size(); ++i) {
-            auto& rgba = candidatePixels[i].rgba;
+        for (size_t i = 0; i < samples.size(); ++i) {
+            auto& rgba = samples[i].rgba;
             if (readback.ReadMappedRange(i * bytesPerRow, rgba.data(), rgba.size()) != wgpu::Status::Success)
                 throw std::runtime_error("Could not read the staged WebGPU pixel");
-            if (gpu.format == wgpu::TextureFormat::BGRA8Unorm) std::swap(rgba[0], rgba[2]);
+            if (format == wgpu::TextureFormat::BGRA8Unorm) std::swap(rgba[0], rgba[2]);
         }
         readback.Unmap();
-    });
+    } catch (...) {
+        checkValidation(deadline);
+        throw;
+    }
+    checkValidation(deadline);
+    return samples;
+}
+
+void M1Preview::presentPrepared(bool rejectFrame) {
+    auto& gpu = *state;
+    if (gpu.phase != State::Preparation::ready)
+        throw std::runtime_error("There is no prepared WebGPU pipeline");
+    if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
+    if (deviceLost()) throw std::runtime_error("WebGPU device was lost");
+    const auto deadline = Clock::now() + frameTimeout;
+    wgpu::Texture candidateImage;
+    const float time = gpu.frameTime(gpu.candidateBindings);
+    const auto candidatePixels = gpu.renderAndRead(gpu.compiled->handle, gpu.candidateBindings,
+                                                   candidateImage, width, height, time, deadline);
     if (rejectFrame) throw std::runtime_error("Injected WebGPU first-frame failure");
 #ifdef __APPLE__
     // Cocoa needs a visible window for its first drawable. Keep the old
@@ -464,6 +497,33 @@ void M1Preview::presentPrepared(bool rejectFrame) {
     gpu.phase = State::Preparation::idle;
     gpu.image = std::move(candidateImage);
     pixels = candidatePixels;
+    presentedTime = time;
+    ++frames;
+}
+
+void M1Preview::drawWithControls(const std::vector<ControlLane>& controls) {
+    auto& gpu = *state;
+    if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
+    if (deviceLost()) throw std::runtime_error("WebGPU device was lost");
+    auto values = controls;
+    const auto deadline = Clock::now() + frameTimeout;
+    const float time = gpu.frameTime(gpu.activeBindings);
+    auto& bindings = gpu.activeBindings;
+    gpu.writeControls(bindings, values);
+    try {
+        gpu.instance.ProcessEvents();
+        const auto updatedPixels = gpu.renderAndRead(gpu.pipeline, bindings, gpu.controlImage,
+                                                     width, height, time, deadline);
+        gpu.copyToSurface(gpu.controlImage, &deadline);
+        std::swap(gpu.image, gpu.controlImage);
+        pixels = updatedPixels;
+    } catch (...) {
+        gpu.writeControls(bindings, bindings.controls);
+        gpu.controlImage = nullptr;
+        throw;
+    }
+    bindings.controls.swap(values);
+    presentedTime = time;
     ++frames;
 }
 
@@ -492,10 +552,14 @@ void M1Preview::State::checkValidation(Clock::time_point deadline) {
     if (!failure->empty()) throw std::runtime_error(*failure);
 }
 
+float M1Preview::State::frameTime(const Bindings& bindings) const {
+    return bindings.fixedTime.value_or(std::chrono::duration<float>(Clock::now() - started).count());
+}
+
 void M1Preview::State::render(wgpu::CommandEncoder encoder, const wgpu::RenderPipeline& program,
-                              const Bindings& bindings, const wgpu::Texture& target) {
+                              const Bindings& bindings, const wgpu::Texture& target, float time) {
     const std::array<float, 4> values{static_cast<float>(target.GetWidth()), static_cast<float>(target.GetHeight()),
-        bindings.fixedTime.value_or(std::chrono::duration<float>(Clock::now() - started).count()), 0.f};
+        time, 0.f};
     static_assert(sizeof(values) == rendererUniformBytes);
     queue.WriteBuffer(uniformBuffer, 0, values.data(), sizeof(values));
     wgpu::RenderPassColorAttachment color;
@@ -512,7 +576,7 @@ void M1Preview::State::render(wgpu::CommandEncoder encoder, const wgpu::RenderPi
     pass.End();
 }
 
-void M1Preview::State::copyToSurface(const wgpu::Texture& target, const Clock::time_point* deadline) {
+void M1Preview::State::copyToSurface(const wgpu::Texture& target, const Clock::time_point* deadline, float time) {
     wgpu::SurfaceTexture current;
     surface.GetCurrentTexture(&current);
     if (current.status != wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal &&
@@ -521,7 +585,7 @@ void M1Preview::State::copyToSurface(const wgpu::Texture& target, const Clock::t
                                  std::to_string(static_cast<int>(current.status)) + ")");
     if (deadline) device.PushErrorScope(wgpu::ErrorFilter::Validation);
     auto encoder = device.CreateCommandEncoder();
-    if (!deadline) render(encoder, pipeline, activeBindings, target);
+    if (!deadline) render(encoder, pipeline, activeBindings, target, time);
     wgpu::TexelCopyTextureInfo from;
     from.texture = target;
     wgpu::TexelCopyTextureInfo to;
@@ -541,7 +605,9 @@ void M1Preview::State::copyToSurface(const wgpu::Texture& target, const Clock::t
 void M1Preview::draw() {
     if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
     state->instance.ProcessEvents();
-    state->copyToSurface(state->image, nullptr);
+    const float time = state->frameTime(state->activeBindings);
+    state->copyToSurface(state->image, nullptr, time);
+    presentedTime = time;
     ++frames;
 }
 
