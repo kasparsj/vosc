@@ -243,6 +243,38 @@ void checkDraftComponents(const Json& components, const std::set<std::string>& s
     }
 }
 
+void checkDraftBindings(const Json& bindings, const std::set<std::string>& slots) {
+    for (const auto& [name, binding] : bindings.items()) {
+        text(name, 128, "uniform name");
+        keys(binding, {"components"}, {"type"});
+        checkDraftComponents(binding["components"], slots, 0);
+        if (binding.count("type") && !binding["type"].is_null() &&
+            text(binding["type"], 8, "uniform type") != draftUniformType(static_cast<int>(binding["components"].size())))
+            throw Invalid("invalid_params", "Saved uniform type does not match binding arity");
+    }
+}
+
+#ifdef VOSC_WEBGPU_M1
+void addWebGpuPixels(Json& result, const webgpu::M1Preview& preview) {
+    result["capture_width"] = preview.width;
+    result["capture_height"] = preview.height;
+    result["pixels"] = Json::array();
+    for (const auto& pixel : preview.pixels)
+        result["pixels"].push_back({{"x", pixel.x}, {"y", pixel.y}, {"rgba", pixel.rgba}});
+}
+
+#ifdef VOSC_RECOVERY_TESTING
+std::optional<float> webGpuTestTime() {
+    const char* input = std::getenv("VOSC_DRAFT_WEBGPU_TEST_TIME");
+    if (!input || !*input) return {};
+    char* end = nullptr;
+    const float value = std::strtof(input, &end);
+    if (end == input || *end || !std::isfinite(value) || value < 0.f || value > 60.f) return {};
+    return value;
+}
+#endif
+#endif
+
 constexpr std::string_view base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 constexpr size_t maxDraftSourceBytes = 128 * 1024;
 constexpr size_t maxEncodedDraftSourceBytes = (maxDraftSourceBytes + 2) / 3 * 4;
@@ -891,10 +923,20 @@ Json EngineControl::dispatch(const Json& request) {
     }
 #ifdef VOSC_WEBGPU_M1
 #ifdef VOSC_RECOVERY_TESTING
+    if (draftPreview && method == "draft_webgpu_test_reject_next") {
+        keys(params, {});
+        if (!draftWebGpuActive() || !webGpuTestTime())
+            throw Invalid("invalid_target", "Paired WebGPU recovery mode is not active");
+        draftWebGpuRejectNext = true;
+        return reply(id, "ok");
+    }
     if (draftPreview && method == "draft_webgpu_test_frame") {
-        keys(params, {"revision"});
+        keys(params, {"revision"}, {"sample_sequence"});
         if (!draftWebGpuActive() || cursor(params["revision"], UINT64_MAX, "revision") != renderedRevision)
             throw Invalid("stale_revision", "The requested WebGPU revision is not drawing");
+        if (params.contains("sample_sequence") &&
+            cursor(params["sample_sequence"], UINT64_MAX, "sample_sequence") != draftSampleSequence)
+            throw Invalid("stale_sample", "The requested WebGPU sample is not drawing");
         const auto rgba = m1Preview->readbackFixedFrame();
         ofPixels pixels;
         pixels.setFromPixels(rgba.data(), m1Preview->width, m1Preview->height, OF_PIXELS_RGBA);
@@ -903,7 +945,8 @@ Json EngineControl::dispatch(const Json& request) {
             throw Invalid("readback_failed", "Could not encode WebGPU test frame");
         auto response = reply(id, "ok");
         response["result"] = {{"width", m1Preview->width}, {"height", m1Preview->height},
-            {"frame", draftWebGpuFrame}, {"revision", renderedRevision}, {"data_base64", base64(png)}};
+            {"frame", draftWebGpuFrame}, {"revision", renderedRevision},
+            {"sample_sequence", draftSampleSequence}, {"data_base64", base64(png)}};
         return response;
     }
 #endif
@@ -1010,7 +1053,8 @@ Json EngineControl::dispatch(const Json& request) {
 void EngineControl::validate(const std::string& method, const Json& params) const {
 #ifdef VOSC_WEBGPU_M1
     if (draftWebGpuActive() && method != "draft_prepare" && method != "draft_commit" &&
-        method != "draft_cancel" && method != "draft_fence")
+        method != "draft_cancel" && method != "draft_fence" && method != "draft_configure_slot" &&
+        method != "draft_bind_uniform" && method != "draft_sample")
         throw Invalid("wgsl_operation_unsupported", "This operation is unavailable on the WGSL preview");
 #endif
     if (method == "configure_layers") {
@@ -1255,6 +1299,14 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     const auto activeLease = draftActivation.is_object() ? draftActivation.value("lease", std::string()) : std::string();
     const bool callbackActive = draftActivation.contains("callback_uniform");
 
+#ifdef VOSC_WEBGPU_M1
+    if (draftWebGpuActive() && (method == "draft_configure_slot" || method == "draft_bind_uniform" || method == "draft_sample")) {
+        if (activeLease != lease) throw Invalid("stale_lease", "The active draft has a different lease");
+        stageWebGpuControl(id, method, params);
+        return true;
+    }
+#endif
+
     if (method == "draft_configure_slot" || method == "draft_bind_uniform") {
         if (activeLease != lease) throw Invalid("stale_lease", "The active draft has a different lease");
         if (!layer.shader.isShaderLoaded()) throw Invalid("invalid_target", "No active draft shader");
@@ -1351,9 +1403,7 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
         std::string unsupported;
         bool translate = false;
         if (language == "glsl" && (backend == "auto" || restoreTranslated)) {
-            if (!candidate->slots.empty() || !params["bindings"].empty()) {
-                unsupported = "This WebGPU profile does not support existing editable mappings";
-            } else if (translationTools.directory.empty()) {
+            if (translationTools.directory.empty()) {
                 unsupported = "The Render Host does not have the GLSL to WGSL compiler tools";
             } else {
                 auto profile = webgpu::classifyGlsl(source);
@@ -1382,13 +1432,20 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
         if (language == "wgsl" || translate) {
             if (!m1Switch.empty() || (m1Preview && !draftWebGpuActive()))
                 throw Invalid("draft_busy", "An experimental WebGPU preview transaction owns this session");
-            if (!candidate->slots.empty() || !params["bindings"].empty())
-                throw Invalid("wgsl_controls_unsupported", "WGSL drafts currently support only the renderer uniform block");
+            discardDraftCandidate();
+            if (!translate) {
+                try {
+                    candidate->webGpuControls.catalog = webgpu::catalogWgslControls(source);
+                } catch (const std::invalid_argument& error) {
+                    throw Invalid("wgsl_controls_unsupported", error.what());
+                }
+                reconcileWebGpuControls(*candidate, params["bindings"]);
+            }
 #ifdef VOSC_RECOVERY_TESTING
             if (params.contains("recovery_time"))
                 candidate->fixedTime = static_cast<float>(number(params["recovery_time"], 0, 60));
+            else candidate->fixedTime = webGpuTestTime();
 #endif
-            discardDraftCandidate();
             candidate->wgslPrepareId = id;
             candidate->webGpuSource = std::move(source);
             candidate->needsTranslation = translate;
@@ -1421,6 +1478,8 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     const auto controlDigest = draftDigest(params["control_digest"]);
 #ifdef VOSC_WEBGPU_M1
     if (!draftCandidate->wgslPrepareId.empty()) {
+        if (draftWebGpuControlWrite || !draftWebGpuCommit.empty())
+            throw Invalid("draft_busy", "A WebGPU mutation is awaiting presentation");
         if (receipts.at(draftCandidate->wgslPrepareId).response["status"] != "prepared")
             throw Invalid("stale_candidate", "WGSL preparation has not completed");
         draftWebGpuCommit = id;
@@ -1480,14 +1539,7 @@ bool EngineControl::prepareOpenGlDraft(const std::string& id, const Json& params
         slots.insert(slot);
         draftConfigureSlot(candidate->inputs, slot, initial);
     }
-    for (const auto& [name, binding] : params["bindings"].items()) {
-        text(name, 128, "uniform name");
-        keys(binding, {"components"}, {"type"});
-        checkDraftComponents(binding["components"], slots, 0);
-        if (binding.count("type") && !binding["type"].is_null() &&
-            text(binding["type"], 8, "uniform type") != draftUniformType(static_cast<int>(binding["components"].size())))
-            throw Invalid("invalid_params", "Saved uniform type does not match binding arity");
-    }
+    checkDraftBindings(params["bindings"], slots);
     if (!Shader::prepareDirectSource(source, candidate->program.source, true, true)) {
         response = failure(id, "shader_failed", "shader compile/link failed", diagnostics(logStart, 128)["entries"]);
         return true;
@@ -2428,6 +2480,8 @@ Json EngineControl::scene() const {
         result["frame"] = draftWebGpuFrame;
         result["width"] = m1Preview->width;
         result["height"] = m1Preview->height;
+        result["draft_slots"] = draftWebGpuControls.slots;
+        result["draft_controls"] = reflectedWebGpuControls();
         if (m1Preview->deviceLost() || m1Preview->shouldClose()) result["draft_device_lost"] = true;
     }
 #endif
@@ -2606,6 +2660,162 @@ webgpu::M1Preview* EngineControl::draftWebGpuContext() const {
     return m1Preview ? m1Preview.get() : draftWebGpuStaging.get();
 }
 
+std::vector<webgpu::M1Preview::ControlLane> EngineControl::WebGpuDraftControls::values() const {
+    std::vector<webgpu::M1Preview::ControlLane> lanes(catalog.size());
+    for (const auto& control : catalog) {
+        auto& lane = lanes[control.offset / sizeof(webgpu::M1Preview::ControlLane)];
+        lane = control.defaultValue;
+        const auto binding = bindings.find(control.name);
+        if (binding == bindings.end()) continue;
+        for (size_t i = 0; i < control.arity; ++i) {
+            const auto& part = (*binding)["components"][i];
+            if (part.contains("fixed")) {
+                lane[i] = part["fixed"].get<float>();
+            } else {
+                const double sample = slots[part["slot"].get_ref<const std::string&>()].get<double>();
+                const double low = part["low"].get<double>();
+                const double high = part["high"].get<double>();
+                lane[i] = static_cast<float>(std::lerp(low, high, sample));
+            }
+        }
+    }
+    return lanes;
+}
+
+void EngineControl::reconcileWebGpuControls(DraftCandidate& candidate, const Json& requested) {
+    auto& controls = candidate.webGpuControls;
+    std::set<std::string> slots;
+    for (const auto& [key, value] : candidate.slots.items()) {
+        const auto slot = draftSlot(key);
+        slots.insert(slot);
+        controls.slots[slot] = static_cast<float>(number(value, 0, 1));
+    }
+    checkDraftBindings(requested, slots);
+    const auto& layer = *render().getLayers()[0];
+    for (const auto& [name, binding] : requested.items()) {
+        const auto found = std::find_if(controls.catalog.begin(), controls.catalog.end(),
+            [&](const auto& control) { return control.name == name && control.active; });
+        const auto arity = binding["components"].size();
+        const auto previousType = draftUniformType(static_cast<int>(arity));
+        // Only translated GLSL inherits the OpenGL layer's reserved names.
+        const bool owned = Shader::isRendererUniform(name) || name == draftCallbackUniform ||
+            (candidate.needsTranslation && managedUniform(layer, name));
+        if (found == controls.catalog.end() || owned || found->arity != arity) {
+            Json issue = {{"name", name}, {"previous_type", previousType},
+                {"reason", owned ? "renderer_owned" : found == controls.catalog.end() ? "inactive" : "retyped"}};
+            if (found != controls.catalog.end()) {
+                issue["actual_type"] = draftUniformType(static_cast<int>(found->arity));
+                if (!owned)
+                    issue["default_values"] = std::vector<float>(found->defaultValue.begin(),
+                        found->defaultValue.begin() + found->arity);
+            }
+            candidate.conflicts.push_back(std::move(issue));
+        } else {
+            controls.bindings[name] = {{"type", previousType}, {"components", binding["components"]}};
+        }
+    }
+}
+
+void EngineControl::stageWebGpuControl(const std::string& id, const std::string& method, const Json& params) {
+    if (draftWebGpuControlWrite || !draftWebGpuCommit.empty())
+        throw Invalid("draft_busy", "A WebGPU mutation is awaiting presentation");
+    WebGpuControlWrite pending{id, draftWebGpuControls, {}};
+    auto& controls = pending.controls;
+    if (method == "draft_configure_slot") {
+        const auto slot = draftSlot(params["slot"]);
+        if (controls.slots.size() >= 16 || controls.slots.contains(slot))
+            throw Invalid("slot_capacity", "draft slot already exists or exceeds capacity");
+        controls.slots[slot] = static_cast<float>(number(params["initial"], 0, 1));
+    } else if (method == "draft_bind_uniform") {
+        integer(params["layer"], 0, 0, "layer");
+        const auto name = text(params["name"], 128, "name");
+        const auto found = std::find_if(controls.catalog.begin(), controls.catalog.end(),
+            [&](const auto& control) { return control.name == name && control.active; });
+        if (found == controls.catalog.end())
+            throw Invalid("invalid_uniform", "Choose an active writable WebGPU control");
+        std::set<std::string> slots;
+        for (auto slot = controls.slots.begin(); slot != controls.slots.end(); ++slot) slots.insert(slot.key());
+        checkDraftComponents(params["components"], slots, static_cast<int>(found->arity));
+        controls.bindings[name] = {{"type", draftUniformType(static_cast<int>(found->arity))},
+            {"components", params["components"]}};
+    } else {
+        const auto sequence = cursor(params["sequence"], 9007199254740991ULL, "sequence");
+        if (sequence <= draftSampleSequence)
+            throw Invalid("stale_sample", "The sample no longer belongs to the active draft generation");
+        const auto slot = draftSlot(params["slot"]);
+        if (!controls.slots.contains(slot)) throw Invalid("missing_slot", "The draft slot is not configured");
+        controls.slots[slot] = static_cast<float>(number(params["value"], 0, 1));
+        pending.sequence = sequence;
+    }
+    draftWebGpuControlWrite = std::move(pending);
+}
+
+bool EngineControl::settleWebGpuControl() {
+    if (!draftWebGpuControlWrite) return false;
+    auto pending = std::exchange(draftWebGpuControlWrite, {});
+    auto& entry = receipts.at(pending->id);
+    const auto& params = entry.request["params"];
+    const auto& method = entry.request["method"];
+    const auto lease = params["lease"].get<std::string>();
+    const auto reject = [&](const std::string& code, const std::string& detail) {
+        entry.response = failure(pending->id, code, detail);
+        entry.response["method"] = method;
+        if (!pending->sequence) draftControlReceipt = entry;
+        return false;
+    };
+    try {
+        if (fencedDraftLeases.count(lease) || draftActivation["lease"] != lease)
+            throw Invalid("stale_lease", "The active draft lease changed before drawing");
+        if (params["revision"] != revision)
+            throw Invalid("stale_revision", "The native draft configuration changed before drawing");
+        m1Preview->drawWithControls(pending->controls.values());
+    } catch (const Invalid& error) {
+        return reject(error.code, error.what());
+    } catch (const std::exception& error) {
+        const bool lost = m1Preview->deviceLost() || m1Preview->shouldClose();
+        return reject(lost ? "draft_state_lost" : "draft_rolled_back", error.what());
+    }
+    draftWebGpuControls = std::move(pending->controls);
+    draftWebGpuFrame = frame;
+    if (pending->sequence) {
+        draftSampleSequence = *pending->sequence;
+        ++externalEpoch;
+    } else {
+        discardDraftCandidate();
+        renderedRevision = ++revision;
+    }
+    entry.response = reply(pending->id, "rendered");
+    entry.response["method"] = method;
+    auto& result = entry.response["result"] = {{"lease", lease}, {"scene", scene()}};
+    addWebGpuPixels(result, *m1Preview);
+    if (pending->sequence) result["sequence"] = *pending->sequence;
+    else draftControlReceipt = entry;
+    return true;
+}
+
+Json EngineControl::reflectedWebGpuControls() const {
+    Json result = {{"resolution", {{"gl_type", GL_FLOAT_VEC2}, {"writable", false},
+                                    {"rendered_value", {m1Preview->width, m1Preview->height}}}},
+                   {"time", {{"gl_type", GL_FLOAT}, {"writable", false},
+                              {"rendered_value", {m1Preview->presentedTime}}}}};
+    const auto values = draftWebGpuControls.values();
+    constexpr unsigned types[] = {GL_FLOAT, GL_FLOAT_VEC2, GL_FLOAT_VEC3, GL_FLOAT_VEC4};
+    for (const auto& control : draftWebGpuControls.catalog) {
+        if (!control.active) continue;
+        const auto& lane = values[control.offset / sizeof(webgpu::M1Preview::ControlLane)];
+        auto& observed = result[control.name] = {{"gl_type", types[control.arity - 1]},
+            {"writable", true},
+            {"rendered_value", std::vector<float>(lane.begin(), lane.begin() + control.arity)}};
+        const auto binding = draftWebGpuControls.bindings.find(control.name);
+        if (binding != draftWebGpuControls.bindings.end()) {
+            const auto& parts = (*binding)["components"];
+            const auto mapped = std::any_of(parts.begin(), parts.end(), [](const auto& part) { return part.contains("slot"); });
+            observed["binding"] = mapped ? "expression" : "constant";
+        }
+    }
+    return result;
+}
+
 bool EngineControl::pollDraftTranslation() {
     auto completed = translationJob.take();
     const auto completedId = completed ? std::exchange(translationRequest, {}) : std::string();
@@ -2675,7 +2885,12 @@ bool EngineControl::pollDraftTranslation() {
     candidate.webGpuSource = std::move(completed->wgsl);
     candidate.artifactDigest = std::move(completed->artifactDigest);
     candidate.compilerIdentity = std::move(completed->compilerIdentity);
-    for (const auto& control : completed->controls) candidate.controls.push_back(control.defaultValue);
+    candidate.webGpuControls.catalog = std::move(completed->controls);
+    try {
+        reconcileWebGpuControls(candidate, params["bindings"]);
+    } catch (const Invalid& error) {
+        return fail(error.code.c_str(), error.what());
+    }
     candidate.needsTranslation = false;
     return true;
 }
@@ -2714,13 +2929,14 @@ void EngineControl::pollDraftWebGpuPrepare() {
             const auto& candidate = *draftCandidate;
             const char* entryPoint = candidate.artifactDigest.empty() ? "fs_main" : "main";
             draftCandidate->wgslStarted = context->prepare(candidate.webGpuSource, entryPoint,
-                                                           candidate.controls, candidate.fixedTime);
+                                                           candidate.webGpuControls.values(), candidate.fixedTime);
         } else if (ready) {
             draftCandidate->expiresAt = monotonicSeconds() + 30.;
             entry.response = reply(id, "prepared");
             entry.response["method"] = "draft_prepare";
             auto& result = entry.response["result"] = {{"token", draftCandidate->token},
-                {"bindings", Json::object()}, {"conflicts", Json::array()}, {"backend", "webgpu"}};
+                {"bindings", draftCandidate->webGpuControls.bindings},
+                {"conflicts", draftCandidate->conflicts}, {"backend", "webgpu"}};
             if (!draftCandidate->artifactDigest.empty()) {
                 result["artifact_digest"] = draftCandidate->artifactDigest;
                 result["compiler_identity"] = draftCandidate->compilerIdentity;
@@ -2765,15 +2981,28 @@ bool EngineControl::settleDraftWebGpuDraw() {
         activation["compiler_identity"] = draftCandidate->compilerIdentity;
     }
     if (draftCandidate->fixedTime) activation["fixed_time"] = *draftCandidate->fixedTime;
+    const bool priorWebGpu = draftWebGpuActive();
+    const bool sameLease = draftActivation.is_object() && draftActivation.value("lease", std::string()) == draftCandidate->lease;
+    auto& candidateControls = draftCandidate->webGpuControls;
+    if (sameLease) for (auto& [slot, value] : candidateControls.slots.items()) {
+        if (priorWebGpu) {
+            const auto active = draftWebGpuControls.slots.find(slot);
+            if (active != draftWebGpuControls.slots.end()) value = *active;
+        } else {
+            const auto& inputs = runtime().inputs.all();
+            const auto input = inputs.find(slot);
+            if (input != inputs.end()) value = input->second->get();
+        }
+    }
     bool rejectFrame = false;
 #ifdef VOSC_RECOVERY_TESTING
-    rejectFrame = draftCandidate->token == "test-fail-first-draft-draw";
+    rejectFrame = std::exchange(draftWebGpuRejectNext, false) || draftCandidate->token == "test-fail-first-draft-draw";
 #endif
     try {
+        context->setPreparedControls(candidateControls.values());
         context->presentPrepared(rejectFrame);
     } catch (const std::exception& error) {
         discardDraftCandidate();
-        const bool priorWebGpu = draftWebGpuActive();
         bool restored = !priorWebGpu;
         if (priorWebGpu && !context->deviceLost() && !context->shouldClose()) {
             try {
@@ -2785,30 +3014,26 @@ bool EngineControl::settleDraftWebGpuDraw() {
             }
         }
         const bool lost = context->deviceLost() || context->shouldClose();
-        entry.response = failure(id, priorWebGpu && lost ? "draft_state_lost" : "draft_rolled_back", error.what());
+        entry.response = failure(id, restored ? "draft_rolled_back" : "draft_state_lost", error.what());
         if (draftWebGpuStaging && lost) draftWebGpuStaging.reset();
         entry.response["result"] = {{"scene", scene()}, {"restored_previous", restored}};
         entry.response["method"] = "draft_commit";
         draftCommitReceipt = entry;
-        return priorWebGpu && !lost;
+        return priorWebGpu && restored;
     }
     if (draftWebGpuStaging) {
         if (auto* window = nativeGlWindow()) glfwHideWindow(window);
         m1Preview = std::move(draftWebGpuStaging);
     }
+    draftWebGpuControls = std::move(candidateControls);
     draftCandidate.reset();
     draftActivation = std::move(activation);
-    draftSampleSequence = 0;
+    if (!sameLease) draftSampleSequence = 0;
     draftWebGpuFrame = frame;
     renderedRevision = ++revision;
     entry.response = reply(id, "rendered");
     auto result = draftActivation;
-    const auto& preview = *m1Preview;
-    result["capture_width"] = preview.width;
-    result["capture_height"] = preview.height;
-    result["pixels"] = Json::array();
-    for (const auto& pixel : preview.pixels)
-        result["pixels"].push_back({{"x", pixel.x}, {"y", pixel.y}, {"rgba", pixel.rgba}});
+    addWebGpuPixels(result, *m1Preview);
     result["scene"] = scene();
     entry.response["result"] = std::move(result);
     entry.response["method"] = "draft_commit";
@@ -2848,7 +3073,7 @@ void EngineControl::completeM1OpenGlHandoff() {
 
 void EngineControl::drawM1Preview() {
     m1OpenGlFrame = frame;
-    if (settleDraftWebGpuDraw()) return;
+    if (settleDraftWebGpuDraw() || settleWebGpuControl()) return;
     if (draftWebGpuActive()) {
         if (m1Preview->deviceLost() || m1Preview->shouldClose()) {
             if (auto* window = nativeGlWindow()) glfwSetWindowShouldClose(window, GLFW_TRUE);

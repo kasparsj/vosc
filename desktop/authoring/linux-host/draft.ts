@@ -103,7 +103,7 @@ function shader(scene: Row) {
 }
 
 function uniforms(scene: Row): Uniform[] {
-  const declarations = object(shader(scene)?.uniforms) ?? {};
+  const declarations = object(scene.backend === "webgpu" ? scene.draft_controls : shader(scene)?.uniforms) ?? {};
   const result: Uniform[] = [];
   for (const name of Object.keys(declarations).sort()) {
     const declaration = object(declarations[name]);
@@ -357,9 +357,6 @@ export class Draft {
       const definition = slotDefinition(raw);
       if (slots.has(definition.id)) throw new WireError("invalid_slot", "Duplicate slot identity");
       slots.set(definition.id, definition);
-    }
-    if (wgsl && (slots.size || Object.keys(intent).length)) {
-      throw new WireError("wgsl_controls_unsupported", "WGSL drafts currently support only the renderer uniform block");
     }
     const source = fragment(request, wgsl);
     await this.stopValidator();
@@ -691,7 +688,12 @@ export class Draft {
         throw new WireError("sample_unobserved", "The native callback draw did not confirm the uniform value");
       }
     }
-    return this.snapshot(scene, callback ? receipt : undefined);
+    const webgpu = scene.backend === "webgpu";
+    if (webgpu && (!slotID(slot) || scene.rendered_revision !== receipt.revision ||
+        object(scene.draft_slots)?.[slot] !== Math.fround(value))) {
+      throw new WireError("sample_unobserved", "The native WebGPU draw did not confirm the OSC sample");
+    }
+    return this.snapshot(scene, callback || webgpu ? receipt : undefined);
   }
 
   private snapshot(scene: Row, receipt?: Row): Row {
@@ -699,6 +701,7 @@ export class Draft {
     return {
       role: "draft", version: wireVersion, target: this.target, epoch: this.epoch, revision: this.revision,
       webgpuAuto: true,
+      ...(scene.backend === "webgpu" && object(scene.draft_controls) ? { webgpuControls: true } : {}),
       uniforms: uniforms(scene), slots: [...this.slots.keys()].sort().map(id => this.slots.get(id)!),
       needsRestore: !this.activation || scene.draft_device_lost === true,
       ...(object(scene.draft_activation)?.callback_uniform === callbackUniform ? { callbackUniform } : {}),

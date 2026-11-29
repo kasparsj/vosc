@@ -111,6 +111,9 @@ class FixtureHost {
   prepared: { id: string; params: Record<string, unknown>; bindings: Record<string, unknown>;
     rendering?: AcceptedRendering } | null = null;
   autoBackend: DraftBackend = "webgpu";
+  webgpuUniforms?: DraftUniform[];
+  webgpuRange?: { name: string; component: number; slot: string; low: number; high: number };
+  wrongWebgpuSample?: "sequence" | "backend" | "source";
   translation = { artifactDigest: "a".repeat(64), compilerIdentity: "b".repeat(64) };
   conflicts: { name: string; reason: string }[] = [];
   compileError: HostError | null = null;
@@ -164,6 +167,25 @@ class FixtureHost {
       this.sampleCount += 1;
       this.samples.push({ lease: String(params.lease), sequence: Number(params.sequence), revision: expected!.revision });
       if (this.sampleError) throw this.sampleError;
+      if (this.state.webgpuControls) {
+        const state = this.state;
+        const value = Number(params.value);
+        const range = this.webgpuRange;
+        if (range?.slot === params.slot) {
+          const uniform = state.uniforms.find(item => item.name === range.name)!;
+          uniform.values[range.component] = Math.fround(range.low + (range.high - range.low) * value);
+        }
+        state.frame = state.frame! + 1;
+        state.samples = { ...state.samples, [String(params.slot)]: value };
+        const sequence = Number(params.sequence) + Number(this.wrongWebgpuSample === "sequence");
+        const backend = this.wrongWebgpuSample === "backend" ? "opengl" : "webgpu";
+        const source_digest = this.wrongWebgpuSample === "source" ? "c".repeat(64) : state.sourceDigest;
+        return structuredClone({ ...state, receipt: {
+          id: id!, revision: state.revision, frame: state.frame, status: "rendered", external_epoch: 0,
+          result: { lease: params.lease, sequence, scene: { frame: state.frame, rendered_revision: state.revision, backend,
+            draft_activation: { lease: state.lease, commit_id: state.commitID, source_digest } } },
+        } });
+      }
       return structuredClone(this.state);
     }
     if (method === "callback.sample") {
@@ -218,12 +240,14 @@ class FixtureHost {
       } : {};
       const runIdentity = { lease: staged.lease, token: prepared.id, source_digest: staged.sha256,
         control_digest: SOURCE.digest, commit_id: id };
-      const uniforms = backend === "webgpu" ? [] : structuredClone(this.validatedUniforms);
+      const webgpuControls = backend === "webgpu" && this.webgpuUniforms !== undefined;
+      const uniforms = structuredClone(backend === "webgpu" ? this.webgpuUniforms ?? [] : this.validatedUniforms);
       for (const uniform of uniforms) {
         const binding = (prepared.bindings[uniform.name] as { components: { fixed?: number }[] } | undefined);
         binding?.components.forEach(({ fixed }, i) => { if (fixed !== undefined) uniform.values[i] = Math.fround(fixed); });
       }
       this.state = { ...this.state, revision, frame, backend, needsRestore: false, sourceDigest: String(staged.sha256), uniforms,
+        webgpuControls: webgpuControls || undefined,
         artifactDigest: translated ? this.translation.artifactDigest : undefined,
         compilerIdentity: translated ? this.translation.compilerIdentity : undefined,
         callbackUniform: uniforms.some(uniform => uniform.name === CALLBACK_UNIFORM) ? CALLBACK_UNIFORM : undefined,
@@ -250,6 +274,11 @@ class FixtureHost {
     } else if (method === "uniform.set") {
       const uniform = this.state.uniforms.find(uniform => uniform.name === params.name)!;
       if (params.mode === "fixed") uniform.values[Number(params.component)] = Math.fround(Number(params.value));
+      else if (this.state.webgpuControls) {
+        this.webgpuRange = { name: uniform.name, component: Number(params.component), slot: String(params.slot),
+          low: Number(params.low), high: Number(params.high) };
+        uniform.values[Number(params.component)] = Math.fround(Number(params.low));
+      }
     } else {
       throw new Error("Unexpected operation " + method);
     }
@@ -527,6 +556,89 @@ test("the UDP relay keeps transient busy samples recoverable and stops on an uno
   } finally {
     workspace.stopSamples();
     sender.close();
+  }
+});
+
+test("WebGPU Inspector adopts an exact OSC draw without changing activation or saving the amplitude", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.webgpuUniforms = [{ name: "gain", values: [0], writable: true, owner: "layer", type: "float" }];
+  const workspace = new Workspace(host as unknown as HostClient);
+  const pathRoot = await mkdtemp(join(tmpdir(), "vosc-webgpu-controls-"));
+  const path = join(pathRoot, "Controls.vosc-draft");
+  const sender = createSocket("udp4");
+  try {
+    await workspace.create("wgsl");
+    const initial = await workspace.run();
+    assert.equal(initial.run.phase, "drawn");
+    const slot = (await workspace.configureSlot("Gain OSC")).project!.slots[0];
+    const fixed = await workspace.bindComponent("gain", 0, { mode: "fixed", value: 0.75 });
+    assert.deepEqual(fixed.reflected?.uniforms[0].values, [0.75]);
+    const binding = { mode: "range" as const, slot: slot.id, low: 0.125, high: 0.875 };
+    const mapped = await workspace.bindComponent("gain", 0, binding);
+    const { samplePort } = await workspace.startSamples();
+    assert.ok(samplePort);
+    const send = async (port: number, value: number) => {
+      const amplitude = Buffer.alloc(4);
+      amplitude.writeFloatBE(value);
+      const packet = Buffer.concat([oscString("/input/data"), oscString(",sf"), oscString(slot.id), amplitude]);
+      await new Promise<void>((resolve, reject) => sender.send(packet, port, "127.0.0.1",
+        error => error ? reject(error) : resolve()));
+    };
+    await send(samplePort, 1);
+    await waitForCallback(() => workspace.view().drawnReceipt?.result?.sequence === 1);
+    const sampled = await workspace.reflect();
+    assert.equal(sampled.reflected?.commitID, initial.reflected?.commitID);
+    assert.equal(sampled.drawnReceipt?.revision, mapped.reflected?.revision);
+    assert.equal(sampled.drawnReceipt?.frame, sampled.reflected?.frame);
+    assert.deepEqual(sampled.reflected?.uniforms[0].values, [binding.high]);
+
+    const doc = sampled.document!;
+    const broken = "incomplete WGSL";
+    workspace.edit({ id: doc.id, generation: doc.generation, editSequence: doc.editSequence + 1, text: broken });
+    await workspace.save(path);
+    const saved = parseDocument(JSON.parse(await readFile(path, "utf8")));
+    assert.equal(saved.version, 3);
+    assert.deepEqual(saved.accepted?.project.slots, [slot]);
+    assert.deepEqual(saved.accepted?.project.bindings, [{ name: "gain", component: 0, binding }]);
+    assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted, callbackValue: 0.5 } }),
+      { code: "invalid_project" });
+
+    let port = samplePort;
+    for (const mismatch of ["sequence", "backend", "source"] as const) {
+      await delay(40);
+      const before = workspace.view().reflected;
+      host.wrongWebgpuSample = mismatch;
+      await send(port, 0);
+      await waitForCallback(() => workspace.view().samplePort === null);
+      assert.equal(workspace.view().previewReady, false);
+      assert.equal(workspace.view().reflected, before);
+      if (mismatch === "source") break;
+      const restored = await workspace.restore();
+      assert.equal(restored.previewReady, true);
+      const started = await workspace.startSamples();
+      assert.ok(started.samplePort);
+      port = started.samplePort;
+    }
+
+    const cold = new FixtureHost();
+    cold.state.webgpuAuto = true;
+    cold.webgpuUniforms = host.webgpuUniforms;
+    const reopened = new Workspace(cold as unknown as HostClient);
+    await reopened.open(path);
+    const restored = await reopened.restore();
+    assert.equal(restored.run.phase, "drawn");
+    assert.equal(restored.document?.source.text, broken);
+    assert.equal(restored.reflected?.sourceDigest, initial.reflected?.sourceDigest);
+    const prepare = candidateCalls(cold)[0].params;
+    assert.deepEqual(prepare.slots, [slot]);
+    assert.deepEqual({ ...prepare.bindings as object }, { gain: { type: "float", components: [{
+      slot: slot.id, low: binding.low, high: binding.high,
+    }] } });
+  } finally {
+    workspace.stopSamples();
+    sender.close();
+    await rm(pathRoot, { recursive: true, force: true });
   }
 });
 

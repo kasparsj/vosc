@@ -40,6 +40,7 @@ using Json = nlohmann::json;
 
 constexpr std::size_t MaxShaderBytes = 128 * 1024;
 constexpr std::size_t MaxLogBytes = 16 * 1024;
+constexpr std::size_t MaxReflectionBytes = 64 * 1024;
 constexpr std::size_t MaxControls = 128;
 constexpr std::size_t MaxDiagnostics = 16;
 constexpr auto GlslangVersion = "15.1.0";
@@ -66,7 +67,7 @@ GlslProfileResult profileFailure(ProfileStatus status, std::string message, std:
     return result;
 }
 
-bool tokenize(std::string_view source, std::vector<Token>& tokens, std::size_t& line) {
+bool tokenize(std::string_view source, std::vector<Token>& tokens, std::size_t& line, bool wgsl = false) {
     line = 1;
     for (std::size_t pos = 0; pos < source.size();) {
         const char c = source[pos];
@@ -81,11 +82,21 @@ bool tokenize(std::string_view source, std::vector<Token>& tokens, std::size_t& 
             continue;
         }
         if (source.substr(pos, 2) == "/*") {
-            auto close = source.find("*/", pos + 2);
-            if (close == source.npos) return false;
-            for (; pos < close + 2; ++pos) {
-                if (newline(source, pos)) ++line;
+            std::size_t depth = 1;
+            for (pos += 2; pos < source.size() && depth != 0;) {
+                const auto pair = source.substr(pos, 2);
+                if (pair == "*/") {
+                    --depth;
+                    pos += 2;
+                } else if (wgsl && pair == "/*") {
+                    ++depth;
+                    pos += 2;
+                } else {
+                    if (newline(source, pos)) ++line;
+                    ++pos;
+                }
             }
+            if (depth != 0) return false;
             continue;
         }
         const auto begin = pos++;
@@ -527,7 +538,7 @@ private:
     std::string toolDigest(const fs::path& tool) const;
     void verifyTools(const fs::path& directory) const;
     void invoke(std::vector<std::string> arguments, const fs::path& log, const fs::path& output,
-                std::string_view stage, std::string_view sourceName = {}) const;
+                std::string_view stage, std::string_view sourceName = {}, std::size_t logLimit = MaxLogBytes) const;
     const std::atomic<bool>& canceled;
     Clock::time_point deadline;
 };
@@ -660,23 +671,36 @@ void checkFileSize(const fs::path& path, std::size_t limit, std::string_view kin
 }
 
 void Compiler::invoke(std::vector<std::string> arguments, const fs::path& log, const fs::path& output,
-                      std::string_view stage, std::string_view sourceName) const {
+                      std::string_view stage, std::string_view sourceName, std::size_t logLimit) const {
     checkCanceled();
     Child child(arguments, log);
     for (;;) {
         checkCanceled();
-        checkFileSize(log, MaxLogBytes, "diagnostics");
+        checkFileSize(log, logLimit, "diagnostics");
         if (!output.empty()) checkFileSize(output, MaxShaderBytes, "output");
         if (const auto status = child.poll()) {
             if (!output.empty()) checkFileSize(output, MaxShaderBytes, "output");
-            checkFileSize(log, MaxLogBytes, "diagnostics");
+            checkFileSize(log, logLimit, "diagnostics");
             if (WIFEXITED(*status) && WEXITSTATUS(*status) == 0) return;
             if (WIFEXITED(*status) && (WEXITSTATUS(*status) == 126 || WEXITSTATUS(*status) == 127))
                 fail(JobStatus::Unavailable, "Could not run the packaged shader compiler");
-            throw Failure{JobStatus::Error, compilerDiagnostics(readBounded(log, MaxLogBytes), stage, sourceName)};
+            throw Failure{JobStatus::Error, compilerDiagnostics(readBounded(log, logLimit), stage, sourceName)};
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
+}
+
+void markActiveGlslControls(std::vector<GlslControl>& controls, const fs::path& log) {
+    std::istringstream lines(readBounded(log, MaxReflectionBytes));
+    std::string line;
+    while (std::getline(lines, line) && line != "Uniform reflection:") {}
+    if (!lines) fail(JobStatus::Error, "The shader compiler did not provide uniform reflection");
+    std::set<std::string> active;
+    while (std::getline(lines, line) && !line.empty()) {
+        const auto end = line.find(": offset ");
+        if (end != line.npos) active.insert(line.substr(0, end));
+    }
+    for (auto& control : controls) control.active = active.contains(control.name);
 }
 
 GlslTranslationResult Compiler::run(const GlslTranslationTools& tools, const std::string& source) const {
@@ -696,7 +720,9 @@ GlslTranslationResult Compiler::run(const GlslTranslationTools& tools, const std
     writeSource(original, source);
     writeSource(adapted, profile.adaptedSource);
     invoke({glslang, "-S", "frag", original}, log, {}, "GLSL", original);
-    invoke({glslang, "-V", "-S", "frag", "-o", spirv, adapted}, log, spirv, "GLSL to SPIR-V", adapted);
+    invoke({glslang, "-V", "-S", "frag", "-l", "-q", "-o", spirv, adapted}, log, spirv,
+           "GLSL to SPIR-V", adapted, MaxReflectionBytes);
+    if (!profile.controls.empty()) markActiveGlslControls(profile.controls, log);
     invoke({tint, "--format", "wgsl", "--validate", "true", "-o", wgsl, spirv}, log, wgsl, "SPIR-V to WGSL");
     checkCanceled();
     GlslTranslationResult result;
@@ -723,6 +749,110 @@ GlslProfileResult classifyGlsl(std::string_view source) {
     std::size_t line;
     if (!tokenize(source, tokens, line)) return profileFailure(ProfileStatus::Error, "Unterminated GLSL block comment", line);
     return Profile(source, tokens).run();
+}
+
+std::vector<GlslControl> catalogWgslControls(std::string_view source) {
+    if (source.size() > MaxShaderBytes || source.find('\0') != source.npos)
+        throw std::invalid_argument("Invalid WGSL shader source");
+    std::vector<Token> tokens;
+    std::size_t line;
+    if (!tokenize(source, tokens, line, true)) throw std::invalid_argument("Unterminated WGSL block comment");
+    const auto at = [&](std::size_t index) -> std::string_view {
+        return index < tokens.size() ? tokens[index].text : "";
+    };
+    const auto attribute = [&](std::size_t index, std::string_view name, unsigned value) -> std::size_t {
+        if (at(index) != "@" || at(index + 1) != name || at(index + 2) != "(") return 0;
+        auto literal = at(index + 3);
+        if (literal.ends_with('u') || literal.ends_with('i')) literal.remove_suffix(1);
+        const bool hex = literal.starts_with("0x") || literal.starts_with("0X");
+        if (hex) literal.remove_prefix(2);
+        unsigned parsed{};
+        const auto end = literal.data() + literal.size();
+        const auto number = std::from_chars(literal.data(), end, parsed, hex ? 16 : 10);
+        if (number.ec != std::errc{} || number.ptr != end || parsed != value) return 0;
+        const auto close = index + (at(index + 4) == "," ? 5 : 4);
+        return at(close) == ")" ? close + 1 : 0;
+    };
+    const auto identifier = [&](std::size_t index) {
+        const auto token = at(index);
+        return !token.empty() && letter(token.front()) && token.size() <= 128;
+    };
+
+    // The draft control interface is a named uniform struct at group 0, binding 1.
+    std::size_t declaration = tokens.size();
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        const auto group = attribute(index, "group", 0);
+        auto after = group ? attribute(group, "binding", 1) : 0;
+        if (!after) {
+            const auto binding = attribute(index, "binding", 1);
+            after = binding ? attribute(binding, "group", 0) : 0;
+        }
+        if (!after) continue;
+        if (declaration != tokens.size())
+            throw std::invalid_argument("Declare only one WGSL control block at group 0 binding 1");
+        if (at(after) != "var" || at(after + 1) != "<" || at(after + 2) != "uniform" || at(after + 3) != ">" ||
+            !identifier(after + 4) || at(after + 5) != ":" || !identifier(after + 6) || at(after + 7) != ";")
+            throw std::invalid_argument("WGSL group 0 binding 1 must be a var<uniform> of a named control struct");
+        declaration = after + 4;
+        index = after + 7;
+    }
+    if (declaration == tokens.size()) return {};
+    const auto block = at(declaration);
+    const auto type = at(declaration + 2);
+    std::size_t member = 0;
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        if (at(index) == "struct" && at(index + 1) == type && at(index + 2) == "{") {
+            member = index + 3;
+            break;
+        }
+    }
+    if (!member) throw std::invalid_argument("Declare a struct for the WGSL control block type");
+
+    std::vector<GlslControl> controls;
+    std::set<std::string_view> names;
+    while (at(member) != "}") {
+        member = attribute(member, "align", 16);
+        if (!member || !identifier(member) || at(member + 1) != ":")
+            throw std::invalid_argument("Each WGSL control field must declare @align(16)");
+        const auto name = at(member);
+        if (name == "time" || name == "resolution" || rendererUniform(name))
+            throw std::invalid_argument("WGSL control name '" + std::string(name) + "' is reserved by the renderer");
+        if (!names.insert(name).second)
+            throw std::invalid_argument("Duplicate WGSL control '" + std::string(name) + "'");
+        member += 2;
+        const auto fieldType = at(member++);
+        std::size_t count = fieldType == "f32" ? 1 : 0;
+        if (fieldType.size() == 5 && fieldType.ends_with('f')) count = arity(fieldType.substr(0, 4));
+        if (fieldType.size() == 4 && at(member) == "<" && at(member + 1) == "f32" && at(member + 2) == ">") {
+            count = arity(fieldType);
+            member += 3;
+        }
+        if (!count) throw std::invalid_argument("WGSL controls require f32 or a vec2, vec3, or vec4 of f32");
+        if (controls.size() == MaxControls) throw std::invalid_argument("The WGSL control block supports at most 128 fields");
+        controls.push_back({std::string(name), count, {}, controls.size() * 16, false});
+        if (at(member) == ",") ++member;
+        else if (at(member) != "}") throw std::invalid_argument("Separate WGSL control fields with commas");
+    }
+    if (controls.empty()) throw std::invalid_argument("Declare at least one field in the WGSL control block");
+
+    // A reference to the whole block may read any field through a copy or a function argument.
+    std::set<std::string_view> references;
+    bool wholeBlock = false;
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+        if (index == declaration || at(index) != block || (index && at(index - 1) == ".")) continue;
+        auto next = index + 1;
+        for (auto start = index; start && at(start - 1) == "(" && at(next) == ")"; --start) {
+            const auto before = start >= 2 ? at(start - 2) : std::string_view{};
+            // A call can read the whole block even if its result is followed by a field access.
+            if (before == ">" || (!before.empty() && letter(before.front()) &&
+                before != "return" && before != "if" && before != "while" && before != "switch")) break;
+            ++next;
+        }
+        if (at(next) == ".") references.insert(at(next + 1));
+        else wholeBlock = true;
+    }
+    for (auto& control : controls) control.active = wholeBlock || references.contains(control.name);
+    return controls;
 }
 
 GlslTranslationTools GlslTranslationTools::fromEnvironment() {

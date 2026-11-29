@@ -158,6 +158,14 @@ private:
     uint64_t frame = 0;
     uint64_t externalEpoch = 0;
     uint64_t configurationEpoch = 0;
+#ifdef VOSC_WEBGPU_M1
+    struct WebGpuDraftControls {
+        std::vector<webgpu::GlslControl> catalog;
+        ofJson slots = ofJson::object();
+        ofJson bindings = ofJson::object();
+        std::vector<webgpu::M1Preview::ControlLane> values() const;
+    };
+#endif
     struct DraftCandidate {
         Shader::DraftProgram program;
         Inputs inputs;
@@ -169,7 +177,8 @@ private:
         bool negotiatedBackend = false;
 #ifdef VOSC_WEBGPU_M1
         std::string wgslPrepareId, webGpuSource, artifactDigest, compilerIdentity;
-        std::vector<webgpu::M1Preview::ControlLane> controls;
+        WebGpuDraftControls webGpuControls;
+        ofJson conflicts = ofJson::array();
         std::optional<float> fixedTime;
         bool needsTranslation = false;
         bool wgslStarted = false;
@@ -208,13 +217,27 @@ private:
     webgpu::M1Preview* draftWebGpuContext() const;
     bool pollDraftTranslation();
     void pollDraftWebGpuPrepare();
+    void reconcileWebGpuControls(DraftCandidate& candidate, const ofJson& requested);
+    void stageWebGpuControl(const std::string& id, const std::string& method, const ofJson& params);
+    bool settleWebGpuControl();
+    ofJson reflectedWebGpuControls() const;
     webgpu::GlslTranslationTools translationTools = webgpu::GlslTranslationTools::fromEnvironment();
     webgpu::GlslTranslationJob translationJob;
     std::string translationRequest;
     bool settleDraftWebGpuDraw();
     std::unique_ptr<webgpu::M1Preview> draftWebGpuStaging;
     std::string draftWebGpuCommit;
+    WebGpuDraftControls draftWebGpuControls;
+    struct WebGpuControlWrite {
+        std::string id;
+        WebGpuDraftControls controls;
+        std::optional<uint64_t> sequence;
+    };
+    std::optional<WebGpuControlWrite> draftWebGpuControlWrite;
     uint64_t draftWebGpuFrame = 0;
+#ifdef VOSC_RECOVERY_TESTING
+    bool draftWebGpuRejectNext = false;
+#endif
     std::unique_ptr<webgpu::M1Preview> m1Preview;
     std::string m1Switch;
     uint64_t m1OpenGlFrame = 0;
