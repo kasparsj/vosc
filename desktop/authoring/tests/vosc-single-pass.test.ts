@@ -34,6 +34,15 @@ test("wraps a custom body with a signature inside a comment", () => {
     "\n  vec4 tint(vec4 _c0, float amount) {\n      " + glsl + "\n  }\n");
 });
 
+test("preserves a VOSC color transform named like a shared signal method", () => {
+  const shader = compileSinglePass(({ osc, setFunction }) => {
+    setFunction({ name: "clear", type: "color", inputs: [], glsl: "return _c0;" });
+    osc().clear().out();
+  });
+  assert.match(shader.colorExpression, /^clear\(osc\(/);
+  assert.deepEqual(shader.functions.map(({ name }) => name), ["osc", "clear"]);
+});
+
 test("snapshots branches and emits one clamped uniform per used parameter", () => {
   const shader = compileSinglePass(({ osc, parameter }) => {
     const base = osc(1e-38, 0, -10);
@@ -72,6 +81,7 @@ test("rejects missing, repeated and targeted outputs and unsupported operands", 
   }), /exactly one/);
   assert.throws(() => compileSinglePass(({ osc }) => Reflect.apply(osc, undefined, [() => 0]).out()), /finite float32/);
   assert.throws(() => compileSinglePass(({ osc }) => Reflect.apply(osc, undefined, [[1, 2]]).out()), /finite float32/);
+  assert.throws(() => compileSinglePass(({ osc }) => osc(Infinity).out()), /finite float32/);
   assert.throws(() => compileSinglePass(({ osc, parameter }) =>
     Reflect.apply(osc, undefined, [parameter("mix", 0.5)]).out()), /finite float32/);
   assert.throws(() => compileSinglePass(({ osc }) => osc(1e-50).out()), /finite float32/);

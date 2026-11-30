@@ -19,8 +19,11 @@ python3 scripts/package_macos.py \
   --vosc-app "/path/to/staged/vosc.app"
 ```
 
-The staging command combines the shared GLSL modules from the Triode commit in
-`triode-compiler-pin.json` with Editor's adapter in `compiler/vosc-single-pass.js`.
+The staging command combines the signal graph and GLSL compiler modules from
+the Triode commit in `triode-compiler-pin.json` with the Editor's adapter in
+`compiler/vosc-single-pass.js`. The adapter turns the validated graph into the
+input for VOSC's existing GLSL 330 emitter. The Dawn preview still uses VOSC's
+GLSL-to-WGSL translator.
 The pin records the source hashes, base revision and historical proof digest.
 For an offline Editor build without a sibling Triode checkout, copy the
 verified `build/triode/` directory into the Editor tree and
