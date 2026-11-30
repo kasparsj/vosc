@@ -53,7 +53,8 @@ export function compileSinglePass(build) {
         invalidOutput = true
         throw new Error('Expected exactly one argument-free out().')
       }
-      output = chains.get(this).slice()
+      const { steps, expandedOperations } = chains.get(this)
+      output = { steps: steps.slice(), expandedOperations }
     }
   }
 
@@ -66,9 +67,11 @@ export function compileSinglePass(build) {
         if (transform.type === 'combine' || transform.type === 'combineCoord') {
           const branch = chains.get(args[0])
           if (!branch) throw new Error(`${transform.name} requires a single-pass branch.`)
-          args[0] = branch.slice()
+          args[0] = branch.steps.slice()
+          chain.expandedOperations += branch.expandedOperations
         }
-        chain.push({ graphName, args })
+        chain.steps.push({ graphName, args })
+        chain.expandedOperations++
         return this
       },
     })
@@ -80,7 +83,7 @@ export function compileSinglePass(build) {
 
   function source(graphName, args) {
     const chain = new Chain()
-    chains.set(chain, [{ graphName, args }])
+    chains.set(chain, { steps: [{ graphName, args }], expandedOperations: 1 })
     return chain
   }
   const osc = (...args) => source('osc', args)
@@ -197,7 +200,11 @@ export function compileSinglePass(build) {
   const result = build(Object.freeze({ osc, previousFrame, setFunction, parameter }))
   if (result?.then) throw new Error('Single-pass evaluation must be synchronous.')
   if (!output || invalidOutput) throw new Error('Expected exactly one argument-free out().')
-  const graph = buildSignal(output).toGraph()
+  // Each emitted call needs at least a function name and two parentheses.
+  if (output.expandedOperations * 3 > expressionLimit) {
+    throw new Error('Single-pass shader expression exceeds 64 KiB.')
+  }
+  const graph = buildSignal(output.steps).toGraph()
   const shader = generateGlsl(glslSource(graph), context)
   return {
     colorExpression: shader.fragColor,

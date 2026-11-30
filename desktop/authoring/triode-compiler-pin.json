@@ -8,7 +8,7 @@
   "esbuild": "0.28.2",
   "distribution": "private-qualification-only",
   "externalDistribution": "pending-disposition",
-  "bundleSha256": "4879d0e96f09b91691bfc214060531de039384dae1bffda12bbb36337ec298d2",
+  "bundleSha256": "9a869c2cf81e67b79f710b2ce7b33e1ce49e11e44c09de8b55d9bf9d03802559",
   "compilerInputs": [
     "src/generate-glsl.js",
     "src/glsl/single-pass-transforms.js",
@@ -29,6 +29,6 @@
     "src/graph/index.js": "640838c8bfebf363c3b7f2b6347fd98a600dceb958618a7f6890d21ac62c5143",
     "src/graph/signal.js": "83348457c895839363a455c7018c174653ec87e49389b782b91b4222ef406c47",
     "src/types.js": "635fdb270872bab7467743290c79dea52fb2caf21795d720ff2513c82c38ad73",
-    "src/vosc-single-pass.js": "921a2f91cc6127b9d36b748444de2c2586f94cf8a43c1742cb21b046b9269edd"
+    "src/vosc-single-pass.js": "0899c3b6afd2f820b2c2e68ebe18a49697088839e9cbf39e47326664854d53c2"
   }
 }

@@ -69,6 +69,14 @@ test("bounds expression growth before nested modulations duplicate coordinates",
   }), /expression exceeds 64 KiB/);
 });
 
+test("rejects oversized branch snapshots before building a signal graph", () => {
+  assert.throws(() => compileSinglePass(({ osc }) => {
+    const patch = osc(Infinity);
+    for (let i = 0; i < 16; i++) patch.blend(patch, 0.5);
+    patch.out();
+  }), /expression exceeds 64 KiB/);
+});
+
 test("rejects missing, repeated and targeted outputs and unsupported operands", () => {
   assert.throws(() => compileSinglePass(({ osc }) => { osc(); }), /exactly one/);
   assert.throws(() => compileSinglePass(({ osc }) => {
