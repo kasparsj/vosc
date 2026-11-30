@@ -79,6 +79,10 @@ test("rejects missing, repeated and targeted outputs and unsupported operands", 
     try { osc().out(0); } catch {}
     osc().out();
   }), /exactly one/);
+  assert.throws(() => compileSinglePass(({ osc }) => {
+    try { osc(Infinity).out(); } catch {}
+    osc().out();
+  }), /exactly one/);
   assert.throws(() => compileSinglePass(({ osc }) => Reflect.apply(osc, undefined, [() => 0]).out()), /finite float32/);
   assert.throws(() => compileSinglePass(({ osc }) => Reflect.apply(osc, undefined, [[1, 2]]).out()), /finite float32/);
   assert.throws(() => compileSinglePass(({ osc }) => osc(Infinity).out()), /finite float32/);

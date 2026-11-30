@@ -53,7 +53,7 @@ export function compileSinglePass(build) {
         invalidOutput = true
         throw new Error('Expected exactly one argument-free out().')
       }
-      output = buildSignal(chains.get(this)).toGraph()
+      output = chains.get(this).slice()
     }
   }
 
@@ -197,7 +197,8 @@ export function compileSinglePass(build) {
   const result = build(Object.freeze({ osc, previousFrame, setFunction, parameter }))
   if (result?.then) throw new Error('Single-pass evaluation must be synchronous.')
   if (!output || invalidOutput) throw new Error('Expected exactly one argument-free out().')
-  const shader = generateGlsl(glslSource(output), context)
+  const graph = buildSignal(output).toGraph()
+  const shader = generateGlsl(glslSource(graph), context)
   return {
     colorExpression: shader.fragColor,
     readsPreviousFrame: shader.glslFunctions.some(({ transform }) => transform === feedback),
