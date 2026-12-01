@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "baseRevision": "fdd9421dab4b119131c8bec54fe88965949b179f",
-  "compilerRevision": "f15c72ba8292ebe26fe6357840f671364daa66e2",
+  "compilerRevision": "0b939b0faa840e674ab319a998164d6645fdc926",
   "legacyShaderRevision": "2c60e1eeed824ae88390605d5f466d06167c13c1",
   "proofSha256": "4de6fb6eb84fe472515a1d70bcd8d85aeb2d5acfd90d84c32c48d3d557795260",
   "entry": "src/vosc-single-pass.js",
@@ -49,7 +49,7 @@
     "src/graph/signal.js": "4182f58122241b50b50946547587a1a7a66ab654c70fb6c58e4e58ea9634235b",
     "src/lib/array-utils.js": "af7a76761337b0a0b32a843fb711e16368feeb2a92e63d2ab1c2a64738334e6a",
     "src/lib/easing-functions.js": "9be979d0202a0c105a641b45efcb528f7098d616dc6396a753488cbffef8ab87",
-    "src/tsl/export-signal.d.ts": "0d139fcd3e001dfa473d59930d3324aafa0f32bbeaabe8a5d1fe27c23921a4b7",
+    "src/tsl/export-signal.d.ts": "2056c1e419143dc77f30ce918eceb1964fa5d646e9386d3fff854b6d74bde03d",
     "src/tsl/export-signal.js": "ddf2a37c7816301a480fb6a8ea054ae26c78e4794bde981c56d0752c7e7a4e22",
     "src/tsl/pattern-noise.js": "25b0511b2c579b03f599bb428eb2aeb2438093f89ed4bf8d0791122b7f0e2ffa",
     "src/tsl/signal-node.js": "1b7ae5e368fc16716d66fd4ac96a284df0940927198e9ec0fc59f47202da68eb",
