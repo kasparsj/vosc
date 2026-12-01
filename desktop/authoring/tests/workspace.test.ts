@@ -2267,3 +2267,14 @@ test("Direct Hydra diagnostics show the generated WGSL location without suggesti
   assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: diagnostic,
     generatedLanguage: "wgsl", generatedLine: 2 });
 });
+
+test("A Hydra evaluator error without a location is displayed as text only", async () => {
+  const host = new FixtureHost();
+  const message = "ERROR: 0:2:1: fixture evaluator error";
+  const workspace = new Workspace(host as unknown as HostClient, async () => {
+    throw new HostError("hydra_evaluation", message);
+  });
+  await workspace.openSource(sourceWithText(SOURCE, "osc()\n  .rotate()\n  .out();"), "hydra-js");
+  const failed = await workspace.run();
+  assert.deepEqual(failed.run.problems, [{ code: "hydra_evaluation", message }]);
+});

@@ -156,7 +156,11 @@ def verify_reload(executable, folder, scene, size=None):
         assert rejected_gpu["frame"] > rejected["frame"] and rejected_gpu["feedback_step"] > rejected["feedback_step"], rejected_gpu
         assert rejected_gpu["frame"] == rejected_gpu["feedback_step"], rejected_gpu
 
-        (folder / "bad-module.wgsl").write_text("@fragment fn fs_main() -> @location(0) vec4f { return; }\n")
+        # A long Unicode comment tests the byte boundary of the native error receipt.
+        (folder / "bad-module.wgsl").write_text(
+            "@fragment fn fs_main() -> @location(0) vec4f {\n"
+            f"    return; //{'a' * 27}{'ē' * 8}\n"
+            "}\n", encoding="utf-8")
         malformed = copy.deepcopy(scene)
         malformed_replay = malformed["layers"][0]["source"]["replay"]
         malformed_replay["shader"] = descriptor(folder, "bad-module.wgsl")

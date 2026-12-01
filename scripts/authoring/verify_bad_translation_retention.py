@@ -66,6 +66,7 @@ def prepare(client, revision, source, language, backend, **profile):
 
 def run(binary, assets, output, runtime, backend):
     data = runtime / "data"
+    data.mkdir(mode=0o700)
     for asset in ("shaders/passthru.vert", "shaders/include/of_default_uniforms.glsl",
                   "shaders/include/of_default_vertex_in_attributes.glsl"):
         (data / asset).parent.mkdir(parents=True, exist_ok=True)
@@ -111,12 +112,15 @@ def run(binary, assets, output, runtime, backend):
                 require(not rejected["ok"] and rejected["error"]["code"] == "wgsl_translation_unavailable", rejected)
                 require("translator" in json.dumps(rejected).lower() or "manifest" in json.dumps(rejected).lower(), rejected)
 
-                _, invalid_module = prepare(client, before["revision"], INVALID_WGSL, "wgsl", "webgpu",
-                                            shader_profile="hydra-tsl-wgsl-v1")
-                facts["invalid_wgsl"] = invalid_module
-                require(not invalid_module["ok"] and invalid_module["error"]["code"] == "shader_failed", invalid_module)
-                require(any(re.search(r":3:[0-9]+\s+error:", diagnostic["message"], re.I)
-                            for diagnostic in invalid_module["error"]["diagnostics"]), invalid_module)
+                # The echoed source puts a multi-byte character at the diagnostic buffer boundary.
+                unicode_wgsl = INVALID_WGSL.replace(b"return;", ("return; //" + "a" * 27 + "ē" * 8).encode())
+                for label, source in (("invalid_wgsl", INVALID_WGSL), ("invalid_unicode_wgsl", unicode_wgsl)):
+                    _, invalid_module = prepare(client, before["revision"], source, "wgsl", "webgpu",
+                                                shader_profile="hydra-tsl-wgsl-v1")
+                    facts[label] = invalid_module
+                    require(not invalid_module["ok"] and invalid_module["error"]["code"] == "shader_failed", invalid_module)
+                    require(any(re.search(r":3:[0-9]+\s+error:", diagnostic["message"], re.I)
+                                for diagnostic in invalid_module["error"]["diagnostics"]), invalid_module)
 
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:

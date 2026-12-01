@@ -1111,6 +1111,16 @@ async function main() {
       assert.ok(badError.run.problems.every(problem => problem.line === undefined && problem.generatedLanguage === undefined));
       assert.equal(badError.drawnReceipt.id, drawn.drawnReceipt.id);
       records.largeHydra.forgedError = { rejected: badError.run.message, retained: badError.drawnReceipt.id };
+
+      await editor.edit(`Object.defineProperty(Object.prototype, "toJSON", { value() {
+        delete Object.prototype.toJSON;
+        return { error: { code: "hydra_evaluation", message: "ERROR: 0:2:1: worker error", location: null } };
+      }, configurable: true });
+      osc().out();`);
+      const noLocation = await run(editor, "failed");
+      assert.deepEqual(noLocation.run.problems, [{ code: "hydra_evaluation", message: "ERROR: 0:2:1: worker error" }]);
+      assert.equal(noLocation.drawnReceipt.id, drawn.drawnReceipt.id);
+      records.largeHydra.workerError = { problems: noLocation.run.problems, retained: noLocation.drawnReceipt.id };
       log("PASS large Hydra patch and forged worker reply on " + native.backend + " " + native.adapter);
       return;
     }

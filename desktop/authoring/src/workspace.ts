@@ -211,16 +211,15 @@ function identityMatches(expected: RunIdentity, actual: Partial<RunIdentity>) {
     actual.runSequence === expected.runSequence && actual.sourceDigest === expected.sourceDigest;
 }
 
-function problemEntries(error: HostError, source: string): RunProblem[] {
+function problemEntries(error: HostError, source: string, allowLocations: boolean): RunProblem[] {
   const lines = source.split("\n");
-  const hasLineDirective = /^\s*#\s*line\b/m.test(source);
+  const showLocation = allowLocations && !/^\s*#\s*line\b/m.test(source);
   const raw = error.diagnostics.length ? error.diagnostics : [error.message];
   return raw.flatMap((message, index) => message.split("\n").filter(Boolean).map(text => {
-    const match = hasLineDirective ? null :
-      text.match(/^\s*(?:ERROR|WARNING):\s*0:(\d+)(?::(\d+))?:/i) ??
+    const match = showLocation ? text.match(/^\s*(?:ERROR|WARNING):\s*0:(\d+)(?::(\d+))?:/i) ??
       text.match(/^\s*0\((\d+)\)\s*:/) ??
-      text.match(/^\s*(?:WGSL shader module:\s*)?(?:Error while parsing WGSL:\s*)?:?(\d+):(\d+)\s+error:/i);
-    const structured = hasLineDirective ? undefined : error.diagnosticLocations[index];
+      text.match(/^\s*(?:WGSL shader module:\s*)?(?:Error while parsing WGSL:\s*)?:?(\d+):(\d+)\s+error:/i) : null;
+    const structured = showLocation ? error.diagnosticLocations[index] : undefined;
     const line = structured?.line ?? Number(match?.[1]);
     const column = structured?.column ?? Number(match?.[2]);
     const location = line >= 1 && line <= lines.length ? { line,
@@ -1427,8 +1426,9 @@ export class Workspace {
       this.runView = { ...this.runView, manualReady: false };
     }
     const location = failure.sourceLocation;
+    const hasShader = attempt.language !== "hydra-js" || !!attempt.hydra;
     let problems = location ? [{ code: failure.code, message: failure.message, line: location.line, column: location.column }] :
-      problemEntries(failure, editorText(attempt.source));
+      problemEntries(failure, editorText(attempt.source), hasShader);
     if (attempt.hydra && !failure.sourceLocation) {
       const generatedLanguage = usesWgsl(attempt) ? "wgsl" : "glsl";
       // Earlier direct artifacts can contain a coarse map across the whole shader.

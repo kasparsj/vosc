@@ -140,7 +140,12 @@ private:
                     result.ok = status == wgpu::PopErrorScopeStatus::Success && type == wgpu::ErrorType::NoError;
                     if (!result.ok && detail.data) {
                         const auto value = std::string_view(detail);
-                        std::copy_n(value.data(), std::min(value.size(), result.detail.size() - 1), result.detail.data());
+                        auto length = std::min(value.size(), result.detail.size() - 1);
+                        if (length < value.size()) {
+                            // Keep the diagnostic valid UTF-8 for the JSON receipt.
+                            while (length && (static_cast<unsigned char>(value[length]) & 0xc0) == 0x80) --length;
+                        }
+                        std::copy_n(value.data(), length, result.detail.data());
                     }
                 }, callbacks[index].release());
         }
