@@ -361,6 +361,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     assert.equal(rejected.drawnReceipt.id, view.drawnReceipt.id);
     const retained = await heldOpenGl("opengl-invalid-retained", 4);
     assert.equal(retained.sha256, active.sha256);
+    assert.equal(retained.presentation.sha256, active.presentation.sha256);
     assert.ok(retained.frame > active.frame);
     const next = await heldOpenGl("opengl-invalid-next", 5);
     assert.ok(next.frame > retained.frame);

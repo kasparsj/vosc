@@ -16,7 +16,7 @@ export const triodeInputs = [
   "src/lib/array-utils.js", "src/lib/easing-functions.js", "src/tsl/export-signal.js",
   "src/tsl/pattern-noise.js", "src/tsl/signal-node.js", "src/tsl/transforms.js",
 ];
-export const compilerTypeFiles = ["src/graph/index.d.ts"];
+export const compilerTypeFiles = ["src/graph/index.d.ts", "src/tsl/export-signal.d.ts"];
 export const threeInputs = ["core", "module", "tsl", "webgpu"].map(name => `node_modules/three/build/three.${name}.js`);
 export const threeMetadataFiles = ["node_modules/three/LICENSE", "node_modules/three/package.json"];
 export const compilerInputs = [...threeInputs, ...triodeInputs, ...legacyShaderInputs, entry, "src/vosc-tsl.js"].sort();
