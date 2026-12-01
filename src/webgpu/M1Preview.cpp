@@ -884,8 +884,8 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
                 depth.depthCompare = wgpu::CompareFunction::Less;
                 depth.depthWriteEnabled = true;
                 const auto program = shaderModule(device, boxSource);
-                composition->boxesFuture = createPipeline(program, program, device.CreatePipelineLayout(&layout),
-                    wgpu::TextureFormat::RGBA8Unorm, composition->boxesProgram, nullptr, "fs_main", &depth);
+                composition.boxesFuture = createPipeline(program, program, device.CreatePipelineLayout(&layout),
+                    wgpu::TextureFormat::RGBA8Unorm, composition.boxesProgram, nullptr, "fs_main", &depth);
             }
             pass.output = makeLayerImage(boxes->width, boxes->height, wgpu::TextureUsage::RenderAttachment);
             wgpu::TextureDescriptor depth;
