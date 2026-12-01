@@ -230,6 +230,7 @@ void Texture::update(const vector<TidalNote> &notes) {
         // - ImageTex: only loads if not loaded (static content)
         // - Tex: only allocates if needed (static content)
         tex->update(data);
+        if (!tex->startupFailure().empty()) return;
         if (auto feedback = std::dynamic_pointer_cast<ShaderPingPongTex>(tex)) {
             if (!feedback->firstUpdateComplete()) return;
         }

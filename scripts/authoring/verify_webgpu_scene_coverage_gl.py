@@ -144,11 +144,20 @@ def verify_camera(scene):
     scene.cue(("/shading/passes", ("contrast",)))
     contrast = scene.frame("camera-contrast")
     contrast_delta = changed(base, contrast)
-    require(contrast_delta > len(base) // 10 and len({pixel[:3] for pixel in contrast}) > 128,
-            "Contrast did not produce visible changes while preserving a varied image")
+    # ContrastPass at its default settings multiplies each RGB channel by
+    # the source luminance. Compare corresponding pixels across the image.
+    matching = 0
+    for (r, g, b, _), actual in zip(base, contrast, strict=True):
+        luminance = (0.59 * r + 0.30 * g + 0.11 * b) / 255
+        if all(abs(result - channel * luminance) <= 3
+               for channel, result in zip((r, g, b), actual[:3], strict=True)):
+            matching += 1
+    require(contrast_delta > len(base) // 10 and matching >= 0.98 * len(base),
+            f"Contrast did not match the visible luminance transform ({matching}/{len(base)} pixels)")
     scene.cue(("/shading/passes", ()))
     require(base == scene.frame("camera-contrast-cleared"), "Clearing contrast did not restore Camera pixels")
     scene.evidence["contrast_changed_pixels"] = contrast_delta
+    scene.evidence["contrast_matching_pixels"] = matching
 
     scene.cue(("/shading/passes", ("fxaa",)))
     fxaa = scene.frame("camera-fxaa")

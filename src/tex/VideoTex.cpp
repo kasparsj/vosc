@@ -345,7 +345,7 @@ void VideoTex::seek(float pct) {
 }
 
 void VideoTex::draw(const glm::vec2 &pos, const glm::vec2 &size) {
-    if (inWindow && !observedFrame) return;
+    if (!observedFrame) return;
     if (aspectRatio) {
         ofPushMatrix();
         if (videoPlayer.getWidth() > videoPlayer.getHeight()) {
