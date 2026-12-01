@@ -9,7 +9,10 @@ export const pinPath = new URL("triode-compiler-pin.json", editor);
 export const stagePath = new URL("build/triode/", editor);
 export const entry = "src/vosc-single-pass.js";
 export const adapterSource = "compiler/vosc-single-pass.js";
-export const triodeInputs = ["src/generate-glsl.js", "src/glsl/single-pass-transforms.js", "src/types.js"];
+export const triodeInputs = [
+  "src/generate-glsl.js", "src/glsl/single-pass-transforms.js",
+  "src/graph/definitions.js", "src/graph/index.js", "src/graph/signal.js", "src/types.js",
+];
 export const compilerInputs = [...triodeInputs, entry];
 export const metadataFiles = ["LICENSE", "NOTICE", "package.json", "package-lock.json"];
 export const disposition = "private-qualification-only";

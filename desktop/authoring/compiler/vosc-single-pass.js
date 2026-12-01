@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import generateGlsl from './generate-glsl.js'
 import singlePassTransforms from './glsl/single-pass-transforms.js'
+import { createSignalFactory, transformDefinitions } from './graph/index.js'
 import { processGlsl, typeLookup, wrapGlslBody } from './types.js'
 
 const expressionLimit = 64 * 1024
 const identifier = /^[a-zA-Z][a-zA-Z_0-9]*$/
 const parameterId = /^[a-z][a-z0-9_]{0,31}$/
 const previousFrameName = 'voscPrevious'
+const previousOutput = 'o0'
 const reserved = new Set([
   ...Object.getOwnPropertyNames(Object.prototype), 'parameter', 'setFunction', 'out', 'then',
   'time', 'resolution', 'main', 'st', previousFrameName,
@@ -39,6 +41,9 @@ export function compileSinglePass(build) {
   const parameters = new Map()
   const operands = new WeakMap()
   const used = new Map()
+  const graphTransforms = new Map()
+  const factory = createSignalFactory(transformDefinitions.filter(({ name }) =>
+    name === 'src' || Object.hasOwn(transforms, name)))
   let output
   let invalidOutput = false
 
@@ -48,43 +53,88 @@ export function compileSinglePass(build) {
         invalidOutput = true
         throw new Error('Expected exactly one argument-free out().')
       }
-      output = chains.get(this).slice()
+      const { steps, expandedOperations } = chains.get(this)
+      output = { steps: steps.slice(), expandedOperations }
     }
   }
 
-  function register(transform) {
-    if (transform.type === 'src') return transform
+  function register(transform, graphName = transform.name) {
+    graphTransforms.set(graphName, transform)
+    if (transform.type === 'src') return
     Object.defineProperty(Chain.prototype, transform.name, {
       value(...args) {
         const chain = chains.get(this)
         if (transform.type === 'combine' || transform.type === 'combineCoord') {
           const branch = chains.get(args[0])
           if (!branch) throw new Error(`${transform.name} requires a single-pass branch.`)
-          args[0] = { transforms: branch.slice() }
+          args[0] = branch.steps.slice()
+          chain.expandedOperations += branch.expandedOperations
         }
-        chain.push({ name: transform.name, transform, userArgs: args })
+        chain.steps.push({ graphName, args })
+        chain.expandedOperations++
         return this
       },
     })
-    return transform
   }
 
-  const oscillator = register(compileTransform(transforms.osc))
   // The Editor emitter supplies the fixed sampling body at the worker boundary.
   const feedback = { name: previousFrameName, glslName: previousFrameName, type: 'src', inputs: [] }
-  for (const definition of Object.values(transforms)) {
-    if (definition.type !== 'src') register(compileTransform(definition))
-  }
+  for (const definition of Object.values(transforms)) register(compileTransform(definition))
 
-  function source(transform, userArgs) {
+  function source(graphName, args) {
     const chain = new Chain()
-    chains.set(chain, [{ name: transform.name, transform, userArgs }])
+    chains.set(chain, { steps: [{ graphName, args }], expandedOperations: 1 })
     return chain
   }
-  const osc = (...args) => source(oscillator, args)
+  const osc = (...args) => source('osc', args)
   function previousFrame(...args) {
     if (args.length) throw new Error('Previous frame takes no arguments.')
-    return source(feedback, [])
+    return source('src', [previousOutput])
+  }
+
+  function buildSignal(steps) {
+    let signal
+    for (const { graphName, args } of steps) {
+      if (graphName === 'src') {
+        signal = factory.generators.src(...args)
+        continue
+      }
+      const transform = graphTransforms.get(graphName)
+      if (args.length > transform.inputs.length) throw new Error(`Too many arguments to ${transform.name}.`)
+      const graphArgs = args.map((arg, index) => {
+        const input = transform.inputs[index]
+        if (input.type === 'vec4') return buildSignal(arg)
+        // Check values before the shared graph applies its interactive fallbacks.
+        if (arg !== undefined && !(transform.name === 'blend' && input.name === 'amount' && operands.has(arg))) {
+          floatLiteral(arg)
+        }
+        return arg
+      })
+      signal = signal ? signal[graphName](...graphArgs) : factory.generators[graphName](...graphArgs)
+    }
+    return signal
+  }
+
+  function glslSource(graph) {
+    if (graph.version !== 1 || graph.swizzle !== null) throw new Error('Unsupported Triode signal graph.')
+    const transforms = graph.operations.map(operation => {
+      if (operation.name === 'src') {
+        const texture = operation.inputs[0]?.value
+        if (texture?.kind !== 'texture' || texture.reference !== previousOutput) {
+          throw new Error('Unsupported Triode texture reference.')
+        }
+        return { name: feedback.name, transform: feedback, userArgs: [] }
+      }
+      const transform = graphTransforms.get(operation.name)
+      if (!transform || operation.type !== transform.type) throw new Error('Unsupported Triode signal operation.')
+      const userArgs = operation.inputs.map(({ value }) => {
+        if (value.kind === 'signal') return glslSource(value.graph)
+        if (value.kind === 'constant') return value.value
+        throw new Error('Unsupported Triode signal operand.')
+      })
+      return { name: transform.name, transform, userArgs }
+    })
+    return { transforms }
   }
 
   function setFunction({ name, type, inputs, glsl }) {
@@ -106,8 +156,11 @@ export function compileSinglePass(build) {
     })
     const { returnType, args } = typeLookup.color
     const signature = args.concat(validatedInputs.map(input => `float ${input.name}`)).join(', ')
+    // Custom GLSL names can coincide with methods such as Signal.clear().
+    const graphName = `voscCustom_${name}`
+    factory.setFunction({ name: graphName, type, inputs: validatedInputs })
     register({ name, type, inputs: validatedInputs, glslName: name, returnType,
-      glsl: wrapGlslBody(`${returnType} ${name}(${signature})`, glsl) })
+      glsl: wrapGlslBody(`${returnType} ${name}(${signature})`, glsl) }, graphName)
   }
 
   function parameter(id, value) {
@@ -117,7 +170,7 @@ export function compileSinglePass(build) {
     floatLiteral(value)
     if (parameters.has(id) && parameters.get(id) !== value) throw new Error(`Conflicting defaults for param "${id}".`)
     parameters.set(id, value)
-    const operand = Object.freeze(Object.create(null))
+    const operand = Object.freeze(Object.assign(Object.create(null), { binding: id }))
     operands.set(operand, { name: `u_hydra_${id}`, type: 'float', value: Math.fround(value) })
     return operand
   }
@@ -147,7 +200,12 @@ export function compileSinglePass(build) {
   const result = build(Object.freeze({ osc, previousFrame, setFunction, parameter }))
   if (result?.then) throw new Error('Single-pass evaluation must be synchronous.')
   if (!output || invalidOutput) throw new Error('Expected exactly one argument-free out().')
-  const shader = generateGlsl({ transforms: output }, context)
+  // Each emitted call needs at least a function name and two parentheses.
+  if (output.expandedOperations * 3 > expressionLimit) {
+    throw new Error('Single-pass shader expression exceeds 64 KiB.')
+  }
+  const graph = buildSignal(output.steps).toGraph()
+  const shader = generateGlsl(glslSource(graph), context)
   return {
     colorExpression: shader.fragColor,
     readsPreviousFrame: shader.glslFunctions.some(({ transform }) => transform === feedback),

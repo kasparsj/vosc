@@ -1,28 +1,34 @@
 {
   "schemaVersion": 2,
   "baseRevision": "fdd9421dab4b119131c8bec54fe88965949b179f",
-  "compilerRevision": "d8a4d2c56928e287ae580e32d1c45dcb357a039c",
+  "compilerRevision": "2c60e1eeed824ae88390605d5f466d06167c13c1",
   "proofSha256": "4de6fb6eb84fe472515a1d70bcd8d85aeb2d5acfd90d84c32c48d3d557795260",
   "entry": "src/vosc-single-pass.js",
   "adapterSource": "compiler/vosc-single-pass.js",
   "esbuild": "0.28.2",
   "distribution": "private-qualification-only",
   "externalDistribution": "pending-disposition",
-  "bundleSha256": "531ed544c9bd1871bb0435d92069908ca53f102b3146db7709de57a766bd2961",
+  "bundleSha256": "9a869c2cf81e67b79f710b2ce7b33e1ce49e11e44c09de8b55d9bf9d03802559",
   "compilerInputs": [
     "src/generate-glsl.js",
     "src/glsl/single-pass-transforms.js",
+    "src/graph/definitions.js",
+    "src/graph/index.js",
+    "src/graph/signal.js",
     "src/types.js",
     "src/vosc-single-pass.js"
   ],
   "sourceSha256": {
     "LICENSE": "7f8f48e4266aa8fd3033dfaa4bb7f6e83a60c6e099f82d4959b81de90e67cd8f",
     "NOTICE": "6a4985a7696407df70c46354377289151f6f8e7e3a008f3aa371897d784b884e",
-    "package-lock.json": "6a4563f053e2efaef9ffb24cd6327263f58f680ea1af9071d5e89bcdc7a29a13",
-    "package.json": "839aaf2cf731c67fb83135c26335d8460ae4b0e85b6ec4190915c4309e2c0396",
+    "package-lock.json": "fe0dccae1664a6c01198f03e99075423bf51c4b2cfee19b6e18905c7593394ac",
+    "package.json": "e380fab6488d8e763f60459b8bc7c3596aca20756ec7062f70212deb63d5cd42",
     "src/generate-glsl.js": "3a4eb7d3988ee8d109da1125b1ca9ba9882cc14173ad0f64b4abcf890d0c8041",
     "src/glsl/single-pass-transforms.js": "b9218ad2ab9263cf0c5a4c68dcef3672611a69e4bd17bd3d5e6b478e3387caba",
+    "src/graph/definitions.js": "25dee79f87dfa26fa6966ea83f54d575f8bad76860d6751e9bdd973bf4f9379d",
+    "src/graph/index.js": "640838c8bfebf363c3b7f2b6347fd98a600dceb958618a7f6890d21ac62c5143",
+    "src/graph/signal.js": "83348457c895839363a455c7018c174653ec87e49389b782b91b4222ef406c47",
     "src/types.js": "635fdb270872bab7467743290c79dea52fb2caf21795d720ff2513c82c38ad73",
-    "src/vosc-single-pass.js": "1ddc8d05c2141b416afd0f1e94a82f333cba271e0641eb3b13e4b77d4d65c8af"
+    "src/vosc-single-pass.js": "0899c3b6afd2f820b2c2e68ebe18a49697088839e9cbf39e47326664854d53c2"
   }
 }
