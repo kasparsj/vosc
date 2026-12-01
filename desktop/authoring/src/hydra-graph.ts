@@ -1,4 +1,5 @@
 import type { ColorTransform } from "vosc-triode-compiler";
+import { transforms } from "vosc-triode-transforms";
 
 export const HYDRA_SOURCE_LIMIT = 128 * 1024;
 export const HYDRA_EXCHANGE_LIMIT = 64 * 1024;
@@ -20,10 +21,14 @@ export function hydraNumber(value: unknown, label: string, minimum = -10000, max
   return value;
 }
 
-export function hydraFrequency(value: unknown) {
-  const frequency = hydraNumber(value, "osc frequency", 0);
-  if (frequency === 0) throw new Error("osc frequency must be positive.");
-  return frequency;
+export function hydraTransformNumber(transform: string, input: string, value: unknown) {
+  const label = `${transform} ${input}`;
+  if (transform === "osc" && input === "frequency") {
+    const frequency = hydraNumber(value, label, 0);
+    if (frequency === 0) throw new Error("osc frequency must be positive.");
+    return frequency;
+  }
+  return transform === "blend" ? hydraNumber(value, label, 0, 1) : hydraNumber(value, label);
 }
 
 export function hydraParameterId(value: unknown) {
@@ -65,7 +70,10 @@ export function parseHydraWorkerError(reply: unknown, source: string) {
   return { code, message, location: { line: location.line, column: location.column } };
 }
 
-export const TRI_BUILTINS = ["osc", "rotate", "rotateDeg", "rotateRad", "blend", "modulate"] as const;
+export function hydraTransform(name: string | symbol) {
+  return typeof name === "string" && Object.hasOwn(transforms, name) ? transforms[name] : undefined;
+}
+
 const previousFrameName = "voscPrevious";
 const previousFrameSampler = "u_vosc_previous";
 const customName = /^[A-Za-z][A-Za-z_0-9]{0,63}$/;
@@ -104,7 +112,7 @@ const glslKeywords = `
   imageBuffer iimageBuffer uimageBuffer sizeof cast namespace using row_major
 `.trim().split(/\s+/);
 const reserved = new Set([
-  ...TRI_BUILTINS, ...glslKeywords, ...intrinsics, ...Object.getOwnPropertyNames(Object.prototype),
+  ...Object.keys(transforms), ...glslKeywords, ...intrinsics, ...Object.getOwnPropertyNames(Object.prototype),
   "setFunction", "param", "parameter", "then", "main", "time", "resolution", "st", "hydraColor",
   "out", "src", "prev", "noise", "shape", "gradient", "solid", "render", "camera", "s0", "o0",
   previousFrameName, previousFrameSampler,
@@ -233,23 +241,21 @@ export function parseHydraGraph(graph: unknown, source: string): HydraGraph {
     if (!record(item) || !fields(item, ["name", "args", "input", "other", "location"]) ||
         typeof item.name !== "string" || !Array.isArray(item.args)) return invalid("invalid operation");
     const { name, args } = item;
-    const isSource = name === "osc" || name === "src";
-    const isCombine = name === "blend" || name === "modulate";
+    const builtin = hydraTransform(name);
+    const isSource = builtin?.type === "src" || name === "src";
+    const isCombine = builtin?.type === "combine" || builtin?.type === "combineCoord";
     const input = isSource ? null : index(item.input, position);
     const other = isCombine ? index(item.other, position) : null;
     if ((isSource && item.input !== null) || (!isCombine && item.other !== null)) return invalid("unexpected operation link");
     let normalized: (number | string)[];
-    if (name === "osc" && args.length === 3) {
-      normalized = [hydraFrequency(args[0]), hydraNumber(args[1], "osc sync"), hydraNumber(args[2], "osc offset")];
-    } else if (name === "src" && args.length === 0) {
+    if (name === "src" && args.length === 0) {
       normalized = [];
-    } else if ((name === "rotate" || name === "rotateDeg" || name === "rotateRad") && args.length === 2) {
-      normalized = [hydraNumber(args[0], `${name} angle`), hydraNumber(args[1], `${name} speed`)];
-    } else if (name === "blend" && args.length === 1) {
-      const amount = args[0];
-      normalized = [typeof amount === "string" && parameters.has(amount) ? amount : hydraNumber(amount, "blend amount", 0, 1)];
-    } else if (name === "modulate" && args.length === 1) {
-      normalized = [hydraNumber(args[0], "modulate amount")];
+    } else if (builtin && args.length === builtin.inputs.length) {
+      normalized = builtin.inputs.map(({ name: input }, i) => {
+        const value = args[i];
+        return name === "blend" && typeof value === "string" && parameters.has(value)
+          ? value : hydraTransformNumber(name, input, value);
+      });
     } else {
       const transform = custom.get(name)?.definition;
       if (!transform || args.length !== transform.inputs.length) return invalid("unsupported operation or arity");

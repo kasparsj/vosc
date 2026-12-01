@@ -1,7 +1,8 @@
 import { compileSinglePass, compileSinglePassTsl, type Chain, type SinglePassApi } from "vosc-triode-compiler";
 import {
-  HYDRA_SOURCE_LIMIT, HYDRA_EXCHANGE_LIMIT, HYDRA_PARAMETER_LIMIT, HYDRA_OPERATION_LIMIT, TRI_BUILTINS,
-  hydraNumber, parseHydraGraph, record, tokens, UnsupportedHydraOperation, validCustomName, validateColorBody, validHydraLocation,
+  HYDRA_SOURCE_LIMIT, HYDRA_EXCHANGE_LIMIT, HYDRA_PARAMETER_LIMIT, HYDRA_OPERATION_LIMIT,
+  hydraNumber, hydraTransform, parseHydraGraph, record, tokens, UnsupportedHydraOperation,
+  validCustomName, validateColorBody, validHydraLocation,
   type HydraGraph, type HydraLocation,
 } from "./hydra-graph";
 
@@ -17,15 +18,12 @@ function glsl(value: number) {
   return /[.e]/.test(number) ? number : `${number}.0`;
 }
 
-const builtinSignatures: Record<string, string> = Object.assign(Object.create(null), {
-  osc: "vec2 _st, float frequency, float sync, float offset",
-  rotate: "vec2 _st, float angle, float speed",
-  rotateDeg: "vec2 _st, float angle, float speed",
-  rotateRad: "vec2 _st, float angle, float speed",
-  blend: "vec4 _c0, vec4 _c1, float amount",
-  modulate: "vec2 _st, vec4 _c0, float amount",
-});
-const coordinateFunctions = new Set<string>(["rotate", "rotateDeg", "rotateRad", "modulate"]);
+const legacyFunctionArgs = {
+  src: "vec2 _st",
+  coord: "vec2 _st",
+  combine: "vec4 _c0, vec4 _c1",
+  combineCoord: "vec2 _st, vec4 _c0",
+};
 const previousFrameName = "voscPrevious";
 const previousFrameSampler = "u_vosc_previous";
 const feedbackGuard = ["#ifndef VOSC_SELF_FEEDBACK",
@@ -89,19 +87,21 @@ function emitHydraPass(program: unknown, sourceLines: string[], graphSampler?: s
     lines.push("");
   }
   for (const fn of program.functions) {
-    if (!record(fn) || typeof fn.name !== "string" || allowed.has(fn.name) || fn.name === graphSampler ||
-        (!TRI_BUILTINS.some(name => name === fn.name) && !validCustomName(fn.name)) || typeof fn.source !== "string" ||
+    if (!record(fn) || typeof fn.name !== "string" || allowed.has(fn.name) || fn.name === graphSampler || typeof fn.source !== "string" ||
         (fn.location !== null && !validHydraLocation(fn.location, sourceLines))) {
       throw new Error("Invalid Triode shader function or location.");
     }
+    const builtin = hydraTransform(fn.name);
+    if (!builtin && !validCustomName(fn.name)) throw new Error("Invalid Triode shader function or location.");
+    const returnType = builtin?.type === "coord" || builtin?.type === "combineCoord" ? "vec2" : "vec4";
     const signature = /^\s*(vec[24]) ([A-Za-z]\w*)\(([^()]*)\)\s*\{([\s\S]*)\}\s*$/.exec(fn.source);
-    if (!signature || signature[2] !== fn.name || signature[1] !== (coordinateFunctions.has(fn.name) ? "vec2" : "vec4")) {
+    if (!signature || signature[2] !== fn.name || signature[1] !== returnType) {
       throw new Error("Invalid Triode shader function declaration.");
     }
     const args = signature[3].split(", ");
-    const builtin = builtinSignatures[fn.name];
+    const builtinArgs = builtin && [legacyFunctionArgs[builtin.type], ...builtin.inputs.map(input => `float ${input.name}`)].join(", ");
     const inputNames = args.map(arg => /^(?:float|vec[24]) ([A-Za-z_]\w*)$/.exec(arg)?.[1]);
-    if (inputNames.some(name => !name) || (builtin ? signature[3] !== builtin :
+    if (inputNames.some(name => !name) || (builtinArgs ? signature[3] !== builtinArgs :
       args[0] !== "vec4 _c0" || args.length > 17 || args.slice(1).some((arg, index) =>
         !arg.startsWith("float ") || !validCustomName(inputNames[index + 1])) ||
       new Set(inputNames).size !== inputNames.length)) {

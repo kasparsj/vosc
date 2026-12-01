@@ -27,6 +27,32 @@ export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex"
 
 const digestPattern = /^[0-9a-f]{64}$/;
 const revisionPattern = /^[0-9a-f]{40}$/;
+const definitionPath = "src/graph/definitions.js";
+const hydraOperations = {
+  osc: "src", rotate: "coord", rotateDeg: "coord", rotateRad: "coord",
+  blend: "combine", modulate: "combineCoord",
+};
+
+async function projectHydraTransforms(source) {
+  // The staged catalogue is a self-contained module. Only its data enters the Editor bundles.
+  const { transformDefinitions } = await import(`data:text/javascript;base64,${source.toString("base64")}`);
+  return Object.fromEntries(Object.entries(hydraOperations).map(([name, type]) => {
+    const definition = transformDefinitions.find(item => item.name === name);
+    if (definition?.type !== type) throw new Error(`Unexpected staged Triode transform: ${name}.`);
+    const combines = type === "combine" || type === "combineCoord";
+    if (combines && (definition.inputs[0]?.type !== "vec4" || definition.inputs[0]?.name !== "color")) {
+      throw new Error(`Unexpected staged Triode operand: ${name}.`);
+    }
+    const inputs = definition.inputs.slice(Number(combines)).map(input => {
+      if (input.type !== "float" || !/^[A-Za-z_]\w*$/.test(input.name) || !Number.isFinite(input.default)) {
+        throw new Error(`Unexpected staged Triode scalar input: ${name}.`);
+      }
+      return { name: input.name, default: input.default };
+    });
+    return [name, { type, inputs }];
+  }));
+}
+
 export async function readPin() {
   let pin;
   try {
@@ -62,25 +88,32 @@ export async function readStagedCompiler() {
     if (digest(bytes) !== sha256) throw new Error(`Triode compiler input SHA-256 mismatch: build/triode/${relative}.`);
     return bytes;
   }
-  const bundle = await verified("compiler.mjs", pin.bundleSha256);
-  await Promise.all(Object.entries(pin.sourceSha256).map(([path, sha256]) => verified(`source/${path}`, sha256)));
-  return { pin, bundle: bundle.toString("utf8") };
+  const [bundle, definitionSource] = await Promise.all([
+    verified("compiler.mjs", pin.bundleSha256),
+    verified(`source/${definitionPath}`, pin.sourceSha256[definitionPath]),
+    ...Object.entries(pin.sourceSha256).filter(([path]) => path !== definitionPath)
+      .map(([path, sha256]) => verified(`source/${path}`, sha256)),
+  ]);
+  return { pin, bundle: bundle.toString("utf8"), transforms: await projectHydraTransforms(definitionSource) };
 }
 
-export function compilerPlugin({ pin, bundle }, { includeCompiler = true } = {}) {
+export function compilerPlugin({ pin, bundle, transforms }, { includeCompiler = true } = {}) {
+  const modules = {
+    "vosc-triode-compiler": bundle,
+    "vosc-triode-identity": `export const TRIODE_COMPILER_ID = ${JSON.stringify(pin.bundleSha256)};\n`,
+    "vosc-triode-transforms": `export const transforms = ${JSON.stringify(transforms)};\n`,
+  };
   return {
     name: "vosc-triode",
     setup(build) {
-      build.onResolve({ filter: /^vosc-triode-(compiler|identity)$/ }, ({ path }) => {
+      build.onResolve({ filter: /^vosc-triode-(compiler|identity|transforms)$/ }, ({ path }) => {
         if (!includeCompiler && path === "vosc-triode-compiler") {
           return { errors: [{ text: "Triode compilation belongs in the trusted Editor main process." }] };
         }
         return { path, namespace: "vosc-triode" };
       });
       build.onLoad({ filter: /.*/, namespace: "vosc-triode" }, ({ path }) => ({
-        contents: path === "vosc-triode-compiler"
-          ? bundle
-          : `export const TRIODE_COMPILER_ID = ${JSON.stringify(pin.bundleSha256)};\n`,
+        contents: modules[path],
         resolveDir: fileURLToPath(stagePath),
       }));
     },

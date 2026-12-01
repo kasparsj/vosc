@@ -26,3 +26,12 @@ declare module "vosc-triode-compiler" {
 declare module "vosc-triode-identity" {
   export const TRIODE_COMPILER_ID: string;
 }
+
+declare module "vosc-triode-transforms" {
+  export type TransformInput = { readonly name: string; readonly default: number };
+  export type Transform = {
+    readonly type: "src" | "coord" | "combine" | "combineCoord";
+    readonly inputs: readonly TransformInput[];
+  };
+  export const transforms: Readonly<Record<string, Transform>>;
+}
