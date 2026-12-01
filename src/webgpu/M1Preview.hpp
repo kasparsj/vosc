@@ -46,8 +46,13 @@ public:
         uint32_t width, height;
         std::vector<uint8_t> rgba;
     };
+    struct LayerBoxes {
+        uint32_t width, height;
+        // Center xyz, edge length and opaque RGBA.
+        std::vector<std::array<float, 8>> instances;
+    };
     struct Layer {
-        std::variant<LayerShader, LayerImage> source;
+        std::variant<LayerShader, LayerImage, LayerBoxes> source;
         // Pixel coordinates from the top left. Rotate clockwise around the center.
         std::array<float, 4> rect;
         float rotationDegrees = 0;

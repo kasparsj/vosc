@@ -83,6 +83,42 @@ struct VertexOutput {
 }
 )";
 
+constexpr auto boxSource = R"(
+struct Box {
+    center_size: vec4f,
+    color: vec4f,
+}
+struct Boxes {
+    camera: vec4f,
+    instances: array<Box>,
+}
+struct VertexOutput {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+}
+@group(0) @binding(0) var<storage, read> boxes: Boxes;
+
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32,
+                   @builtin(instance_index) index: u32) -> VertexOutput {
+    let corners = array<vec3f, 8>(vec3f(-.5, -.5, -.5), vec3f(.5, -.5, -.5),
+        vec3f(.5, .5, -.5), vec3f(-.5, .5, -.5), vec3f(-.5, -.5, .5),
+        vec3f(.5, -.5, .5), vec3f(.5, .5, .5), vec3f(-.5, .5, .5));
+    let triangles = array<u32, 36>(0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6,
+        4, 0, 3, 4, 3, 7, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6, 7, 4, 5, 1, 4, 1, 0);
+    let box = boxes.instances[index];
+    let point = box.center_size.xyz + corners[triangles[vertex]] * box.center_size.w;
+    // The camera faces positive Z. WebGPU clip depth spans zero to W.
+    let near = 0.1;
+    let far = 32.0;
+    let depth = (point.z - near) * (far / (far - near));
+    return VertexOutput(vec4f(point.x * boxes.camera.x, point.y, depth, point.z), box.color);
+}
+
+@fragment fn fs_main(input: VertexOutput) -> @location(0) vec4f {
+    return input.color;
+}
+)";
+
 std::string message(wgpu::StringView value) {
     return value.data ? std::string(std::string_view(value)) : std::string();
 }
@@ -245,6 +281,11 @@ struct M1Preview::State {
         std::optional<float> fixedTime;
     };
     struct LayerPass {
+        struct Boxes {
+            wgpu::Texture depth;
+            wgpu::BindGroup group;
+            uint32_t count;
+        };
         wgpu::Texture output;
         wgpu::Texture previous;
         wgpu::BindGroup group;
@@ -252,6 +293,7 @@ struct M1Preview::State {
         Bindings shaderBindings;
         std::shared_ptr<Creation<wgpu::RenderPipeline>> shaderProgram;
         std::optional<wgpu::Future> future;
+        std::optional<Boxes> boxes;
         size_t blend;
         LayerFeedback feedback = LayerFeedback::none;
     };
@@ -259,6 +301,8 @@ struct M1Preview::State {
         std::vector<LayerPass> layers;
         std::array<std::shared_ptr<Creation<wgpu::RenderPipeline>>, 3> mixers{};
         std::array<std::optional<wgpu::Future>, 3> futures{};
+        std::shared_ptr<Creation<wgpu::RenderPipeline>> boxesProgram;
+        std::optional<wgpu::Future> boxesFuture;
         std::optional<float> fixedTime;
         uint64_t step = 0;
     };
@@ -394,6 +438,20 @@ void M1Preview::validateLayers(const std::vector<Layer>& layers, uint32_t width,
             if constexpr (std::is_same_v<std::decay_t<decltype(source)>, LayerImage>) {
                 if (source.rgba.size() != pixelCount * 4)
                     throw std::invalid_argument("WebGPU image bytes do not match its extent");
+            } else if constexpr (std::is_same_v<std::decay_t<decltype(source)>, LayerBoxes>) {
+                if (source.instances.empty() || source.instances.size() > 4356)
+                    throw std::invalid_argument("WebGPU box layer requires one to 4356 instances");
+                for (const auto& box : source.instances) {
+                    const auto [x, y, z, size, r, g, b, a] = box;
+                    const auto inRange = [](float value, float low, float high) {
+                        return value >= low && value <= high;
+                    };
+                    if (!inRange(x, -16, 16) || !inRange(y, -16, 16) || !inRange(z, 1, 16) ||
+                        !(size > 0 && size <= 1.5f) || !inRange(r, 0, 1) || !inRange(g, 0, 1) ||
+                        !inRange(b, 0, 1) || a != 1)
+                        throw std::invalid_argument("WebGPU box instance is outside the profile bounds");
+                }
+                pixels += pixelCount;  // Also budget the depth attachment as four bytes per pixel.
             } else {
                 if (source.wgsl.empty() || source.wgsl.size() > maxShaderBytes ||
                     source.wgsl.find('\0') != std::string::npos || source.controls.size() > 128 ||
@@ -762,7 +820,8 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
     const auto createPipeline = [&](const wgpu::ShaderModule& vertexModule, const wgpu::ShaderModule& fragmentModule,
                                     const wgpu::PipelineLayout& layout, wgpu::TextureFormat targetFormat,
                                     std::shared_ptr<Creation<wgpu::RenderPipeline>>& result,
-                                    const wgpu::BlendState* blend = nullptr, const char* entryPoint = "fs_main") {
+                                    const wgpu::BlendState* blend = nullptr, const char* entryPoint = "fs_main",
+                                    const wgpu::DepthStencilState* depth = nullptr) {
         wgpu::ColorTargetState target;
         target.format = targetFormat;
         target.blend = blend;
@@ -776,9 +835,11 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
         descriptor.vertex.entryPoint = "vs_main";
         descriptor.fragment = &fragment;
         descriptor.layout = layout;
+        descriptor.depthStencil = depth;
         return requestPipeline(device, descriptor, result);
     };
 
+    wgpu::BindGroupLayout boxesLayout;
     for (const auto& layer : layerSources) {
         auto& pass = composition.layers.emplace_back();
         pass.blend = static_cast<size_t>(layer.blend);
@@ -804,6 +865,51 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
             layout.rowsPerImage = image->height;
             const wgpu::Extent3D size{image->width, image->height, 1};
             queue.WriteTexture(&destination, image->rgba.data(), image->rgba.size(), &layout, &size);
+        } else if (const auto* boxes = std::get_if<LayerBoxes>(&layer.source)) {
+            if (!boxesLayout) {
+                wgpu::BindGroupLayoutEntry entry;
+                entry.binding = 0;
+                entry.visibility = wgpu::ShaderStage::Vertex;
+                entry.buffer.type = wgpu::BufferBindingType::ReadOnlyStorage;
+                entry.buffer.minBindingSize = 12 * sizeof(float);
+                wgpu::BindGroupLayoutDescriptor descriptor;
+                descriptor.entryCount = 1;
+                descriptor.entries = &entry;
+                boxesLayout = device.CreateBindGroupLayout(&descriptor);
+                wgpu::PipelineLayoutDescriptor layout;
+                layout.bindGroupLayoutCount = 1;
+                layout.bindGroupLayouts = &boxesLayout;
+                wgpu::DepthStencilState depth;
+                depth.format = wgpu::TextureFormat::Depth24Plus;
+                depth.depthCompare = wgpu::CompareFunction::Less;
+                depth.depthWriteEnabled = true;
+                const auto program = shaderModule(device, boxSource);
+                composition->boxesFuture = createPipeline(program, program, device.CreatePipelineLayout(&layout),
+                    wgpu::TextureFormat::RGBA8Unorm, composition->boxesProgram, nullptr, "fs_main", &depth);
+            }
+            pass.output = makeLayerImage(boxes->width, boxes->height, wgpu::TextureUsage::RenderAttachment);
+            wgpu::TextureDescriptor depth;
+            depth.format = wgpu::TextureFormat::Depth24Plus;
+            depth.size = {boxes->width, boxes->height, 1};
+            depth.usage = wgpu::TextureUsage::RenderAttachment;
+            const std::array<float, 4> camera{float(boxes->height) / boxes->width, 0, 0, 0};
+            const auto instancesBytes = boxes->instances.size() * sizeof(boxes->instances.front());
+            wgpu::BufferDescriptor buffer;
+            buffer.size = sizeof(camera) + instancesBytes;
+            buffer.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            const auto storage = device.CreateBuffer(&buffer);
+            queue.WriteBuffer(storage, 0, camera.data(), sizeof(camera));
+            queue.WriteBuffer(storage, sizeof(camera), boxes->instances.data(), instancesBytes);
+            wgpu::BindGroupEntry entry;
+            entry.binding = 0;
+            entry.buffer = storage;
+            entry.size = buffer.size;
+            wgpu::BindGroupDescriptor bind;
+            bind.layout = boxesLayout;
+            bind.entryCount = 1;
+            bind.entries = &entry;
+            pass.boxes.emplace(LayerPass::Boxes{device.CreateTexture(&depth), device.CreateBindGroup(&bind),
+                                                static_cast<uint32_t>(boxes->instances.size())});
         } else {
             const auto& shader = std::get<LayerShader>(layer.source);
             pass.feedback = shader.feedback;
@@ -862,9 +968,12 @@ bool M1Preview::State::pollLayers() {
     };
     for (auto& pending : composition.futures)
         if (!poll(pending)) return false;
+    if (!poll(composition.boxesFuture)) return false;
     for (auto& pass : composition.layers)
         if (!poll(pass.future)) return false;
     if (abandoned) return true;
+    if (composition.boxesProgram && !composition.boxesProgram->handle)
+        throw std::runtime_error("WebGPU box layer pipeline failed: " + composition.boxesProgram->detail);
     for (const auto& pipeline : composition.mixers)
         if (pipeline && !pipeline->handle) throw std::runtime_error("WebGPU layer mixer pipeline failed: " + pipeline->detail);
     for (const auto& pass : composition.layers)
@@ -876,6 +985,26 @@ bool M1Preview::State::pollLayers() {
 void M1Preview::State::renderLayers(wgpu::CommandEncoder encoder, const Composition& composition,
                                     const wgpu::Texture& target, float time) {
     for (const auto& layer : composition.layers) {
+        if (layer.boxes) {
+            wgpu::RenderPassColorAttachment color;
+            color.view = layer.output.CreateView();
+            color.loadOp = wgpu::LoadOp::Clear;
+            color.storeOp = wgpu::StoreOp::Store;
+            wgpu::RenderPassDepthStencilAttachment depth;
+            depth.view = layer.boxes->depth.CreateView();
+            depth.depthLoadOp = wgpu::LoadOp::Clear;
+            depth.depthStoreOp = wgpu::StoreOp::Discard;
+            depth.depthClearValue = 1;
+            wgpu::RenderPassDescriptor descriptor;
+            descriptor.colorAttachmentCount = 1;
+            descriptor.colorAttachments = &color;
+            descriptor.depthStencilAttachment = &depth;
+            const auto pass = encoder.BeginRenderPass(&descriptor);
+            pass.SetPipeline(composition.boxesProgram->handle);
+            pass.SetBindGroup(0, layer.boxes->group);
+            pass.Draw(36, layer.boxes->count);
+            pass.End();
+        }
         if (!layer.shaderProgram || (layer.feedback == LayerFeedback::staticOnce && composition.step)) continue;
         if (layer.previous && !composition.step) beginImagePass(encoder, layer.previous, {1, 1, 1, 1}).End();
         render(encoder, layer.shaderProgram->handle, layer.shaderBindings, layer.output, time);

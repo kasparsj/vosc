@@ -52,6 +52,12 @@ struct WebGpuReplay {
     std::vector<ReplayBinding> bindings;
 };
 
+struct WebGpuBox {
+    std::array<float, 3> center;
+    float size;
+    std::array<float, 4> color;
+};
+
 struct WebGpuLayer {
     std::array<float, 4> rect{};
     float rotation = 0;
@@ -61,6 +67,7 @@ struct WebGpuLayer {
     unsigned width = 0;
     unsigned height = 0;
     std::optional<WebGpuReplay> replay;
+    std::optional<std::vector<WebGpuBox>> boxes;
     std::string imageBytes;
     std::string imageDigest;
     std::vector<uint8_t> imageRgba;

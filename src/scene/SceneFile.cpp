@@ -329,6 +329,31 @@ std::vector<WebGpuLayer> loadWebGpuLayers(const ofJson& layers, const fs::path& 
             next.width = pixels.getWidth();
             next.height = pixels.getHeight();
             next.imageRgba.assign(pixels.begin(), pixels.end());
+        } else if (kind == "boxes" && objectShape(source, {"kind", "size", "instances"})) {
+            const auto& dimensions = source["size"];
+            if (!dimensions.is_array() || dimensions.size() != 2)
+                throw std::runtime_error("invalid WebGPU box layer extent");
+            next.width = boundedInteger(dimensions[0], 1, MaxImageSide);
+            next.height = boundedInteger(dimensions[1], 1, MaxImageSide);
+            const auto& instances = source["instances"];
+            if (!instances.is_array() || instances.empty() || instances.size() > 4356)
+                throw std::runtime_error("WebGPU box layer requires one to 4356 instances");
+            auto& boxes = next.boxes.emplace();
+            boxes.reserve(instances.size());
+            for (const auto& instance : instances) {
+                if (!objectShape(instance, {"center", "size", "color"}) ||
+                    !instance["center"].is_array() || instance["center"].size() != 3 ||
+                    !instance["color"].is_array() || instance["color"].size() != 3 ||
+                    !instance["size"].is_number() ||
+                    !std::all_of(instance["center"].begin(), instance["center"].end(),
+                                 [](const auto& value) { return value.is_number(); }) ||
+                    !std::all_of(instance["color"].begin(), instance["color"].end(),
+                                 [](const auto& value) { return value.is_number(); }))
+                    throw std::runtime_error("invalid WebGPU box instance descriptor");
+                const auto& color = instance["color"];
+                boxes.push_back({instance["center"].get<std::array<float, 3>>(), instance["size"].get<float>(),
+                                 {color[0].get<float>(), color[1].get<float>(), color[2].get<float>(), 1}});
+            }
         } else {
             throw std::runtime_error("unsupported WebGPU layer source");
         }

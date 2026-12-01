@@ -14,11 +14,34 @@ Each layer has these fields.
 | `rotation` | Clockwise degrees about the rectangle's center, from −360 to 360. Use `0` for an unrotated layer. |
 | `opacity` | A multiplier for the source alpha, from 0 to 1. |
 | `blend` | `replace`, `alpha`, or `add`. Alpha and additive blending use the same source and destination factors as the OpenGL layer modes. |
-| `source` | An image or shader descriptor. |
+| `source` | An image, shader, or box layer descriptor. |
 
 An image source uses `{"kind":"image","path":"image.png","sha256":"..."}`.
 VOSC supports scene-local PNG and JPEG files and samples them with linear
 clamp-to-edge filtering. It preserves top-left orientation and RGBA channels.
+
+A box layer draws one to 4,356 opaque cubes in one depth-tested instanced
+draw. The layer has a transparent background. Use `alpha` to composite it
+over lower layers. Depth orders cubes within the layer. The `layers` array
+still sets the order between layers.
+
+```json
+{
+  "kind": "boxes",
+  "size": [640, 480],
+  "instances": [
+    {"center": [-0.5, 0, 2], "size": 1, "color": [1, 0, 0]},
+    {"center": [0.5, 0, 3], "size": 1.25, "color": [0, 1, 0]}
+  ]
+}
+```
+
+The fixed perspective camera is at the origin and looks along positive Z.
+Positive X points right and positive Y points up. Center X and Y range from
+−16 to 16, and center Z from 1 to 16. The edge length is greater than 0 and
+at most 1.5. Each RGB component ranges from 0 to 1. The source `size` sets
+the projection’s aspect ratio. The layer rectangle can scale or rotate the
+result. The color and depth textures both count toward the texture budget.
 
 A shader source uses the V3 replay descriptor for its accepted WGSL and
 original source. It can use raw WGSL, supported GLSL compiled for Dawn, or
@@ -60,9 +83,18 @@ Replace the layered manifest and send `kill -HUP <pid>` to reload it. The new
 manifest must declare the same scene size. A `--size` override stays in effect.
 VOSC keeps presenting the previous scene
 while it prepares the new layers. `VOSC_WEBGPU_RELOAD` reports `applied` with the
-first accepted frame, or `rejected` with the failure reason and retained frame
-and feedback step. Applying a replacement starts its feedback from white on
-the existing Dawn device.
+first accepted frame and four pixel samples, or `rejected` with the failure
+reason and retained frame and feedback step. Applying a replacement starts
+its feedback from white on the existing Dawn device.
+
+Set `VOSC_WEBGPU_REPLAY_TELEMETRY=1` to emit `VOSC_WEBGPU_TELEMETRY` JSON on
+standard output. It names the backend, adapter, context, and latest accepted
+frame. `frame_interval_ms` gives the minimum, mean, and maximum monotonic
+wall-clock interval across up to 120 recent frame intervals. Startup and
+accepted reloads report `sample_count: 0` with null statistics. Subsequent
+reports occur at most once per second until the next accepted reload. Rejected
+reloads preserve the window. GPU execution timing remains available through
+the [OpenGL control API](Performance-telemetry.md).
 
 The [native composition test](../tests/webgpu/LayerCompositionTests.cpp) checks
 fixed-time pixels, the feedback sequence, and rollback on a real Dawn adapter.
