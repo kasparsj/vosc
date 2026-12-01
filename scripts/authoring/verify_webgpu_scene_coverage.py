@@ -153,6 +153,7 @@ def check_replay(args, label, manifest, expected=None, diagnostic=()):
         if diagnostic:
             output = wait_output(process, log, lambda out: "VOSC_SCENE_READY " not in out and
                                  all(part.casefold() in out.casefold() for part in diagnostic), expected_exit=True)
+            require(process.returncode == 1, f"{label}: expected exit 1, got {process.returncode}. See {log}")
             return {"exit": process.returncode, "diagnostic": output.strip()}
         output = wait_output(process, log, lambda out: "VOSC_SCENE_READY " in out)
         receipt, = events(output, REPLAY)
