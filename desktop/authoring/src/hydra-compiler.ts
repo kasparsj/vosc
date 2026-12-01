@@ -1,4 +1,4 @@
-import { compileSinglePass, compileSinglePassTsl, type Chain, type SinglePassApi } from "vosc-triode-compiler";
+import { compileSinglePass, compileVoscTsl, type Chain, type SinglePassApi, type VoscSignalGraph } from "vosc-triode-compiler";
 import {
   HYDRA_SOURCE_LIMIT, HYDRA_EXCHANGE_LIMIT, HYDRA_PARAMETER_LIMIT, HYDRA_OPERATION_LIMIT,
   hydraNumber, hydraTransform, parseHydraGraph, record, tokens, UnsupportedHydraOperation,
@@ -132,7 +132,7 @@ function emitHydraPass(program: unknown, sourceLines: string[], graphSampler?: s
   return { lines, spans, defaults };
 }
 
-function buildPass(graph: HydraGraph, root: number, locations: Map<string, HydraLocation | null>) {
+function replayLegacyPass(graph: HydraGraph, root: number, locations: Map<string, HydraLocation | null>) {
   const parameters = new Map(graph.parameters);
   return (api: SinglePassApi) => {
     for (const { definition } of graph.custom) api.setFunction(definition);
@@ -150,18 +150,51 @@ function buildPass(graph: HydraGraph, root: number, locations: Map<string, Hydra
   };
 }
 
+function toTriodeGraph(graph: HydraGraph): VoscSignalGraph {
+  const built = new Map<number, VoscSignalGraph>();
+  const translate = (index: number): VoscSignalGraph => {
+    const cached = built.get(index);
+    if (cached) return cached;
+    const node = graph.nodes[index];
+    let operation: VoscSignalGraph["operations"][number];
+    if (node.name === "src") {
+      operation = { name: "src", type: "src", inputs: [
+        { name: "tex", type: "sampler2D", value: { kind: "texture", reference: "o0" } },
+      ] };
+    } else {
+      const definition = hydraTransform(node.name);
+      if (!definition) throw new Error("Unsupported Triode signal operation.");
+      const inputs: typeof operation.inputs = definition.inputs.map(({ name }, i) => {
+        const argument = node.args[i];
+        return { name, type: "float", value: {
+          kind: "constant", value: typeof argument === "string" ? { binding: argument } : argument,
+        } };
+      });
+      if (node.other !== null) {
+        inputs.unshift({ name: "color", type: "vec4", value: { kind: "signal", graph: translate(node.other) } });
+      }
+      operation = { name: node.name, type: definition.type, inputs };
+    }
+    const prior = node.input === null ? [] : translate(node.input).operations;
+    const result: VoscSignalGraph = { version: 1, swizzle: null, operations: [...prior, operation] };
+    built.set(index, result);
+    return result;
+  };
+  return translate(graph.root);
+}
+
 // The pinned compiler runs only in the trusted Editor context. No patch code
 // or shader output from the evaluator is accepted here.
 export function compileHydra(value: unknown, source: string, legacy = false): HydraCompilation {
   const graph = parseHydraGraph(value, source);
   if (!legacy && graph.display === null && graph.custom.length === 0) {
-    const { glsl, wgsl } = compileSinglePassTsl(buildPass(graph, graph.root, new Map()));
+    const { glsl, wgsl } = compileVoscTsl(toTriodeGraph(graph), new Map(graph.parameters));
     // Triode TSL's generated wrappers and lowered expressions have no source map.
     return { ...checkedArtifact(glsl, []), directWgsl: checkedArtifact(wgsl, []) };
   }
   function compilePass(root: number) {
     const locations = new Map<string, HydraLocation | null>();
-    const { readsPreviousFrame, ...shader } = compileSinglePass(buildPass(graph, root, locations));
+    const { readsPreviousFrame, ...shader } = compileSinglePass(replayLegacyPass(graph, root, locations));
     const customLocations = new Map(graph.custom.map(({ definition, location }) => [definition.name, location]));
     const node = graph.nodes[root];
     return { ...shader, feedback: readsPreviousFrame ? { location: locations.get("src") ?? null } : null,

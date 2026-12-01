@@ -1128,7 +1128,7 @@ async function main() {
       const verify = echoMode ? verifyFeedbackEcho : verifySelfFeedback;
       await verify(editor, host, {
         authoring, output, records, expectedBackend, log, rpc, until, connectNative, run,
-        newDraft, save, openDraft, restore, applyFixed, map, sample, after,
+        newDraft, save, openDraft, restore, applyFixed, map, sample, sendSample, after,
         async restartEditor() {
           await editor.close();
           editor = null;
