@@ -99,11 +99,10 @@ def dispose(renderer):
         # Stock builds have no shutdown hook. Treat only the requested SIGTERM
         # from OwnedRenderer as success, including removal of its private socket.
         return_code = receipt["return_code"]
-        expected = {f"owned renderer exited nonzero: {return_code!r}",
-                    f"owned renderer retained control socket: {renderer.socket}"}
+        expected = [f"owned renderer exited nonzero: {return_code!r}"]
         if (not live_before_cleanup or return_code not in (signal.SIGTERM, -signal.SIGTERM)
                 or receipt["identity"] != str(renderer.binary) or receipt["forced_kill"]
-                or set(receipt["cleanup_errors"]) - expected or renderer.socket.exists()):
+                or receipt["cleanup_errors"] != expected or not receipt["socket_removed"]):
             raise
         receipt["stock_shutdown"] = "owned SIGTERM; private runtime removed"
         return receipt

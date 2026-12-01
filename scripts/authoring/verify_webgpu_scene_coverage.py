@@ -246,7 +246,7 @@ def verify_reload(args, layered):
         bad_image = deepcopy(layered)
         bad_image["layers"][0]["source"]["sha256"] = "0" * 64
         bad_geometry = deepcopy(layered)
-        bad_geometry["layers"][1]["source"]["instances"][0]["size"] = 0
+        bad_geometry["layers"][1]["source"]["instances"][0]["size"] = 1.50000001
         bad_pipeline = deepcopy(layered)
         bad_pipeline["layers"][2]["source"] = shader(args.output, "wrong-entry.wgsl", [16, 16],
             "@fragment fn wrong_entry() -> @location(0) vec4f { return vec4f(1.0); }\n")
@@ -327,13 +327,16 @@ def main():
     instances, image, layered = fixtures(args.output)
     geometry = scene([layer(box_source(instances))])
     reverse = scene([layer(box_source(list(reversed(instances))))])
-    hidden = box([15, 15, 1], [1, 1, 1])
-    largest = instances + [hidden] * (LIMIT - len(instances))
+    hidden = box([16, -16, 1], [1, 0, 1], 1.5)
+    near_limit = instances + [hidden] * (LIMIT - len(instances) - 1)
+    largest = near_limit + [box([1.365, -.91, 2], [1, 1, 0])]
     expected = (RED, BLUE, CLEAR, CLEAR)
     results = {
         "geometry": check_replay(args, "geometry", geometry, expected),
         "reversed": check_replay(args, "reversed", reverse, expected),
-        "max_instances": check_replay(args, "max-instances", scene([layer(box_source(largest))]), expected),
+        "without_last_instance": check_replay(args, "without-last-instance", scene([layer(box_source(near_limit))]), expected),
+        "max_instances": check_replay(args, "max-instances", scene([layer(box_source(largest))]),
+                                      (RED, BLUE, CLEAR, (255, 255, 0, 255))),
         "image_orientation": check_replay(args, "orientation", scene([layer(image)]), BACKGROUND),
     }
     upper_count = scene([layer(box_source(largest + [hidden]))])
@@ -341,9 +344,12 @@ def main():
         ("empty", scene([layer(box_source([]))]), ("box", "instance")),
         ("count", upper_count, ("box", "instance")),
         ("extent", scene([layer(box_source(instances, [0, 64]))]), ("expected integer in 1..4096",)),
-        ("center", scene([layer(box_source([box([0, 0, 0], [1, 0, 0])]))]), ("box",)),
-        ("size", scene([layer(box_source([box([0, 0, 2], [1, 0, 0], 1.51)]))]), ("box",)),
-        ("color", scene([layer(box_source([box([0, 0, 2], [-.1, 0, 0])]))]), ("box",)),
+        ("center-z", scene([layer(box_source([box([0, 0, 0], [1, 0, 0])]))]), ("box",)),
+        ("center-x", scene([layer(box_source([box([16.0000001, 0, 2], [1, 0, 0])]))]), ("box",)),
+        ("size", scene([layer(box_source([box([0, 0, 2], [1, 0, 0], 1.50000001)]))]), ("box",)),
+        ("size-underflow", scene([layer(box_source([box([0, 0, 2], [1, 0, 0], 1e-100)]))]), ("box",)),
+        ("color-high", scene([layer(box_source([box([0, 0, 2], [1.00000001, 0, 0])]))]), ("box",)),
+        ("color-low", scene([layer(box_source([box([0, 0, 2], [-1e-100, 0, 0])]))]), ("box",)),
         ("budget", scene([layer(box_source(instances, [2048, 2048])) for _ in range(2)]), ("64 MB texture budget",)),
     ]
     results["rejected"] = {label: check_replay(args, f"invalid-{label}", manifest, diagnostic=diagnostic)
