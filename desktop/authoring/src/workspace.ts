@@ -1013,7 +1013,10 @@ export class Workspace {
         try {
           const patch = attempt.source;
           const patchText = new TextDecoder().decode(Buffer.from(patch.base64, "base64"));
-          const { fragment, spans, directWgsl } = await this.evaluateHydra(patchText, job.signal);
+          const capabilities = this.state ?? await this.host.rpc("reflect", {}) as ReflectedDraft;
+          if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
+          const legacy = capabilities?.webgpuAuto === true && capabilities.hydraTslWgsl !== true;
+          const { fragment, spans, directWgsl } = await this.evaluateHydra(patchText, job.signal, legacy);
           if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
           const source = sourceWithText({ name: "Generated Hydra GLSL", origin: patch.name, digest: "", base64: "" }, fragment);
           const provenance = { compilerId: TRIODE_COMPILER_ID, patch, generatedDigest: source.digest, spans };

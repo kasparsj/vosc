@@ -89,8 +89,12 @@ WgslDraftInterface replayInterface(const scene::WebGpuReplay& replay, bool layer
                                          layered && replay.profile == "wgsl-v1");
     if (shaderDigest(replay.layout) != replay.layoutDigest)
         throw std::runtime_error("WebGPU replay layout does not match SHA-256");
-    const bool feedback = replay.profile == "hydra-translated-wgsl-v1";
-    auto profile = classifyGlsl(replay.layout, feedback ? GlslDraftProfile::HydraSelfFeedback : GlslDraftProfile::Ordinary);
+    auto profile = classifyGlsl(replay.layout, GlslDraftProfile::Ordinary);
+    bool feedback = false;
+    if (profile.status != GlslProfileResult::Status::Ready && replay.profile == "hydra-translated-wgsl-v1") {
+        profile = classifyGlsl(replay.layout, GlslDraftProfile::HydraSelfFeedback);
+        feedback = profile.status == GlslProfileResult::Status::Ready;
+    }
     if (profile.status != GlslProfileResult::Status::Ready)
         throw std::runtime_error("WebGPU replay control layout is outside the translated GLSL profile");
     return {std::move(profile.controls), feedback};
@@ -199,7 +203,7 @@ private:
 
 } // namespace
 
-int runSceneReplay(const scene::File& file, unsigned int oscPort, int fps) {
+int runSceneReplay(const scene::File& file, unsigned int oscPort, int fps, std::pair<int, int> size) {
     const auto* replay = file.webGpuReplay ? &*file.webGpuReplay : nullptr;
     std::optional<WgslDraftInterface> interface;
     std::optional<ReplayControls> controls;
@@ -216,7 +220,7 @@ int runSceneReplay(const scene::File& file, unsigned int oscPort, int fps) {
     }
 
     GlfwSession glfw;
-    M1Preview preview(file.width, file.height, file.title);
+    M1Preview preview(size.first, size.second, file.title);
     const bool prepared = replay ?
         preview.prepare(replay->shader, replay->layout.empty() ? "fs_main" : "main", controls->values, {}, interface->selfFeedback) :
         prepareReplayLayers(preview, file);

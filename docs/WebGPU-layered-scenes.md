@@ -57,7 +57,8 @@ presenting a new scene. A failed presentation before the swap leaves the prior
 accepted frame and its feedback history available to the renderer.
 
 Replace the layered manifest and send `kill -HUP <pid>` to reload it. The new
-manifest must use the same scene size. VOSC keeps presenting the previous scene
+manifest must declare the same scene size. A `--size` override stays in effect.
+VOSC keeps presenting the previous scene
 while it prepares the new layers. `VOSC_WEBGPU_RELOAD` reports `applied` with the
 first accepted frame, or `rejected` with the failure reason and retained frame
 and feedback step. Applying a replacement starts its feedback from white on

@@ -16,7 +16,7 @@ const PATHS = new Map([
   ["/worker.js", "hydra-worker.js"],
 ]);
 
-export type HydraEvaluator = (source: string, signal: AbortSignal) => Promise<ReturnType<typeof compileHydra>>;
+export type HydraEvaluator = (source: string, signal: AbortSignal, legacy?: boolean) => Promise<ReturnType<typeof compileHydra>>;
 
 export class ElectronHydraEvaluator {
   private active: Promise<unknown> | null = null;
@@ -36,18 +36,18 @@ export class ElectronHydraEvaluator {
     return this.isolated = isolated;
   }
 
-  evaluate: HydraEvaluator = async (source, signal) => {
+  evaluate: HydraEvaluator = async (source, signal, legacy = false) => {
     if (Buffer.byteLength(source) > HYDRA_SOURCE_LIMIT) throw new HostError("hydra_source", "Hydra source exceeds 128 KiB.");
     if (this.active) await this.active.catch(() => {});
     if (signal.aborted || this.active) throw new HostError("hydra_cancelled", "Hydra evaluation cancelled.");
     if (this.isolationFault) throw new HostError("hydra_isolation", "Restart the Editor after an evaluator isolation failure.");
-    const job = this.run(source, signal);
+    const job = this.run(source, signal, legacy);
     this.active = job;
     try { return await job; }
     finally { if (this.active === job) this.active = null; }
   };
 
-  private async run(source: string, signal: AbortSignal) {
+  private async run(source: string, signal: AbortSignal, legacy: boolean) {
     const isolated = this.evaluatorSession();
     // Electron retains partitions until shutdown. Each patch receives a unique origin
     // inside the dedicated memory-only partition, which is cleared before the next run.
@@ -98,7 +98,7 @@ export class ElectronHydraEvaluator {
       pid = candidate;
       timer = setTimeout(() => stop(new HostError("hydra_timeout", "Hydra evaluation timed out after 1 second.")), 1000);
       const raw: unknown = await Promise.race([
-        contents.executeJavaScript(`globalThis.evaluateHydra(${JSON.stringify(source)})`), stopped,
+        contents.executeJavaScript(`globalThis.evaluateHydra(${JSON.stringify(source)}, ${legacy})`), stopped,
       ]);
       clearTimeout(timer);
       if (typeof raw !== "string" || Buffer.byteLength(raw) > HYDRA_EXCHANGE_LIMIT) {

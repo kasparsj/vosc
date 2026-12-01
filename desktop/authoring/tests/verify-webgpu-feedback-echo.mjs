@@ -234,7 +234,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
       return;
     }
 
-    const first = await runFirst("library", source.text, { direct: true });
+    const first = await runFirst("library", source.text, { direct: mode !== "normal" });
     const editorView = await editor.view();
     assert.ok(editorView.reflected.uniforms.some(row => row.name === "u_hydra_trail" && row.writable));
     if (mode === "normal" || mode === "direct") {
@@ -387,6 +387,21 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     }
     log("PASS direct Feedback Echo spatial oracle, rollback, restore and OSC on " + native.backend + " " + native.adapter);
     return;
+  }
+
+  if (mode === "normal") {
+    const fixture = { language: "hydra-js", button: "Hydra patch", path: resolve(output, "ordinary.vosc-draft"),
+      source: "osc(1, 0, 0).out();\n" };
+    await newDraft(editor, fixture);
+    const view = await run(editor);
+    native = await h.connectNative(host, editor);
+    const scene = view.drawnReceipt.result.scene;
+    assert.equal(scene.backend, "webgpu");
+    assert.match(scene.draft_activation.artifact_digest, hexDigest);
+    assert.equal((await request("get_capabilities")).features.draft_hydra_tsl_wgsl, undefined);
+    fixture.saved = await save(editor, fixture.path);
+    assert.equal(fixture.saved.accepted.hydra.version, 2);
+    evidence.ordinary = { status: native, receipt: view.drawnReceipt };
   }
 
   if (mode !== "held") {

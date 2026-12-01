@@ -26,7 +26,7 @@ export function patchErrorLocation(error: Error, source: string) {
   return validHydraLocation(location, source.split(/\r\n|[\n\r\u2028\u2029]/)) ? location : null;
 }
 
-export function evaluateHydraPatch(source: string) {
+export function evaluateHydraPatch(source: string, legacy = false) {
   const graphs = new WeakMap<object, PatchNode>();
   const handles = new WeakMap<object, string>();
   const parameters = new Map<string, number>();
@@ -193,7 +193,7 @@ export function evaluateHydraPatch(source: string) {
     };
   }
 
-  if (!display && custom.size === 0) {
+  if (!legacy && !display && custom.size === 0) {
     return { directTsl: compileSinglePassTsl(buildPass(root, new Map())),
       location: root.location };
   }

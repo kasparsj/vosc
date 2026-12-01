@@ -60,11 +60,14 @@ def fixture(folder, compiler_fixtures):
 
 
 @contextlib.contextmanager
-def renderer(executable, path, log_path):
+def renderer(executable, path, log_path, size=None):
     environment = dict(os.environ)
     environment.pop("VOSC_DRAFT_SHADER_TOOLS", None)
     with log_path.open("w") as log:
-        process = subprocess.Popen([executable, "--scene", path, "--fps", "10"], env=environment,
+        arguments = [executable, "--scene", path, "--fps", "10"]
+        if size:
+            arguments.extend(["--size", f"{size[0]}x{size[1]}"])
+        process = subprocess.Popen(arguments, env=environment,
                                    stdout=log, stderr=subprocess.STDOUT)
         try:
             yield process
@@ -118,13 +121,15 @@ def replay(executable, folder, name, manifest, expected_error=None):
         return events(output, "VOSC_WEBGPU_REPLAY ")[0]
 
 
-def verify_reload(executable, folder, scene):
-    path = folder / "reload.vosc.json"
-    log_path = folder / "reload.log"
+def verify_reload(executable, folder, scene, size=None):
+    name = "reload-override" if size else "reload"
+    path = folder / f"{name}.vosc.json"
+    log_path = folder / f"{name}.log"
     replace_scene(path, scene)
-    with renderer(executable, path, log_path) as process:
+    with renderer(executable, path, log_path, size) as process:
         output = wait_output(process, log_path, lambda output: "VOSC_SCENE_READY " in output)
         initial = events(output, "VOSC_WEBGPU_REPLAY ")[0]
+        assert initial["size"] == (size or scene["size"]), initial
         prefix = "VOSC_WEBGPU_RELOAD "
 
         def reload(candidate, count):
@@ -189,7 +194,8 @@ def main():
     invalid["layers"][-1]["source"]["feedback"] = "none"
     replay(args.renderer, args.output, "unmatched-history", invalid, "feedback mode does not match")
     reloads = verify_reload(args.renderer, args.output, scene)
-    print(json.dumps({"initial": first, "reloads": reloads}, sort_keys=True))
+    override_reloads = verify_reload(args.renderer, args.output, scene, [80, 80])
+    print(json.dumps({"initial": first, "reloads": reloads, "override_reloads": override_reloads}, sort_keys=True))
 
 
 if __name__ == "__main__":

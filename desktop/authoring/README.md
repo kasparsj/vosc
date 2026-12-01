@@ -60,8 +60,9 @@ Unchanged writable uniforms retain compatible fixed values and OSC mappings. Whe
 Open a local JavaScript file or choose **New** and **Hydra patch**. Pair with a Render Host and
 choose **Run** to compile the patch in Editor. Triode TSL generates GLSL 330 for
 OpenGL and WGSL for WebGPU. A host that supports direct WGSL can run it without
-GLSL translation tools. On WebGPU, **Generated GLSL** shows the companion OpenGL
-shader. Save keeps the working patch and the last accepted shader separately.
+GLSL translation tools. Older Render Hosts keep using the compatibility compiler
+and their automatic backend selection. On WebGPU, **Generated GLSL** shows the
+companion OpenGL shader. Save keeps the working patch and the last accepted shader separately.
 Restore and standalone export use the accepted shader.
 
 | Operation | Arguments and behavior |

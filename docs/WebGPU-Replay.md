@@ -22,7 +22,7 @@ The root contains `version: 3`, a single-line `title`, `size: [width, height]`,
 | --- | --- |
 | `shader` | `{path, sha256}` for the exact accepted WGSL. |
 | `original` | `{path, sha256, language}` for the accepted editable source. The language is `wgsl`, `glsl`, or `hydra-js`. |
-| `profile` | `wgsl-v1` for WGSL drafts or `hydra-tsl-wgsl-v1` for direct Triode Hydra. These shaders expose `fs_main`. Translations use `glsl-translated-wgsl-v1` or `hydra-translated-wgsl-v1` and expose `main`. |
+| `profile` | `wgsl-v1` for WGSL drafts or `hydra-tsl-wgsl-v1` for direct Triode Hydra. These shaders expose `fs_main`. Translations use `glsl-translated-wgsl-v1` or `hydra-translated-wgsl-v1` and expose `main`. The recorded GLSL determines whether a translated Hydra shader uses feedback. |
 | `translation` | For translated shaders, `{compiler_sha256, layout: {path, sha256}}`. The recorded GLSL supplies the shader's control layout and defaults. VOSC loads the already translated WGSL. |
 | `slots` | Up to 16 slot IDs from the accepted draft. |
 | `bindings` | Control component records `{name, component, binding}`. Numbers use zero-based component indexes. Each binding is `{mode: "fixed", value}` or `{mode: "range", slot, low, high}`. |
