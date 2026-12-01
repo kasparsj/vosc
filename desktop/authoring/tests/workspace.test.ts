@@ -1892,8 +1892,8 @@ test("Cancelling Hydra while checking cold capabilities does not evaluate or pre
   const host = new FixtureHost();
   const workspace = new Workspace(host as unknown as HostClient, async () => assert.fail("Cancelled Hydra was evaluated"));
   await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
-  const entered = deferred<void>();
-  const release = deferred<void>();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   host.onReflect = async state => { entered.resolve(); await release.promise; return state; };
   const run = workspace.run();
   await entered.promise;
