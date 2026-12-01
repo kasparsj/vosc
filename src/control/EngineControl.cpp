@@ -3193,6 +3193,21 @@ bool EngineControl::pollDraftTranslation() {
     using Status = webgpu::GlslTranslationResult::Status;
     if (draftCandidate->revision != revision || fencedDraftLeases.count(draftCandidate->lease))
         return fail("stale_candidate", "The draft changed while translating GLSL");
+    if (completed->status == Status::Unavailable && params["backend"] == "auto" && !draftWebGpuActive()) {
+        auto candidate = std::move(draftCandidate);
+        auto source = std::move(candidate->webGpuSource);
+        candidate->wgslPrepareId.clear();
+        candidate->needsTranslation = false;
+        const auto channel = logger();
+        try {
+            prepareOpenGlDraft(id, params, source, std::move(candidate), channel ? channel->latestSequence() : 0);
+        } catch (const Invalid& error) {
+            return fail(error.code.c_str(), error.what());
+        } catch (const std::exception& error) {
+            return fail("execution_failed", error.what());
+        }
+        return false;
+    }
     if (completed->status != Status::Success) {
         const auto& issues = completed->diagnostics;
         const auto detail = issues.empty() ? "GLSL translation failed" : issues.front().message;

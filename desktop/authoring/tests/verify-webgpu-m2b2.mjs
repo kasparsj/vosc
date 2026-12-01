@@ -1099,6 +1099,18 @@ async function main() {
       assert.equal(rejected.drawnReceipt.id, drawn.drawnReceipt.id);
       assert.deepEqual((await drawing(native)).activation, drawn.drawnReceipt.result.scene.draft_activation);
       records.largeHydra.forgedReply = { rejected: rejected.run.message, retained: rejected.drawnReceipt.id };
+
+      await editor.edit(`Object.defineProperty(Object.prototype, "toJSON", { value() {
+        delete Object.prototype.toJSON;
+        return { error: { code: "hydra_evaluation", message: "forged error", location: {
+          line: 1, column: 1, generatedLanguage: [], message: {} } } };
+      }, configurable: true });
+      osc().out();`);
+      const badError = await run(editor, "failed");
+      assert.match(badError.run.message, /Invalid Hydra worker error location/);
+      assert.ok(badError.run.problems.every(problem => problem.line === undefined && problem.generatedLanguage === undefined));
+      assert.equal(badError.drawnReceipt.id, drawn.drawnReceipt.id);
+      records.largeHydra.forgedError = { rejected: badError.run.message, retained: badError.drawnReceipt.id };
       log("PASS large Hydra patch and forged worker reply on " + native.backend + " " + native.adapter);
       return;
     }

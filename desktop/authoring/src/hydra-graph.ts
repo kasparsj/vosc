@@ -37,11 +37,32 @@ export function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function fields(value: Record<string, unknown>, expected: readonly string[]) {
+  return Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
+}
+
 export function validHydraLocation(value: unknown, source: readonly string[]): value is HydraLocation {
   if (!value || typeof value !== "object") return false;
   const { line, column } = value as HydraLocation;
   return Number.isInteger(line) && line >= 1 && line <= source.length &&
     Number.isInteger(column) && column >= 1 && column <= source[line - 1].length + 1;
+}
+
+export function parseHydraWorkerError(reply: unknown, source: string) {
+  if (!record(reply) || !Object.hasOwn(reply, "error")) return null;
+  const error = reply.error;
+  if (!fields(reply, ["error"]) || !record(error) || !fields(error, ["code", "message", "location"])) {
+    throw new Error("Invalid Hydra worker error.");
+  }
+  const { code, message, location } = error;
+  if ((code !== "hydra_syntax" && code !== "hydra_unsupported" && code !== "hydra_evaluation") ||
+      typeof message !== "string" || message.length > 2048) throw new Error("Invalid Hydra worker error.");
+  if (location === null) return { code, message };
+  if (!record(location) || !fields(location, ["line", "column"]) ||
+      !validHydraLocation(location, source.split(/\r\n|[\n\r\u2028\u2029]/))) {
+    throw new Error("Invalid Hydra worker error location.");
+  }
+  return { code, message, location: { line: location.line, column: location.column } };
 }
 
 export const TRI_BUILTINS = ["osc", "rotate", "rotateDeg", "rotateRad", "blend", "modulate"] as const;
@@ -156,8 +177,6 @@ export type HydraGraph = {
 // and the limits count replayed operations as well as serialized nodes.
 export function parseHydraGraph(graph: unknown, source: string): HydraGraph {
   const invalid = (detail: string): never => { throw new Error(`Invalid Hydra graph: ${detail}.`); };
-  const fields = (value: Record<string, unknown>, expected: string[]) =>
-    Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
   const sourceLines = source.split(/\r\n|[\n\r\u2028\u2029]/);
   function location(value: unknown): HydraLocation | null {
     if (value === null) return null;

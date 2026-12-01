@@ -2260,9 +2260,10 @@ test("Direct Hydra diagnostics show the generated WGSL location without suggesti
   host.state.hydraTslWgsl = true;
   const workspace = new Workspace(host as unknown as HostClient, async () => directHydraResult());
   await workspace.openSource(sourceWithText(SOURCE, "osc()\n  .rotate()\n  .out();"), "hydra-js");
+  const diagnostic = "WGSL shader module: Error while parsing WGSL: :2:3 error: bad generated declaration";
   host.compileError = reportedError({ code: "shader_failed", message: "WGSL compile failed.",
-    diagnostics: [{ message: "bad generated declaration", line: 2, column: 3 }] });
+    diagnostics: [{ message: diagnostic }] });
   const failed = await workspace.run();
-  assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: "bad generated declaration",
+  assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: diagnostic,
     generatedLanguage: "wgsl", generatedLine: 2 });
 });

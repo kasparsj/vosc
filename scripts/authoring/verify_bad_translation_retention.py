@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,11 @@ from test_scene_recipe import wait_socket
 
 WGSL = b"""@fragment fn fs_main() -> @location(0) vec4f {
     return vec4f(0.2, 0.4, 0.8, 1.0);
+}
+"""
+INVALID_WGSL = b"""// VOSC Hydra defaults:
+@fragment fn fs_main() -> @location(0) vec4f {
+    return;
 }
 """
 GLSL = b"""#version 330
@@ -50,11 +56,11 @@ def mutate(client, method, params):
     return client.wait(result["id"]) if result["status"] in PENDING_STATES else result
 
 
-def prepare(client, revision, source, language, backend):
+def prepare(client, revision, source, language, backend, **profile):
     identity = {"revision": revision, "lease": uuid.uuid4().hex, "token": uuid.uuid4().hex}
     response = mutate(client, "draft_prepare", {**identity, "source_base64": base64.b64encode(source).decode(),
                       "source_digest": digest(source), "language": language, "backend": backend,
-                      "slots": {}, "bindings": {}})
+                      "slots": {}, "bindings": {}, **profile})
     return identity, response
 
 
@@ -84,6 +90,12 @@ def run(binary, assets, output, runtime, backend):
                 configured = mutate(client, "configure_layers", {"count": 1, "layout": "stack"})
                 require(configured["ok"], configured)
                 revision = query(client, "get_scene")["revision"]
+                identity, fallback = prepare(client, revision, GLSL, "glsl", "auto")
+                require(fallback["status"] == "prepared" and fallback["result"]["backend"] == "opengl", fallback)
+                cold = mutate(client, "draft_commit", {**identity, "control_digest": digest(b"{}")})
+                require(cold["status"] == "rendered" and cold["result"]["backend"] == "opengl", cold)
+                facts["cold_opengl"] = cold
+                revision = query(client, "get_scene")["revision"]
                 identity, prepared = prepare(client, revision, WGSL, "wgsl", "webgpu")
                 require(prepared["status"] == "prepared", prepared)
                 drawn = mutate(client, "draft_commit", {**identity, "control_digest": digest(b"{}")})
@@ -98,6 +110,13 @@ def run(binary, assets, output, runtime, backend):
                 facts["invalid_translator"] = rejected
                 require(not rejected["ok"] and rejected["error"]["code"] == "wgsl_translation_unavailable", rejected)
                 require("translator" in json.dumps(rejected).lower() or "manifest" in json.dumps(rejected).lower(), rejected)
+
+                _, invalid_module = prepare(client, before["revision"], INVALID_WGSL, "wgsl", "webgpu",
+                                            shader_profile="hydra-tsl-wgsl-v1")
+                facts["invalid_wgsl"] = invalid_module
+                require(not invalid_module["ok"] and invalid_module["error"]["code"] == "shader_failed", invalid_module)
+                require(any(re.search(r":3:[0-9]+\s+error:", diagnostic["message"], re.I)
+                            for diagnostic in invalid_module["error"]["diagnostics"]), invalid_module)
 
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:

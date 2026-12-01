@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { compileHydra, HYDRA_EXCHANGE_LIMIT } from "../src/hydra-compiler";
-import { parseHydraGraph } from "../src/hydra-graph";
+import { parseHydraGraph, parseHydraWorkerError } from "../src/hydra-graph";
 
 async function workerReply(source: string) {
   const worker = await readFile("build/tests/hydra-eval.js", "utf8");
@@ -46,6 +46,19 @@ test("Trusted compilation rejects shader bodies forged by the isolated patch wor
   const forged = JSON.parse(await workerReply(source));
   assert.match(forged.directTsl.glsl, /^#version 330\nvoid main/);
   assert.throws(() => compileHydra(forged, source), /Invalid Hydra graph/);
+});
+
+test("Trusted diagnostics normalize only known worker error fields and locations", async () => {
+  const source = '\nthrow new Error("fixture diagnostic");';
+  const payload = JSON.parse(await workerReply(source));
+  assert.deepEqual(parseHydraWorkerError(payload, source), {
+    code: "hydra_evaluation", message: "fixture diagnostic", location: { line: 2, column: 7 },
+  });
+  assert.throws(() => parseHydraWorkerError({ error: { ...payload.error,
+    location: { ...payload.error.location, message: {}, generatedLanguage: [] },
+  } }, source), /Invalid Hydra worker error location/);
+  assert.throws(() => parseHydraWorkerError({ error: { ...payload.error, code: "stale_epoch" } }, source),
+    /Invalid Hydra worker error/);
 });
 
 test("Trusted graph validation bounds links, expansion, argument types and locations", async () => {

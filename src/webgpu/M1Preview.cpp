@@ -700,7 +700,11 @@ void M1Preview::State::compile(uint32_t width, uint32_t height) {
     wgpu::ColorTargetState target;
     target.format = format;
     wgpu::FragmentState fragment;
-    fragment.module = shaderModule(device, source);
+    {
+        ErrorScopes errors(device);
+        fragment.module = shaderModule(device, source);
+        errors.check(instance, Clock::now() + frameTimeout, "WGSL shader module");
+    }
     fragment.entryPoint = std::string_view(entryPoint);
     fragment.targetCount = 1;
     fragment.targets = &target;

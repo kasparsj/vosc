@@ -219,7 +219,7 @@ function problemEntries(error: HostError, source: string): RunProblem[] {
     const match = hasLineDirective ? null :
       text.match(/^\s*(?:ERROR|WARNING):\s*0:(\d+)(?::(\d+))?:/i) ??
       text.match(/^\s*0\((\d+)\)\s*:/) ??
-      text.match(/^\s*(?:Error while parsing WGSL:\s*)?:?(\d+):(\d+)\s+error:/i);
+      text.match(/^\s*(?:WGSL shader module:\s*)?(?:Error while parsing WGSL:\s*)?:?(\d+):(\d+)\s+error:/i);
     const structured = hasLineDirective ? undefined : error.diagnosticLocations[index];
     const line = structured?.line ?? Number(match?.[1]);
     const column = structured?.column ?? Number(match?.[2]);
@@ -1426,7 +1426,8 @@ export class Workspace {
       this.samples.stop();
       this.runView = { ...this.runView, manualReady: false };
     }
-    let problems = failure.sourceLocation ? [{ code: failure.code, message: failure.message, ...failure.sourceLocation }] :
+    const location = failure.sourceLocation;
+    let problems = location ? [{ code: failure.code, message: failure.message, line: location.line, column: location.column }] :
       problemEntries(failure, editorText(attempt.source));
     if (attempt.hydra && !failure.sourceLocation) {
       const generatedLanguage = usesWgsl(attempt) ? "wgsl" : "glsl";
