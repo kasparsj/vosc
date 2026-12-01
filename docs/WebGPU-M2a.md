@@ -12,9 +12,14 @@ a working shader, the draft also keeps the last accepted source. Use
 Standalone replay export is available for OpenGL drafts.
 
 The [optional GLSL and Hydra compiler package](WebGPU-M2b.md) lets
-supported shaders use the same WebGPU preview as WGSL. With a WGSL-only
-host, close the WebGPU preview window before running GLSL or Hydra.
-Closing the window ends the private renderer session.
+supported shaders use the same WebGPU preview as WGSL. When the renderer
+advertises `draft_backend_handoff`, OpenGL runs switch the existing preview
+after the OpenGL window has drawn and swapped its first frame. The process
+and socket stay in place, and the same draft lease keeps live values for
+shared control slots. If the OpenGL candidate fails, Dawn keeps its window
+and feedback history.
+On older hosts, close the WebGPU preview window before running a shader that
+requires OpenGL. Closing that window ends the private renderer session.
 
 ## Shader interface
 
@@ -119,8 +124,10 @@ Both verifiers exercise the normal native prepare, commit, cancel, and fence
 operations over the private socket. They check quadrant colors, framebuffer
 resolution, elapsed time, and that replacing a shader keeps the same process
 and WebGPU window and device. They also call the host's normal
-`run.prepare` and `run.commit` methods. With a Dawn-free renderer, both
-verifiers check that the host rejects WGSL and can still run GLSL.
+`run.prepare` and `run.commit` methods. When the renderer supports handoff,
+both verifiers exercise WebGPU → OpenGL → WebGPU with one renderer process.
+With a Dawn-free renderer, both check that the host rejects WGSL and can
+still run GLSL.
 
 To test rollback after preparing and drawing a valid candidate, build the
 renderer with `VOSC_RECOVERY_TESTING=1` and pass `--recovery` to the verifier.

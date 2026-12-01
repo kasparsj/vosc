@@ -267,6 +267,63 @@ void testNativeControlCatalog() {
             "@group(0) @binding(0) var<uniform> b: Frame;", "only group 0 bindings");
 }
 
+void testDirectHydraControlDefaults() {
+    using webgpu::catalogWgslDraftInterface;
+    const std::string marker = "// VOSC Hydra defaults:";
+    const std::string binding = "@group(0) @binding(1) var<uniform> controls: Controls;\n";
+    const std::string controls = binding +
+        "struct Controls { @align(16) u_hydra_trail: f32, @align(16) u_hydra_gain: f32 }\n"
+        "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(controls.u_hydra_trail); }\n";
+    const auto source = marker + " u_hydra_gain=0,u_hydra_trail=3.7e-1\r\n" + controls;
+    const auto direct = catalogWgslDraftInterface(source, true);
+    assert(direct.controls.size() == 2);
+    assert(direct.controls[0].name == "u_hydra_trail" && direct.controls[0].active && direct.controls[0].offset == 0);
+    assert((direct.controls[0].defaultValue == std::array<float, 4>{0.37f, 0, 0, 0}));
+    assert(direct.controls[1].name == "u_hydra_gain" && !direct.controls[1].active && direct.controls[1].offset == 16);
+    assert((direct.controls[1].defaultValue == std::array<float, 4>{0, 0, 0, 0}));
+    assert((catalogWgslDraftInterface(source).controls[0].defaultValue == std::array<float, 4>{0, 0, 0, 0}));
+
+    const std::string history = "@group(0) @binding(2) var history: texture_2d<f32>;\n";
+    const auto noControls = catalogWgslDraftInterface(marker + "\n" + history, true);
+    assert(noControls.controls.empty() && noControls.selfFeedback);
+
+    const auto invalid = [&](const std::string& shader) {
+        try {
+            catalogWgslDraftInterface(shader, true);
+            assert(false);
+        } catch (const std::invalid_argument&) {
+        }
+    };
+    invalid(controls);
+    invalid("\n" + source);
+    invalid(marker + " u_hydra_gain=0\n" + history);
+    invalid(marker + " u_hydra_trail=1\n" + binding + "struct Controls { @align(16) u_hydra_trail: vec2f }\n");
+    for (const auto* defaults : {
+             "", "u_hydra_trail=1", "u_hydra_trail=1,u_hydra_trail=0", "u_hydra_trail=1,u_hydra_extra=0",
+             "u_hydra_trail=1,u_hydra_gain=0,", "u_hydra_trail,u_hydra_gain=0",
+             "u_hydra_trail=,u_hydra_gain=0", "u_hydra_trail=1=0,u_hydra_gain=0",
+             "u_hydra_trail=NaN,u_hydra_gain=0", "u_hydra_trail=inf,u_hydra_gain=0",
+             "u_hydra_trail=1.00000001,u_hydra_gain=0", "u_hydra_trail=-0.1,u_hydra_gain=0",
+             "u_hydra_trail=1e9999,u_hydra_gain=0", "u_hydra_trail=1e-9999,u_hydra_gain=0",
+             "u_hydra_trail=0a,u_hydra_gain=0", "u_hydra_Trail=1,u_hydra_gain=0",
+         }) {
+        invalid(marker + defaults + "\n" + controls);
+    }
+    for (const auto& name : {std::string("gain"), std::string("u_hydra_0gain"), "u_hydra_" + std::string(33, 'a')}) {
+        invalid(marker + name + "=1\n" + binding + "struct Controls { @align(16) " + name + ": f32 }\n");
+    }
+
+    std::string maximumDefaults = marker;
+    std::string maximumFields = binding + "struct Controls {\n";
+    for (std::size_t index = 0; index < 16; ++index) {
+        const auto name = "u_hydra_gain" + std::to_string(index);
+        maximumDefaults += (index ? "," : "") + name + "=1";
+        maximumFields += "@align(16) " + name + ": f32,\n";
+    }
+    assert(catalogWgslDraftInterface(maximumDefaults + "\n" + maximumFields + "}", true).controls.size() == 16);
+    invalid(maximumDefaults + ",u_hydra_extra=1\n" + maximumFields + "@align(16) u_hydra_extra: f32 }");
+}
+
 void requireSuccess(const GlslTranslationResult& result) {
     for (const auto& item : result.diagnostics) std::cerr << item.line << ' ' << item.message << '\n';
     assert(result.status == JobStatus::Success);
@@ -437,6 +494,7 @@ int main(int argc, char** argv) {
     testProfile();
     testHydraFeedbackProfile();
     testNativeControlCatalog();
+    testDirectHydraControlDefaults();
     testCompilers(argv[1], argv[2]);
     testTranslatedResourceLayout(argv[1], fs::path(argv[3]) / "resource-shape");
     testChild(argv[3]);

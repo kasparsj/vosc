@@ -131,7 +131,6 @@ function App() {
       workspace?.project?.destination.target !== peer?.target ||
       workspace?.project?.destination.fingerprint !== peer?.fingerprint));
   const accepted = draft?.acceptedArtifact;
-  const webgpuArtifact = accepted?.backend === "webgpu";
   const generated = run?.attempt?.generated ?? accepted?.generated;
   const artifactName = accepted && (accepted.revision === null ? `artifact ${accepted.id.slice(0, 12)}` : `revision ${accepted.revision}`);
   const dirty = Boolean(draft?.dirty || editing);
@@ -576,12 +575,13 @@ function App() {
       </div>
       <div className="inspector-footer">
         <p className="muted">
-          {webgpuArtifact || wgsl ? "Save the WebGPU preview as a VOSC draft." : accepted ? `Export ${artifactName}${accepted.stale || editing ? " · working draft differs" : ""}${accepted.saved ? "" : " · unsaved artifact"}` :
+          {accepted?.replayAvailable ? `Export ${artifactName}${accepted.stale || editing ? " · working draft differs" : ""}${accepted.saved ? "" : " · unsaved artifact"}` :
+            accepted ? "The accepted translation does not contain its WGSL bytes." :
             "Run a native preview before exporting a replay."}
         </p>
         <div className="actions">
           <button type="button" disabled={!draft || busy} onClick={() => fileCommand("save")}>Save draft…</button>
-          {!wgsl && !webgpuArtifact && <button type="button" disabled={!accepted || busy} onClick={() => void command(async () => {
+          {(!accepted || accepted.replayAvailable) && <button type="button" disabled={!accepted || busy} onClick={() => void command(async () => {
             const path = await api.exportReplay();
             if (path) setNotice(`Native replay saved to ${path}`);
           })}><Icon name="export" />Export replay…</button>}

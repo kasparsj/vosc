@@ -21,16 +21,21 @@ const options = parseArgs({ options: {
   conversion: { type: "boolean" },
   echo: { type: "boolean" },
   "echo-normal": { type: "boolean" },
+  "echo-direct": { type: "boolean" },
+  "echo-direct-held": { type: "boolean" },
   "echo-opengl": { type: "boolean" },
+  "echo-opengl-held": { type: "boolean" },
   feedback: { type: "boolean" },
   "feedback-normal": { type: "boolean" },
   "feedback-live": { type: "boolean" },
 } }).values;
-const echoMode = options.echo ? "held" : options["echo-normal"] ? "normal" : options["echo-opengl"] ? "opengl" : null;
+const echoMode = options.echo ? "held" : options["echo-direct"] ? "direct" : options["echo-direct-held"] ? "direct-held" :
+  options["echo-normal"] ? "normal" : options["echo-opengl"] ? "opengl" : options["echo-opengl-held"] ? "opengl-held" : null;
 if (!options.host || !options.output ||
     [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"],
-      options.echo, options["echo-normal"], options["echo-opengl"]].filter(Boolean).length > 1) {
-  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --echo | --echo-normal | --echo-opengl]");
+      options.echo, options["echo-normal"], options["echo-direct"], options["echo-direct-held"], options["echo-opengl"],
+      options["echo-opengl-held"]].filter(Boolean).length > 1) {
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --echo | --echo-normal | --echo-direct | --echo-direct-held | --echo-opengl | --echo-opengl-held]");
 }
 
 const exec = promisify(execFile);
@@ -119,8 +124,8 @@ async function startHost() {
   const env = { ...process.env };
   delete env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
   delete env.VOSC_DRAFT_WEBGPU_TEST_TIME;
-  if (!options["feedback-normal"] && !options["echo-normal"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
-  if (options.feedback || options.echo) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
+  if (!options["feedback-normal"] && !options["echo-normal"] && !options["echo-direct"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+  if (options.feedback || options.echo || options["echo-direct-held"] || options["echo-opengl-held"]) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
   const proc = spawn(hostCommand, args, { env,
     stdio: ["pipe", "pipe", "pipe"] });
   proc.on("error", error => { records.hostError = String(error); });
@@ -317,6 +322,17 @@ async function connectNative(host, editor, active = "webgpu") {
       const info = await lstat(path);
       assert.ok(info.isSocket() && info.uid === process.getuid() && (info.mode & 0o777) === 0o600);
       const native = await rpc(path, "draft_m1_status");
+      if (!native.ok && active === "opengl") {
+        const [capabilities, scene] = await Promise.all([
+          rpc(path, "get_capabilities"), rpc(path, "get_scene"),
+        ]);
+        const renderer = capabilities.result?.draft_renderer;
+        if (renderer?.backend !== "opengl" || scene.result?.backend !== "opengl" ||
+            !scene.result.draft_activation?.first_frame) continue;
+        assert.ok(renderer.adapter && renderer.version);
+        return { socket: path, pid: Number(child[1]), active, backend: "OpenGL",
+          adapter: renderer.adapter, version: renderer.version };
+      }
       if (!native.ok || native.result.active !== active) continue;
       assert.equal(native.result.pid, Number(child[1]));
       return { socket: path, ...native.result };
@@ -325,7 +341,7 @@ async function connectNative(host, editor, active = "webgpu") {
   });
   assert.match(status.backend, new RegExp(active === "webgpu" ? expectedBackend : "OpenGL", "i"));
   if (active === "webgpu") assert.ok(status.webgpu_context > 0 && status.webgpu_visible);
-  else assert.ok(status.opengl_visible && !status.webgpu_visible);
+  else if (status.webgpu_visible !== undefined) assert.ok(status.opengl_visible && !status.webgpu_visible);
   records.previews.push({ pid: status.pid, adapter: status.adapter, backend: status.backend, context: status.webgpu_context });
   assert.equal((await editor.view()).reflected.backend, active);
   return status;

@@ -4,6 +4,8 @@ import { HYDRA_FEEDBACK_PROFILE, type WebGpuFeedbackDescriptor, type WebGpuFeedb
 import { NativeCleanupError, NativeRenderer, type NativeObject as Row } from "./native-renderer";
 import { requireFields, WireError, type WireRequest } from "./transport";
 
+const hydraTslWgslProfile = "hydra-tsl-wgsl-v1";
+
 type Slot = { id: string; label: string; default: number };
 type Component = { fixed: number } | { slot: string; low: number; high: number };
 type Uniform = { name: string; owner: "layer"; writable: boolean; type: string; values: number[]; binding?: string };
@@ -398,10 +400,15 @@ export class Draft {
 
   private async prepare(request: WireRequest): Promise<Row> {
     requireFields(request, ["source", "sha256", "lease", "documentId", "generation", "editSequence",
-      "runSequence", "slots", "bindings"], ["language", "backend", "artifactDigest", "compilerIdentity", "translationProfile"]);
-    const { language = "glsl", backend, artifactDigest, compilerIdentity, translationProfile } = request.params;
+      "runSequence", "slots", "bindings"],
+      ["language", "backend", "artifactDigest", "compilerIdentity", "translationProfile", "shaderProfile"]);
+    const { language = "glsl", backend, artifactDigest, compilerIdentity, translationProfile, shaderProfile } = request.params;
     if (language !== "glsl" && language !== "wgsl") throw new WireError("invalid_request", "Unsupported fragment language");
     const wgsl = language === "wgsl";
+    if (shaderProfile !== undefined && (!wgsl || shaderProfile !== hydraTslWgslProfile)) {
+      throw new WireError("invalid_request", "Invalid Hydra TSL shader profile or language");
+    }
+    const directHydra = shaderProfile === hydraTslWgslProfile;
     if (translationProfile !== undefined &&
         (translationProfile !== HYDRA_FEEDBACK_PROFILE || wgsl || (backend !== "auto" && backend !== "webgpu"))) {
       throw new WireError("invalid_request", "Invalid Hydra feedback translation profile or backend");
@@ -431,13 +438,16 @@ export class Draft {
     await this.stopValidator();
     this.expected(request);
     const child = this.renderer ? this.currentRenderer() : await this.startNative(request.epoch!, false);
+    if (directHydra && (!child.supportsDraftWgsl || !child.supportsDraftHydraTslWgsl)) {
+      throw new WireError("hydra_tsl_unavailable", "The private renderer does not support direct Hydra TSL WGSL");
+    }
     if (wgsl && !child.supportsDraftWgsl) {
       throw new WireError("wgsl_unavailable", "Install a Dawn-enabled VOSC renderer on this Render Host to run WGSL drafts");
     }
     if (restoringTranslation && !child.supportsDraftWebgpuAuto) {
       throw new WireError("translation_unavailable", "Install the matching VOSC renderer and shader tools to restore this draft");
     }
-    const preference = child.supportsDraftWebgpuAuto ? backend : undefined;
+    let preference = directHydra ? "webgpu" : child.supportsDraftWebgpuAuto ? backend : undefined;
     const forwardFeedbackProfile = translationProfile === HYDRA_FEEDBACK_PROFILE &&
       preference !== undefined && child.supportsDraftHydraSelfFeedback;
     if (restoringTranslation && translationProfile === HYDRA_FEEDBACK_PROFILE && !forwardFeedbackProfile) {
@@ -446,7 +456,10 @@ export class Draft {
     const baseline = await child.query("get_scene");
     this.assertRenderer(child);
     if (!wgsl && preference !== "auto" && preference !== "webgpu" && baseline.backend === "webgpu") {
-      throw new WireError("backend_switch_required", "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again");
+      if (!child.supportsDraftBackendHandoff) {
+        throw new WireError("backend_switch_required", "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again");
+      }
+      preference = "opengl";
     }
     if (this.candidate) await this.discard(this.candidate);
     if (this.fenced.has(lease)) throw new WireError("stale_lease", "The draft lease was fenced");
@@ -457,6 +470,7 @@ export class Draft {
       source_base64: source.base64, source_digest: source.digest, lease, token: request.id,
       revision: baseline.revision, slots: Object.fromEntries([...slots].map(([id, slot]) => [id, slot.default])),
       bindings: intent, ...(wgsl ? { language } : {}), ...(preference ? { backend: preference } : {}),
+      ...(directHydra ? { shader_profile: hydraTslWgslProfile } : {}),
       ...(forwardFeedbackProfile ? { translation_profile: HYDRA_FEEDBACK_PROFILE } : {}),
       ...(restoringTranslation ? { artifact_digest: artifactDigest, compiler_identity: compilerIdentity } : {}),
     }, request.id, "prepared");
@@ -823,6 +837,7 @@ export class Draft {
       role: "draft", version: wireVersion, target: this.target, epoch: this.epoch, revision: this.revision,
       webgpuAuto: true,
       hydraSelfFeedback: true,
+      hydraTslWgsl: true,
       ...(scene.backend === "webgpu" && object(scene.draft_controls) ? { webgpuControls: true } : {}),
       uniforms: uniforms(scene), slots: [...this.slots.keys()].sort().map(id => this.slots.get(id)!),
       needsRestore: !this.activation || scene.draft_device_lost === true,

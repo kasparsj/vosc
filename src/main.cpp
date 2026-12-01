@@ -2,6 +2,9 @@
 #include "ofApp.h"
 #include "Config.h"
 #include "control/OscPort.hpp"
+#ifdef VOSC_WEBGPU_M1
+#include "webgpu/Replay.hpp"
+#endif
 #if defined(TARGET_OSX) && !(defined(APPSTORE) && APPSTORE)
 #include "macos/ManagedData.hpp"
 #endif
@@ -189,11 +192,23 @@ int main(int argc, char** argv) {
         }
         if (!options.scenePath.empty()) {
             startupScene = scene::load(options.scenePath, options.inputs);
-            CommandSystem::validateStartupScene(*startupScene);
+            if (startupScene->version != 3) CommandSystem::validateStartupScene(*startupScene);
             if (options.size) {
                 // Keep window creation and startup replay on the same effective size.
                 startupScene->width = options.size->first;
                 startupScene->height = options.size->second;
+            }
+            if (startupScene->version == 3) {
+                if (options.draftDataRoot)
+                    throw std::invalid_argument("Standalone WebGPU replay cannot use a private draft data root");
+                if (startupScene->width < 64 || startupScene->height < 64 ||
+                    startupScene->width > 2048 || startupScene->height > 2048)
+                    throw std::invalid_argument("WebGPU replay dimensions must be in 64..2048");
+#ifdef VOSC_WEBGPU_M1
+                return webgpu::runSceneReplay(*startupScene, *oscPort, options.fps.value_or(60));
+#else
+                throw std::runtime_error("This scene requires a build with WebGPU (Dawn)");
+#endif
             }
         }
     } catch (const std::exception& error) {

@@ -1,8 +1,8 @@
-import { HYDRA_EMITTER_VERSION, HYDRA_EXCHANGE_LIMIT, HYDRA_OPERATION_LIMIT, validHydraLocation } from "./hydra-compiler";
+import { HYDRA_EMITTER_VERSION, HYDRA_TSL_EMITTER_VERSION, HYDRA_EXCHANGE_LIMIT, HYDRA_OPERATION_LIMIT, validHydraLocation } from "./hydra-compiler";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
-import { BINDING_LIMIT, CALLBACK_UNIFORM, SLOT_LIMIT, SOURCE_LIMIT, isCallbackValue, type Binding, type DraftProject,
+import { BINDING_LIMIT, CALLBACK_UNIFORM, HYDRA_TSL_WGSL_PROFILE, SLOT_LIMIT, SOURCE_LIMIT, isCallbackValue, type AcceptedArtifact, type Binding, type DraftProject,
   isDraftDigest, isDraftLanguage, type AcceptedRendering, type ControlSignature, type HydraProvenance, type DraftDocument, type DraftSource, type PendingMapping, type Peer, type Slot, type SourceProvenance } from "./contracts";
 import { hash, HostError } from "./local-state";
 
@@ -199,31 +199,41 @@ export function parseProject(value: unknown): DraftProject {
     destination: parseDestination(value.destination), source: source(value.source), ...parseControls(value) };
 }
 
-function parseHydra(value: unknown, generated: DraftSource): HydraProvenance {
+function parseHydra(value: unknown, generated: DraftSource, wgsl: boolean): HydraProvenance {
   const invalid = () => new HostError("invalid_project", "The accepted Hydra provenance is invalid.");
   if (!record(value) || !((value.version === 1 && value.emitterVersion === 1) ||
       (value.version === 2 && value.emitterVersion === HYDRA_EMITTER_VERSION &&
+        typeof value.compilerId === "string" && digestPattern.test(value.compilerId)) ||
+      (value.version === 3 && value.emitterVersion === HYDRA_TSL_EMITTER_VERSION &&
         typeof value.compilerId === "string" && digestPattern.test(value.compilerId))) ||
+      (wgsl ? value.version !== 3 || !value.glslCompanion : value.glslCompanion !== undefined) ||
       value.generatedDigest !== generated.digest || !Array.isArray(value.spans) ||
       value.spans.length === 0 || value.spans.length > HYDRA_OPERATION_LIMIT ||
       Buffer.byteLength(JSON.stringify(value.spans)) > HYDRA_EXCHANGE_LIMIT) throw invalid();
 
   const patch = source(value.patch);
   const lines = editorText(patch).split(/[\n\u2028\u2029]/);
-  const glslLines = editorText(generated).split("\n").length;
+  const generatedText = editorText(generated);
+  const generatedLines = generatedText.split("\n").length;
+  const glslCompanion = wgsl ? source(value.glslCompanion) : undefined;
+  if (glslCompanion && (!editorText(glslCompanion).startsWith("#version 330\n") ||
+      !generatedText.startsWith("// VOSC Hydra defaults:"))) throw invalid();
   let previous = 0;
   const spans = value.spans.map((span: unknown) => {
     if (!record(span) || typeof span.firstLine !== "number" || !Number.isInteger(span.firstLine) ||
         typeof span.lastLine !== "number" || !Number.isInteger(span.lastLine) ||
-        span.firstLine <= previous || span.lastLine < span.firstLine || span.lastLine > glslLines ||
+        span.firstLine <= previous || span.lastLine < span.firstLine || span.lastLine > generatedLines ||
         (span.location !== null && !validHydraLocation(span.location, lines))) throw invalid();
     previous = span.lastLine;
     return { firstLine: span.firstLine, lastLine: span.lastLine,
       location: span.location && { line: span.location.line, column: span.location.column } };
   });
   const artifact = { patch, generatedDigest: generated.digest, spans };
-  return value.version === 1 ? { version: 1, emitterVersion: 1, ...artifact } :
-    { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, compilerId: value.compilerId as string, ...artifact };
+  if (value.version === 1) return { version: 1, emitterVersion: 1, ...artifact };
+  const compilerId = value.compilerId as string;
+  return value.version === 2 ? { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, compilerId, ...artifact } :
+    { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, compilerId, ...artifact,
+      ...(glslCompanion ? { glslCompanion } : {}) };
 }
 
 export function parseDocument(value: unknown): DraftDocument {
@@ -244,19 +254,22 @@ export function parseDocument(value: unknown): DraftDocument {
   let accepted: DraftDocument["accepted"] = null;
   if (value.accepted !== null) {
     const artifact = value.accepted;
-    if (!record(artifact) || artifact.language !== (value.language === "wgsl" ? "wgsl" : undefined) ||
+    if (!record(artifact) || (artifact.language !== undefined && artifact.language !== "wgsl") ||
+        (value.language !== "hydra-js" && artifact.language !== (value.language === "wgsl" ? "wgsl" : undefined)) ||
+        (value.version !== 3 && value.language === "hydra-js" && artifact.language === "wgsl") ||
         typeof artifact.id !== "string" || !uuidPattern.test(artifact.id) ||
         (artifact.revision !== null && (typeof artifact.revision !== "number" ||
           !Number.isSafeInteger(artifact.revision) || artifact.revision < 0))) {
       throw new HostError("invalid_project", "The last accepted artifact is invalid.");
     }
     const project = parseProject(artifact.project);
+    const wgsl = artifact.language === "wgsl";
     let rendering: AcceptedRendering | undefined;
     if (value.version === 3) {
       const rendered = artifact.rendering;
-      const translated = record(rendered) && rendered.backend === "webgpu" && value.language !== "wgsl";
+      const translated = record(rendered) && rendered.backend === "webgpu" && !wgsl;
       if (!record(rendered) || (rendered.backend !== "opengl" && rendered.backend !== "webgpu") ||
-          (value.language === "wgsl" && rendered.backend !== "webgpu") ||
+          (wgsl && rendered.backend !== "webgpu") ||
           (translated ? !isDraftDigest(rendered.artifactDigest) || !isDraftDigest(rendered.compilerIdentity) :
             rendered.artifactDigest !== undefined || rendered.compilerIdentity !== undefined) ||
           (rendered.backend === "webgpu" && artifact.callbackValue !== undefined)) {
@@ -273,11 +286,16 @@ export function parseDocument(value: unknown): DraftDocument {
         project.bindings.some(item => item.name === CALLBACK_UNIFORM))) {
       throw new HostError("invalid_project", "The accepted callback snapshot is invalid.");
     }
+    const translatedWgsl = artifact.translatedWgsl === undefined ? undefined : source(artifact.translatedWgsl);
+    if (translatedWgsl && (rendering?.backend !== "webgpu" || translatedWgsl.digest !== rendering.artifactDigest)) {
+      throw new HostError("invalid_project", "The accepted translation does not match the confirmed WGSL digest.");
+    }
     accepted = {
       id: artifact.id, revision: artifact.revision, project, signatures: parseSignatures(artifact.signatures),
-      ...(value.language === "wgsl" ? { language: "wgsl" } : {}),
+      ...(wgsl ? { language: "wgsl" } : {}),
       ...(rendering ? { rendering } : {}),
-      ...(value.language === "hydra-js" ? { hydra: parseHydra(artifact.hydra, project.source) } : {}),
+      ...(translatedWgsl ? { translatedWgsl } : {}),
+      ...(value.language === "hydra-js" ? { hydra: parseHydra(artifact.hydra, project.source, wgsl) } : {}),
       ...(artifact.callbackValue === undefined ? {} : { callbackValue: artifact.callbackValue }),
     };
   }
@@ -352,6 +370,48 @@ export async function writeReplay(parent: string, document: DraftProject, callba
     await writeFile(join(directory, "draft.frag"), Buffer.from(document.source.base64, "base64"), { flag: "wx" });
     const recipe = join(directory, "scene.vosc.json");
     await writeFile(recipe, recipeBytes, { flag: "wx" });
+    return recipe;
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function writeWebGpuReplay(parent: string, artifact: AcceptedArtifact) {
+  const project = parseProject(artifact.project);
+  const hydra = artifact.hydra;
+  const translation = artifact.rendering?.backend === "webgpu" ? artifact.rendering : undefined;
+  const shader = artifact.language === "wgsl" ? project.source : source(artifact.translatedWgsl);
+  const translated = artifact.language !== "wgsl";
+  if (translated && (shader.digest !== translation?.artifactDigest || !translation.compilerIdentity)) {
+    throw new HostError("invalid_project", "The accepted translation does not match the confirmed WGSL digest.");
+  }
+  const profile = translated ? (hydra ? "hydra-translated-wgsl-v1" : "glsl-translated-wgsl-v1") :
+    hydra ? HYDRA_TSL_WGSL_PROFILE : "wgsl-v1";
+  const original = hydra?.patch ?? project.source;
+  const originalPath = hydra ? "original.js" : translated ? "original.frag" : "draft.wgsl";
+  const layoutPath = hydra ? "generated.frag" : originalPath;
+  const manifest = {
+    version: 3, title: project.title, size: [640, 480], backend: "webgpu",
+    replay: {
+      shader: { path: "draft.wgsl", sha256: shader.digest },
+      original: { path: originalPath, sha256: original.digest, language: hydra ? "hydra-js" : translated ? "glsl" : "wgsl" },
+      profile, slots: project.slots.map(slot => slot.id), bindings: project.bindings,
+      ...(translated ? { translation: { compiler_sha256: translation?.compilerIdentity,
+        layout: { path: layoutPath, sha256: project.source.digest } } } : {}),
+    },
+  };
+  const directory = await mkdtemp(join(parent, "VOSC Replay "));
+  try {
+    await writeFile(join(directory, "draft.wgsl"), Buffer.from(shader.base64, "base64"), { flag: "wx" });
+    if (originalPath !== "draft.wgsl") {
+      await writeFile(join(directory, originalPath), Buffer.from(original.base64, "base64"), { flag: "wx" });
+    }
+    if (translated && hydra) {
+      await writeFile(join(directory, layoutPath), Buffer.from(project.source.base64, "base64"), { flag: "wx" });
+    }
+    const recipe = join(directory, "scene.vosc.json");
+    await writeFile(recipe, JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });
     return recipe;
   } catch (error) {
     await rm(directory, { recursive: true, force: true });

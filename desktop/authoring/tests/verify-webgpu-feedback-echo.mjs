@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { readFile, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   arithmeticPixel, echoPoints, echoSize, echoTime, oracleSelfTest, rgbTolerance,
@@ -77,7 +77,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     assert.equal(emitted?.digest, hash(emitted?.source ?? ""));
     assert.match(emitted.source, /^#version 330\n#ifndef VOSC_SELF_FEEDBACK\n#error VOSC self-feedback requires a matching renderer\n#endif\nuniform sampler2D u_vosc_previous;\n/);
     assert.equal([...emitted.source.matchAll(/\buniform sampler2D u_vosc_previous\b/g)].length, 1);
-    assert.equal([...emitted.source.matchAll(/\bvec4 voscPrevious\(/g)].length, 1);
+    assert.equal([...emitted.source.matchAll(/\bvec4 voscPrevious\s*\(/g)].length, 1);
     assert.doesNotMatch(emitted.source, /\bu_vosc_current\b/);
     const file = label + ".frag";
     await writeFile(resolve(output, file), emitted.source);
@@ -85,7 +85,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     return emitted;
   }
 
-  async function accepted(label, view, digest, first = true) {
+  async function accepted(label, view, digest, first = true, direct = false) {
     const receipt = view.drawnReceipt;
     assert.equal(receipt.status, "rendered");
     const { scene, self_feedback: feedback } = receipt.result;
@@ -100,7 +100,8 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     assert.equal(view.reflected.selfFeedback.commit_id, feedback.commit_id);
     assert.ok(view.reflected.selfFeedback.step >= feedback.step);
     for (const [nativeKey, editorKey] of [["artifact_digest", "artifactDigest"], ["compiler_identity", "compilerIdentity"]]) {
-      assert.match(current.activation[nativeKey], hexDigest);
+      if (direct) assert.equal(current.activation[nativeKey], undefined);
+      else assert.match(current.activation[nativeKey], hexDigest);
       assert.equal(view.reflected[editorKey], current.activation[nativeKey]);
     }
     assert.deepEqual(await request("get_request", { request_id: receipt.id }), receipt);
@@ -123,7 +124,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     return current;
   }
 
-  async function runFirst(label, source, { sameContext = true } = {}) {
+  async function runFirst(label, source, { sameContext = true, direct = false } = {}) {
     await input(label, source);
     const view = await run(editor);
     const emitted = await generated(label, view, source);
@@ -132,7 +133,22 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
       assert.deepEqual([observed.pid, observed.webgpu_context], [native.pid, native.webgpu_context]);
     }
     native = observed;
-    return accepted(label, view, emitted.digest);
+    if (!direct) return accepted(label, view, emitted.digest);
+    const saved = await save(editor, resolve(output, `${label}-accepted.vosc-draft`));
+    const artifact = saved.accepted;
+    assert.equal(artifact.language, "wgsl");
+    assert.deepEqual(artifact.rendering, { backend: "webgpu" });
+    assert.equal(artifact.hydra.version, 3);
+    assert.equal(artifact.hydra.glslCompanion.digest, emitted.digest);
+    const wgsl = Buffer.from(artifact.project.source.base64, "base64");
+    assert.equal(hash(wgsl), artifact.project.source.digest);
+    assert.equal(artifact.hydra.generatedDigest, artifact.project.source.digest);
+    assert.match(wgsl.toString(), /^\/\/ VOSC Hydra defaults: u_hydra_trail=/);
+    assert.match(wgsl.toString(), /@fragment fn fs_main\(/);
+    const file = `${label}.wgsl`;
+    await writeFile(resolve(output, file), wgsl);
+    evidence.inputs[label].direct = { file, sha256: artifact.project.source.digest };
+    return accepted(label, view, artifact.project.source.digest, true, true);
   }
 
   async function png(label, encoded) {
@@ -218,10 +234,10 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
       return;
     }
 
-    const first = await runFirst("library", source.text);
+    const first = await runFirst("library", source.text, { direct: true });
     const editorView = await editor.view();
     assert.ok(editorView.reflected.uniforms.some(row => row.name === "u_hydra_trail" && row.writable));
-    if (mode === "normal") {
+    if (mode === "normal" || mode === "direct") {
       const continued = await until("free-running Feedback Echo progression", async () => {
         const second = frameFrom(await request("get_scene"));
         return second.feedback.step > first.feedback.step + 1 && second.frame > first.frame ? second : null;
@@ -243,6 +259,22 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
         denied[method] = result;
       }
       evidence.library = { first, continued, status: native, denied };
+      if (mode === "direct") {
+        const trail = editorView.reflected.uniforms.find(row => row.name === "u_hydra_trail");
+        assert.deepEqual(trail?.values, [Math.fround(0.91)]);
+        const capabilities = await request("get_capabilities");
+        assert.equal(capabilities.features.draft_hydra_tsl_wgsl, true);
+        assert.equal(capabilities.features.draft_webgpu_translation, false);
+        assert.equal(capabilities.features.draft_webgpu_hydra_self_feedback, false);
+        evidence.library.features = capabilities.features;
+        await editor.edit("let broken = ;\n");
+        const rejected = await run(editor, "failed");
+        assert.equal(rejected.drawnReceipt.id, first.activation.commit_id);
+        const retained = frameFrom(await request("get_scene"));
+        assert.deepEqual(retained.activation, first.activation);
+        assert.ok(retained.feedback.step > continued.feedback.step);
+        evidence.rejected.syntax = { run: rejected.run, retained };
+      }
       return;
     }
     const initial = await capture("library-first", first);
@@ -251,6 +283,110 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     assert.notEqual(result.sha256, initial.sha256);
     assert.notDeepEqual(result.pixels, initial.pixels);
     await editor.screenshot("library-inspector");
+  }
+
+  if (mode === "opengl-held") {
+    const source = await readFile(resolve(authoring, "tests/fixtures/hydra/feedback-echo-spatial.js"), "utf8");
+    const label = "spatial-direct";
+    await input(label, source);
+    await newDraft(editor, { language: "hydra-js", button: "Hydra patch", source });
+    const view = await run(editor);
+    const emitted = await generated(label, view, source);
+    native = await h.connectNative(host, editor, "opengl");
+    assert.equal(view.drawnReceipt.status, "rendered");
+    const initial = frameFrom(view.drawnReceipt.result.scene);
+    assert.equal(initial.activation.source_digest, emitted.digest);
+    assert.equal(initial.feedback.step, 1);
+    const trail = view.reflected.uniforms.find(row => row.name === "u_hydra_trail");
+    assert.deepEqual(trail?.values.map(Math.fround), [Math.fround(0.55)]);
+    evidence.oracle = { size: echoSize, fixedTime: echoTime };
+    evidence.draws[label] = { receipt: view.drawnReceipt, editor: view.reflected };
+    const control = resolve(dirname(native.socket), "qualify-opengl-history-step");
+    for (let step = 1; step <= 4; step++) {
+      const temporary = control + ".tmp";
+      await writeFile(temporary, `${step}\n`, { flag: "wx", mode: 0o600 });
+      await rename(temporary, control);
+      await until(`OpenGL history step ${step}`, async () => {
+        const scene = frameFrom(await request("get_scene"));
+        assert.deepEqual(scene.activation, initial.activation);
+        assert.equal(scene.revision, initial.revision);
+        return scene.feedback.step === step;
+      });
+      const image = await settle("capture_preview", { minimum_revision: initial.revision, max_width: echoSize[0] });
+      assert.equal(image.status, "captured");
+      const { width, height, self_feedback: feedback, data_base64: encoded } = image.result;
+      assert.deepEqual([width, height], echoSize);
+      assert.deepEqual([feedback.commit_id, feedback.frame, feedback.step], [initial.activation.commit_id, image.frame, step]);
+      const name = `${label}-step-${step}`;
+      const history = await readFile(resolve(dirname(native.socket), `opengl-history-${step}.png`));
+      const presentation = await png(`${name}-presented`, encoded);
+      evidence.captures[name] = { ...await png(name, history.toString("base64")), presentation,
+        status: native, feedback, frame: image.frame, width, height };
+    }
+    log("PASS Triode GLSL Feedback Echo fixed-clock captures on " + native.backend + " " + native.adapter);
+    return;
+  }
+
+  if (mode === "direct-held") {
+    const source = await readFile(resolve(authoring, "tests/fixtures/hydra/feedback-echo-spatial.js"), "utf8");
+    const label = "spatial-direct";
+    const fixture = { language: "hydra-js", button: "Hydra patch", path: resolve(output, `${label}-accepted.vosc-draft`), source };
+    await newDraft(editor, fixture);
+    let active = await runFirst(label, source, { direct: true });
+    const capabilities = await request("get_capabilities");
+    assert.equal(capabilities.features.draft_hydra_tsl_wgsl, true);
+    assert.equal(capabilities.features.draft_webgpu_translation, false);
+    assert.equal(active.activation.fixed_time, echoTime);
+    assert.deepEqual((await editor.view()).reflected.uniforms.find(row => row.name === "u_hydra_trail")?.values,
+      [Math.fround(0.55)]);
+    evidence.oracle = { size: echoSize, fixedTime: echoTime, spatialTolerance, mutants: oracleSelfTest() };
+    const controls = [];
+    const spatialCapture = (label, frame) => {
+      const expected = spatialFrame(frame.feedback.step, undefined, controls);
+      return capture(label, frame, point => spatialPixel(expected, point), Array(4).fill(spatialTolerance));
+    };
+    let observed;
+    for (let step = 1; step <= 4; step++) {
+      if (step > 1) active = await advance(`spatial-direct-step-${step}`, active);
+      observed = await spatialCapture(`spatial-direct-step-${step}`, active);
+    }
+    await editor.edit(source.replace("osc(80", "osc(71"));
+    await request("draft_webgpu_test_reject_next", { stage: "late" });
+    const failed = await run(editor, "failed");
+    assert.equal(failed.drawnReceipt.id, active.activation.commit_id);
+    const retained = await spatialCapture("direct-late-retained", active);
+    assert.equal(retained.sha256, observed.sha256);
+    evidence.rejected.late = await request("draft_webgpu_test_trace");
+    assert.equal(evidence.rejected.late.retained_commit_id, active.activation.commit_id);
+    active = await advance("direct-late-next", active);
+    await spatialCapture("direct-late-next", active);
+
+    fixture.saved = await save(editor, fixture.path);
+    assert.equal(fixture.saved.source.digest, hash(source.replace("osc(80", "osc(71")));
+    assert.equal(fixture.saved.accepted.hydra.patch.digest, hash(source));
+    assert.equal((await openDraft(editor, fixture)).previewReady, false);
+    const restored = await restore(editor, fixture);
+    active = await accepted("direct-reset", restored, fixture.saved.accepted.project.source.digest, true, true);
+    await spatialCapture("direct-reset", active);
+    const name = "u_hydra_trail";
+    const record = async (label, view, stepDelta, value) => {
+      const next = await accepted(label, view, active.activation.source_digest, false, true);
+      assert.equal(next.feedback.step, active.feedback.step + stepDelta);
+      assert.equal(next.activation.commit_id, active.activation.commit_id);
+      controls[next.feedback.step - 1] = value;
+      active = next;
+      await spatialCapture(label, active);
+    };
+    await record("direct-fixed", await h.applyFixed(editor, name, 0, 0.43), 1, 0.43);
+    const slot = await h.map(editor, name, 0, "direct trail", 0.15, 0.85);
+    const mapped = await editor.view();
+    controls[active.feedback.step] = 0.43;
+    await record("direct-osc-map", mapped, 2, 0.15 + 0.7 * mapped.reflected.samples[slot]);
+    for (const [amplitude, value] of [[0, 0.15], [1, 0.85]]) {
+      await record(`direct-osc-${amplitude}`, await h.sample(editor, { slot }, amplitude, value, name), 1, value);
+    }
+    log("PASS direct Feedback Echo spatial oracle, rollback, restore and OSC on " + native.backend + " " + native.adapter);
+    return;
   }
 
   if (mode !== "held") {
@@ -369,6 +505,8 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
   const restoredImage = await arithmeticCapture("restored", current, [], editedGreen);
 
   const corrupted = structuredClone(fixture.saved);
+  // Older saves held the activation digest without the exact translated text.
+  delete corrupted.accepted.translatedWgsl;
   corrupted.accepted.rendering.artifactDigest = "0".repeat(64);
   const mismatch = { ...fixture, path: resolve(output, "arithmetic-corrupt.vosc-draft"), saved: corrupted };
   await writeFile(mismatch.path, JSON.stringify(corrupted) + "\n");
@@ -437,7 +575,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
   log("Feedback Echo spatial oracle checks rotated, filtered and clamped history");
   const spatialSource = await readFile(resolve(fixtureDirectory, "feedback-echo-spatial.js"), "utf8");
   await newDraft(editor, { ...fixture, source: spatialSource });
-  current = await runFirst("spatial", spatialSource);
+  current = await runFirst("spatial", spatialSource, { direct: true });
   for (let step = 1; step <= 3; step++) {
     if (step > 1) current = await advance("spatial-step-" + step, current);
     const expected = spatialFrame(step);
@@ -446,7 +584,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
 
   log("Feedback Echo built-in Library patch");
   // The spatial source is dirty. Save it here so selecting another Library item opens directly.
-  await save(editor, resolve(output, "spatial.vosc-draft"));
+  await save(editor, resolve(output, "spatial-accepted.vosc-draft"));
   await verifyLibrary();
   log("PASS Feedback Echo held journey " + native.backend + " " + native.adapter);
 }

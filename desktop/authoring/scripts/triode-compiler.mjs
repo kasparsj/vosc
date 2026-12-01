@@ -9,11 +9,16 @@ export const pinPath = new URL("triode-compiler-pin.json", editor);
 export const stagePath = new URL("build/triode/", editor);
 export const entry = "src/vosc-single-pass.js";
 export const adapterSource = "compiler/vosc-single-pass.js";
+export const legacyShaderRevision = "2c60e1eeed824ae88390605d5f466d06167c13c1";
+export const legacyShaderInputs = ["src/generate-glsl.js", "src/glsl/single-pass-transforms.js", "src/types.js"];
 export const triodeInputs = [
-  "src/generate-glsl.js", "src/glsl/single-pass-transforms.js",
-  "src/graph/definitions.js", "src/graph/index.js", "src/graph/signal.js", "src/types.js",
+  "src/graph/definitions.js", "src/graph/index.js", "src/graph/signal.js",
+  "src/lib/array-utils.js", "src/lib/easing-functions.js", "src/tsl/export-signal.js",
+  "src/tsl/pattern-noise.js", "src/tsl/signal-node.js", "src/tsl/transforms.js",
 ];
-export const compilerInputs = [...triodeInputs, entry];
+export const threeInputs = ["core", "module", "tsl", "webgpu"].map(name => `node_modules/three/build/three.${name}.js`);
+export const threeMetadataFiles = ["node_modules/three/LICENSE", "node_modules/three/package.json"];
+export const compilerInputs = [...threeInputs, ...triodeInputs, ...legacyShaderInputs, entry, "src/vosc-tsl.js"].sort();
 export const metadataFiles = ["LICENSE", "NOTICE", "package.json", "package-lock.json"];
 export const disposition = "private-qualification-only";
 export const reviewedRevision = "fdd9421dab4b119131c8bec54fe88965949b179f";
@@ -29,7 +34,8 @@ export async function readPin() {
   } catch (error) {
     throw new Error("Cannot read the Triode compiler pin (triode-compiler-pin.json).", { cause: error });
   }
-  if (!pin || pin.schemaVersion !== 2 || pin.entry !== entry || pin.adapterSource !== adapterSource ||
+  if (!pin || pin.schemaVersion !== 3 || pin.entry !== entry || pin.adapterSource !== adapterSource ||
+      pin.legacyShaderRevision !== legacyShaderRevision ||
       pin.esbuild !== version ||
       pin.baseRevision !== reviewedRevision || pin.distribution !== disposition ||
       !revisionPattern.test(pin.compilerRevision) || pin.proofSha256 !== reviewedProofSha256 ||
@@ -37,7 +43,7 @@ export async function readPin() {
       JSON.stringify(pin.compilerInputs) !== JSON.stringify(compilerInputs) ||
       !pin.sourceSha256 || typeof pin.sourceSha256 !== "object" ||
       JSON.stringify(Object.keys(pin.sourceSha256).sort()) !==
-        JSON.stringify([...metadataFiles, ...compilerInputs].sort()) ||
+        JSON.stringify([...metadataFiles, ...threeMetadataFiles, ...compilerInputs].sort()) ||
       !Object.values(pin.sourceSha256).every((hash) => typeof hash === "string" && digestPattern.test(hash))) {
     throw new Error("Invalid Triode compiler pin or mismatched esbuild version.");
   }

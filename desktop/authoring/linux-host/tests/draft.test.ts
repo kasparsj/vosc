@@ -334,6 +334,7 @@ for (const stopFails of [false, true]) {
 const wgslBytes = Buffer.from("// shader bytes\r\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }\r\n");
 const wgslIntent = { ...intent, language: "wgsl", slots: [], source: wgslBytes.toString("base64"),
   sha256: createHash("sha256").update(wgslBytes).digest("hex") };
+const directHydraProfile = "hydra-tsl-wgsl-v1";
 
 test("Dawn-free host rejects WGSL before draft_prepare", async t => {
   const draft = new Draft(target, "/unused");
@@ -345,6 +346,88 @@ test("Dawn-free host rejects WGSL before draft_prepare", async t => {
     const cold = await draft.execute(request("health"));
     await assert.rejects(draft.execute(request("run.prepare", cold, wgslIntent)), { code: "wgsl_unavailable" });
     assert.equal(mutate.mock.callCount(), 0);
+  } finally {
+    await draft.reset();
+  }
+});
+
+test("Linux host rejects invalid Hydra TSL profiles before starting the private renderer", async t => {
+  const draft = new Draft(target, "/unused");
+  const start = t.mock.method(NativeRenderer, "start", async () => {
+    throw new Error("Unexpected renderer startup");
+  });
+  const cold = await draft.execute(request("reflect"));
+  assert.equal(cold.hydraTslWgsl, true);
+  for (const params of [
+    { ...intent, shaderProfile: directHydraProfile },
+    { ...wgslIntent, shaderProfile: "hydra-tsl-wgsl-v2" },
+    { ...wgslIntent, shaderProfile: null },
+    { ...wgslIntent, shaderProfile: directHydraProfile, backend: "opengl" },
+  ]) {
+    await assert.rejects(draft.execute(request("run.prepare", cold, params)), { code: "invalid_request" });
+  }
+  assert.equal(start.mock.callCount(), 0);
+});
+
+for (const supportsDraftWgsl of [false, true]) {
+  test(`Linux host preserves the staged draft when direct Hydra capability is absent (WGSL ${supportsDraftWgsl})`, async t => {
+    const draft = new Draft(target, "/unused");
+    const mutate = t.mock.fn(async (method: string, params: NativeObject) => {
+      assert.equal(Object.hasOwn(params, "shader_profile"), false);
+      if (method === "draft_prepare") return { result: { token: params.token, bindings: {}, conflicts: [] } };
+      assert.equal(method, "draft_cancel");
+      assert.equal(params.token, "legacy");
+      return {};
+    });
+    t.mock.method(NativeRenderer, "start", async () => ({ running: true, supportsDraftWgsl,
+      // Exercise each missing capability independently.
+      supportsDraftHydraTslWgsl: !supportsDraftWgsl, mutate,
+      query: async () => ({ revision: 7 }), stop: async () => {},
+    } as unknown as NativeRenderer));
+    try {
+      const cold = await draft.execute(request("reflect"));
+      await draft.execute(request("run.prepare", cold, intent, "legacy"));
+      await assert.rejects(draft.execute(request("run.prepare", cold,
+        { ...wgslIntent, shaderProfile: directHydraProfile }, "direct")), { code: "hydra_tsl_unavailable" });
+      assert.equal(mutate.mock.callCount(), 1);
+      await draft.execute(request("run.cancel", cold, { lease, token: "legacy" }));
+      assert.equal(mutate.mock.callCount(), 2);
+    } finally {
+      await draft.reset();
+    }
+  });
+}
+
+test("Linux host forwards the direct Hydra WGSL profile and confirms the exact submitted source", async t => {
+  const draft = new Draft(target, "/unused");
+  const native = {
+    running: true, supportsDraftWgsl: true, supportsDraftHydraTslWgsl: true, stop: async () => {},
+    query: async () => ({ revision: 7 }),
+    async mutate(method: string, params: NativeObject, id: string) {
+      if (method === "draft_prepare") {
+        assert.deepEqual(params, { source_base64: wgslIntent.source, source_digest: wgslIntent.sha256,
+          language: "wgsl", backend: "webgpu", shader_profile: directHydraProfile,
+          lease, token: id, revision: 7, slots: {}, bindings: {} });
+        return { result: { token: id, bindings: {}, conflicts: [], backend: "webgpu" } };
+      }
+      assert.equal(method, "draft_commit");
+      const identity = { lease, token: params.token, source_digest: wgslIntent.sha256,
+        control_digest: params.control_digest, commit_id: id, backend: "webgpu", first_frame: 101 };
+      const scene = { backend: "webgpu", revision: 8, rendered_revision: 8, frame: 101, draft_activation: identity };
+      return { id, revision: 8, frame: 101, result: { ...identity, scene } };
+    },
+  };
+  t.mock.method(NativeRenderer, "start", async () => native as unknown as NativeRenderer);
+  try {
+    const cold = await draft.execute(request("reflect"));
+    const prepared = await draft.execute(request("run.prepare", cold,
+      { ...wgslIntent, shaderProfile: directHydraProfile }, "direct"));
+    assert.equal(prepared.backend, "webgpu");
+    assert.equal(prepared.sourceDigest, wgslIntent.sha256);
+    const drawn = await draft.execute(request("run.commit", prepared, { lease, token: prepared.token }));
+    assert.equal(drawn.backend, "webgpu");
+    assert.equal(drawn.sourceDigest, wgslIntent.sha256);
+    assert.equal(drawn.frame, 101);
   } finally {
     await draft.reset();
   }
@@ -861,6 +944,34 @@ test("Linux host admits OpenGL auto fallback when Hydra translation tools are un
     activeBackend = "webgpu";
     await assert.rejects(draft.execute(request("run.prepare", cold, fallbackIntent, "retained-webgpu")),
       { code: "backend_switch_required" });
+  } finally {
+    await draft.reset();
+  }
+});
+
+test("Linux host forwards an OpenGL handoff only to a renderer that supports it", async t => {
+  const draft = new Draft(target, "/unused");
+  let handoff = false;
+  const mutate = t.mock.fn(async (method: string, params: NativeObject) => {
+    assert.equal(method, "draft_prepare");
+    assert.equal(params.backend, "opengl");
+    assert.equal(params.revision, 6);
+    return { result: { token: params.token, bindings: {}, conflicts: [], backend: "opengl" } };
+  });
+  t.mock.method(NativeRenderer, "start", async () => ({
+    running: true, supportsDraftWebgpuAuto: true,
+    get supportsDraftBackendHandoff() { return handoff; },
+    mutate, query: async () => ({ revision: 6, backend: "webgpu" }), stop: async () => {},
+  } as unknown as NativeRenderer));
+  try {
+    const cold = await draft.execute(request("health"));
+    await assert.rejects(draft.execute(request("run.prepare", cold, intent, "old-dawn")), { code: "backend_switch_required" });
+    assert.equal(mutate.mock.callCount(), 0);
+    handoff = true;
+    const prepared = await draft.execute(request("run.prepare", cold, intent, "new-dawn"));
+    assert.equal(prepared.backend, "opengl");
+    assert.equal(prepared.epoch, cold.epoch);
+    assert.equal(mutate.mock.callCount(), 1);
   } finally {
     await draft.reset();
   }

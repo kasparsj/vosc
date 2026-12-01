@@ -35,7 +35,9 @@ final class DraftRenderer {
     let process: Process
     private(set) var supportsDraftWgsl = false
     private(set) var supportsDraftWebgpuAuto = false
+    private(set) var supportsDraftBackendHandoff = false
     private(set) var supportsDraftHydraSelfFeedback = false
+    private(set) var supportsDraftHydraTslWgsl = false
     private let root: URL
     private let controlPath: String
     private let logPath: URL
@@ -114,12 +116,20 @@ final class DraftRenderer {
                 }
             }
             let features = capabilities["features"] as? WireObject
-            supportsDraftWgsl = features?["draft_wgsl"] as? Bool == true
+            if let wgsl = features?["draft_wgsl"] as? NSNumber {
+                supportsDraftWgsl = CFGetTypeID(wgsl) == CFBooleanGetTypeID() && wgsl.boolValue
+            }
             if let auto = features?["draft_webgpu_auto"] as? NSNumber {
                 supportsDraftWebgpuAuto = CFGetTypeID(auto) == CFBooleanGetTypeID() && auto.boolValue
             }
+            if let handoff = features?["draft_backend_handoff"] as? NSNumber {
+                supportsDraftBackendHandoff = CFGetTypeID(handoff) == CFBooleanGetTypeID() && handoff.boolValue
+            }
             if let feedback = features?["draft_webgpu_hydra_self_feedback"] as? NSNumber {
                 supportsDraftHydraSelfFeedback = CFGetTypeID(feedback) == CFBooleanGetTypeID() && feedback.boolValue
+            }
+            if let directHydra = features?["draft_hydra_tsl_wgsl"] as? NSNumber {
+                supportsDraftHydraTslWgsl = CFGetTypeID(directHydra) == CFBooleanGetTypeID() && directHydra.boolValue
             }
             _ = try mutate("configure_layers", ["count": 1, "layout": "stack"])
         } catch {

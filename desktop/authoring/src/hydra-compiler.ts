@@ -1,6 +1,7 @@
 export const HYDRA_SOURCE_LIMIT = 128 * 1024;
 export const HYDRA_EXCHANGE_LIMIT = 64 * 1024;
 export const HYDRA_EMITTER_VERSION = 2;
+export const HYDRA_TSL_EMITTER_VERSION = 3;
 export const HYDRA_DEPTH_LIMIT = 32;
 export const HYDRA_OPERATION_LIMIT = 128;
 export const HYDRA_PARAMETER_LIMIT = 16;
@@ -8,6 +9,8 @@ export const HYDRA_COLOR_BODY_LIMIT = 16 * 1024;
 
 export type HydraLocation = { line: number; column: number };
 export type HydraSpan = { firstLine: number; lastLine: number; location: HydraLocation | null };
+export type HydraFragment = { fragment: string; spans: HydraSpan[] };
+export type HydraCompilation = HydraFragment & { directWgsl?: HydraFragment };
 export function hydraNumber(value: unknown, label: string, minimum = -10000, maximum = 10000) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < minimum || value > maximum ||
       (value !== 0 && Math.fround(value) === 0)) {
@@ -248,8 +251,21 @@ function emitHydraPass(program: unknown, sourceLines: string[], graphSampler?: s
   return { lines, spans, defaults };
 }
 
-export function compileHydra(program: unknown, source: string) {
+export function compileHydra(program: unknown, source: string): HydraCompilation {
   const sourceLines = source.split(/\r\n|[\n\r\u2028\u2029]/);
+  if (record(program) && "directTsl" in program) {
+    const { directTsl, location } = program;
+    if (Object.keys(program).length !== 2 || !record(directTsl) || Object.keys(directTsl).length !== 2 ||
+        typeof directTsl.glsl !== "string" || !directTsl.glsl.startsWith("#version 330\n") ||
+        typeof directTsl.wgsl !== "string" || !directTsl.wgsl.startsWith("// VOSC Hydra defaults:") ||
+        !directTsl.glsl.includes("void main()") || !directTsl.wgsl.includes("@fragment fn fs_main(") ||
+        (location !== null && !validHydraLocation(location, sourceLines))) {
+      throw new Error("Invalid Triode TSL shader artifact.");
+    }
+    const artifact = (fragment: string) => checkedArtifact(fragment,
+      [{ firstLine: 1, lastLine: fragment.split("\n").length, location }]);
+    return { ...artifact(directTsl.glsl), directWgsl: artifact(directTsl.wgsl) };
+  }
   if (!record(program) || !("passes" in program)) {
     const { lines, spans } = emitHydraPass(program, sourceLines);
     return checkedArtifact(lines.join("\n"), spans);

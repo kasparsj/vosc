@@ -211,6 +211,7 @@ bounded request model.
 
 [Draft format and exporter](../desktop/authoring/src/draft-project.ts)
 · [Native scene V2](Native-scene-v2.md)
+· [Layered WebGPU scenes](WebGPU-layered-scenes.md)
 · [Engine control and frame receipts](Engine-api.md#binding-protocol-rules-and-limits)
 
 ## Milestones and exit checks
@@ -230,6 +231,12 @@ bounded request model.
   Add equivalent GLSL and WGSL fixtures and compare captures at the same
   time, resolution, and control values. Include asymmetric output to catch
   flips. Tie captures to the reported backend and drawn revision.
+- For Feedback Echo, run `verify-webgpu-m2b2.mjs --echo-direct-held` with a
+  Dawn-enabled recovery build and no translation tools. Run
+  `--echo-opengl-held` with an OpenGL-only recovery build. Both use the same
+  spatial fixture at 640×480 and 0.25 seconds. Compare the resulting RGBA8
+  feedback textures. The OpenGL run also saves its composed capture, which
+  includes the existing alpha blend used for presentation.
 - Extend the [host transport](../scripts/authoring/verify_host_transport.py)
   and [export and replay](../scripts/authoring/verify_26_round_trip.py)
   checks. Run the Editor and Linux host suites for mappings, draft files,

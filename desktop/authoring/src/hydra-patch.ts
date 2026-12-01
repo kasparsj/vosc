@@ -1,4 +1,4 @@
-import { compileSinglePass, type Chain, type ColorTransform } from "vosc-triode-compiler";
+import { compileSinglePass, compileSinglePassTsl, type Chain, type ColorTransform, type SinglePassApi } from "vosc-triode-compiler";
 import {
   HYDRA_DEPTH_LIMIT, HYDRA_OPERATION_LIMIT, HYDRA_PARAMETER_LIMIT, HYDRA_EXCHANGE_LIMIT, HYDRA_COLOR_BODY_LIMIT,
   hydraFrequency, hydraNumber, hydraParameterId, record, validCustomName, validateColorBody, validHydraLocation,
@@ -177,9 +177,8 @@ export function evaluateHydraPatch(source: string) {
     throw new Error("The two-output Hydra graph exceeds 128 expanded operations.");
   }
 
-  function compilePass(root: PatchNode) {
-    const locations = new Map<string, HydraLocation | null>();
-    const program = compileSinglePass(api => {
+  function buildPass(root: PatchNode, locations: Map<string, HydraLocation | null>) {
+    return (api: SinglePassApi) => {
       for (const { definition } of custom.values()) api.setFunction(definition);
       function replay(node: PatchNode): Chain {
         const prior = locations.get(node.name);
@@ -191,7 +190,17 @@ export function evaluateHydraPatch(source: string) {
         return node.other ? chain[node.name](replay(node.other), ...args) : chain[node.name](...args);
       }
       replay(root).out();
-    });
+    };
+  }
+
+  if (!display && custom.size === 0) {
+    return { directTsl: compileSinglePassTsl(buildPass(root, new Map())),
+      location: root.location };
+  }
+
+  function compilePass(root: PatchNode) {
+    const locations = new Map<string, HydraLocation | null>();
+    const program = compileSinglePass(buildPass(root, locations));
     const { readsPreviousFrame, ...shader } = program;
     return { ...shader, feedback: readsPreviousFrame ? { location: locations.get("src") ?? null } : null,
       functions: program.functions.map(fn => ({

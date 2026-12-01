@@ -44,7 +44,9 @@ struct WgslDraftInterface {
     bool selfFeedback = false;
 };
 
-WgslDraftInterface catalogWgslDraftInterface(std::string_view source);
+// Direct Hydra TSL shaders carry their control defaults in the hashed source.
+WgslDraftInterface catalogWgslDraftInterface(std::string_view source, bool hydraTsl = false, bool layerHistorySampler = false);
+std::string shaderDigest(std::string_view source);
 
 struct GlslTranslationTools {
     std::filesystem::path directory;

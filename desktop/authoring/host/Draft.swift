@@ -3,6 +3,7 @@ import CoreFoundation
 
 private let callbackUniform = "u_vosc_callback"
 private let hydraFeedbackProfile = "hydra-self-feedback-v1"
+private let hydraTslWgslProfile = "hydra-tsl-wgsl-v1"
 
 final class Draft {
     private let target: String
@@ -306,7 +307,8 @@ final class Draft {
     private func prepare(_ request: Request) throws -> WireObject {
         try request.require(["source", "sha256", "lease", "documentId", "generation", "editSequence",
                              "runSequence", "slots", "bindings"],
-                            optional: ["language", "backend", "artifactDigest", "compilerIdentity", "translationProfile"])
+                            optional: ["language", "backend", "artifactDigest", "compilerIdentity", "translationProfile",
+                                       "shaderProfile"])
         let language = request.params["language"] ?? "glsl"
         guard let language = language as? String, language == "glsl" || language == "wgsl" else {
             throw WireError("invalid_request", "Unsupported fragment language")
@@ -319,6 +321,12 @@ final class Draft {
                 throw WireError("invalid_request", "Invalid draft backend")
             }
             backend = preference
+        }
+        let directHydra = request.params["shaderProfile"] != nil
+        if directHydra {
+            guard wgsl, request.params["shaderProfile"] as? String == hydraTslWgslProfile else {
+                throw WireError("invalid_request", "Expected the Hydra TSL profile for direct WGSL")
+            }
         }
         let feedbackProfileRequested = request.params["translationProfile"] != nil
         if feedbackProfileRequested {
@@ -355,20 +363,26 @@ final class Draft {
         stopValidator()
         return try withRenderer(start: true) { child in
             guard !isFenced(lease) else { throw WireError("stale_lease", "The draft lease was fenced") }
+            if directHydra && (!child.supportsDraftWgsl || !child.supportsDraftHydraTslWgsl) {
+                throw WireError("hydra_tsl_unavailable", "The private renderer does not support direct Hydra TSL WGSL")
+            }
             if wgsl && !child.supportsDraftWgsl {
                 throw WireError("wgsl_unavailable", "Install a Dawn-enabled VOSC renderer on this Render Host to run WGSL drafts")
             }
             if restoringTranslation && !child.supportsDraftWebgpuAuto {
                 throw WireError("translation_unavailable", "Install the matching VOSC renderer and shader tools to restore this draft")
             }
-            let preference = child.supportsDraftWebgpuAuto ? backend : nil
+            var preference = directHydra ? "webgpu" : child.supportsDraftWebgpuAuto ? backend : nil
             let forwardFeedbackProfile = feedbackProfileRequested && preference != nil && child.supportsDraftHydraSelfFeedback
             if restoringTranslation && feedbackProfileRequested && !forwardFeedbackProfile {
                 throw WireError("translation_unavailable", "Install the matching VOSC renderer and shader tools to restore this WebGPU Hydra feedback draft")
             }
             let baseline = try child.query("get_scene")
             if !wgsl && preference != "auto" && preference != "webgpu" && baseline["backend"] as? String == "webgpu" {
-                throw WireError("backend_switch_required", "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again")
+                guard child.supportsDraftBackendHandoff else {
+                    throw WireError("backend_switch_required", "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again")
+                }
+                preference = "opengl"
             }
             if let previous = candidate { try discard(previous) }
             guard !isFenced(lease) else { throw WireError("stale_lease", "The draft lease was fenced") }
@@ -381,6 +395,7 @@ final class Draft {
             ]
             if wgsl { params["language"] = language }
             params["backend"] = preference
+            if directHydra { params["shader_profile"] = hydraTslWgslProfile }
             if forwardFeedbackProfile { params["translation_profile"] = hydraFeedbackProfile }
             if restoringTranslation {
                 params["artifact_digest"] = artifactDigest
@@ -886,7 +901,7 @@ final class Draft {
     private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
         var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
                                   "revision": revision, "uniforms": uniforms(scene), "webgpuAuto": true,
-                                  "hydraSelfFeedback": true,
+                                  "hydraSelfFeedback": true, "hydraTslWgsl": true,
                                   "slots": slots.keys.sorted().compactMap { slots[$0] },
                                   "needsRestore": needsRestore || scene["draft_device_lost"] as? Bool == true]
         if let frame = wireInt(scene["frame"]) { result["frame"] = frame }

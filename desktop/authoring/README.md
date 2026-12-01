@@ -58,9 +58,11 @@ Unchanged writable uniforms retain compatible fixed values and OSC mappings. Whe
 ## Run a single-pass JavaScript patch
 
 Open a local JavaScript file or choose **New** and **Hydra patch**. Pair with a Render Host and
-choose **Run** to compile the patch in Editor. **Generated GLSL** shows the exact
-shader sent to the host. Save keeps the working patch and the last accepted
-shader separately. Restore and standalone export use that accepted shader.
+choose **Run** to compile the patch in Editor. Triode TSL generates GLSL 330 for
+OpenGL and WGSL for WebGPU. A host that supports direct WGSL can run it without
+GLSL translation tools. On WebGPU, **Generated GLSL** shows the companion OpenGL
+shader. Save keeps the working patch and the last accepted shader separately.
+Restore and standalone export use the accepted shader.
 
 | Operation | Arguments and behavior |
 | --- | --- |
@@ -81,8 +83,9 @@ osc(11, 0.18, 0.7)
 ```
 
 JavaScript helpers and loops can build a chain during Run. The patch surface supports
-constant transform arguments and the blend parameter described above. It also supports
-the two-output OpenGL feedback graph below.
+constant transform arguments and the blend parameter described above. Custom GLSL
+transforms continue to use the GLSL compatibility compiler. The two-output feedback
+graph below uses OpenGL.
 
 ## Use previous-frame feedback
 
@@ -154,7 +157,18 @@ The host holds the last applied value when Editor disconnects or a callback stop
 
 **Save draft** writes the working source and any accepted snapshot, including its slot definitions and bindings. You can open and save drafts offline, including work with GLSL errors.
 
-**Export replay** uses the named accepted revision and creates a new folder containing `scene.vosc.json` and `draft.frag`. Keep those files together and open the scene in a separate VOSC renderer with `vosc --scene "/path/to/scene.vosc.json"`. Runtime OSC samples stay external to the saved files.
+**Export replay** uses the named accepted revision, including when the working
+draft has errors. An OpenGL export contains `scene.vosc.json` and `draft.frag`.
+A WebGPU export contains a version 3 scene, the exact accepted `draft.wgsl` and
+any original GLSL or Hydra source. Open either scene with
+`vosc --scene "/path/to/scene.vosc.json"`. Keep the exported files together.
+
+WebGPU replay requires a Dawn-enabled VOSC build and an available adapter. It
+starts without Editor, Render Host or the GLSL translator. Translated previews
+saved by older hosts need a confirmed draw on a current host to capture their
+accepted WGSL. Each launch starts with empty feedback history and uses the
+exported fixed values and OSC ranges. Send live samples to VOSC's `VOSC_OSC_PORT`
+(default 33333) using the saved slot IDs. Each range starts at its low value.
 
 ## Run the Linux development Editor
 

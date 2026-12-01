@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compileSinglePass } from "vosc-triode-compiler";
+import { compileSinglePass, compileSinglePassTsl } from "vosc-triode-compiler";
 
 test("compiles nested coordinate and color transforms in fresh registries", () => {
   const build: Parameters<typeof compileSinglePass>[0] = ({ osc, setFunction }) => {
@@ -59,6 +59,27 @@ test("snapshots branches and emits one clamped uniform per used parameter", () =
   const osc = shader.functions.find(({ name }) => name === "osc")!.source;
   assert.match(osc, /\(_st\.x \+ time \* sync\) \* frequency/);
   assert.doesNotMatch(osc, /offset\s*\/\s*frequency/);
+});
+
+test("binds repeated parameter IDs to the same ordered GLSL and WGSL controls", () => {
+  const build: Parameters<typeof compileSinglePassTsl>[0] = ({ osc, previousFrame, parameter }) => {
+    const trail = parameter("trail", 0.55);
+    parameter("unused", 1);
+    const base = osc(8).rotateDeg(13).modulate(osc(6).rotateRad(-0.15), 0.12);
+    base.blend(previousFrame(), trail)
+      .blend(osc(11), parameter("alpha", 0.125))
+      .blend(previousFrame(), parameter("trail", 0.55)).out();
+  };
+  const shaders = compileSinglePassTsl(build);
+  assert.deepEqual(shaders, compileSinglePassTsl(build));
+  const names = ["u_hydra_alpha", "u_hydra_trail"];
+  assert.deepEqual([...shaders.glsl.matchAll(/^uniform float (u_hydra_\w+) = /gm)].map(match => match[1]), names);
+  assert.deepEqual([...shaders.wgsl.matchAll(/^    @align\(16\) (u_hydra_\w+): f32,/gm)].map(match => match[1]), names);
+  assert.match(shaders.wgsl, /^\/\/ VOSC Hydra defaults: u_hydra_alpha=0\.125,u_hydra_trail=0\.550000011920929/);
+  for (const shader of Object.values(shaders)) {
+    assert.doesNotMatch(shader, /u_hydra_unused/);
+    assert.equal(shader.match(/clamp\( u_hydra_trail,/g)?.length, 2);
+  }
 });
 
 test("bounds expression growth before nested modulations duplicate coordinates", () => {

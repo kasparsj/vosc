@@ -1,18 +1,18 @@
 import { TRIODE_COMPILER_ID } from "vosc-triode-identity";
-import { hasSingleOutputHistory, HYDRA_EMITTER_VERSION } from "./hydra-compiler";
+import { hasSingleOutputHistory, HYDRA_EMITTER_VERSION, HYDRA_TSL_EMITTER_VERSION } from "./hydra-compiler";
 import type { HydraEvaluator } from "./hydra-evaluator";
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { BINDING_LIMIT, CALLBACK_UNIFORM, HYDRA_FEEDBACK_PROFILE, SLOT_LIMIT, isCallbackValue, isDraftDigest, type AcceptedRendering, type Binding, type ComponentBinding, type ControlSignature, type DocumentEdit, type DocumentView,
+import { BINDING_LIMIT, CALLBACK_UNIFORM, HYDRA_FEEDBACK_PROFILE, HYDRA_TSL_WGSL_PROFILE, SLOT_LIMIT, SOURCE_LIMIT, isCallbackValue, isDraftDigest, type AcceptedRendering, type Binding, type ComponentBinding, type ControlSignature, type DocumentEdit, type DocumentView,
   type DraftBackend, type DraftControls, type DraftDocument, type DraftLanguage, type HydraProvenance, type DraftProject, type DraftSource, type DraftUniform, type DrawReceipt,
   type GeneratedSource, type GeneratedSourceSelection,
   type MappingConflict, type Peer, type PendingMapping, type ReflectedDraft, type RunIdentity, type RunMode,
   type RunProblem, type RunView, type Slot, type TranslationIdentity, type WorkspaceView } from "./contracts";
-import { editorText, MAX_PROJECT_BYTES, parseBinding, parseDocument, parseProject, source as checkedSource, sourceWithText, titleFor, validUniformName, writeReplay } from "./draft-project";
+import { editorText, MAX_PROJECT_BYTES, parseBinding, parseDocument, parseProject, source as checkedSource, sourceWithText, titleFor, validUniformName, writeReplay, writeWebGpuReplay } from "./draft-project";
 import { reportedError, type HostClient, type HostSession } from "./host-client";
-import { HostError, writeAtomically } from "./local-state";
+import { hash, HostError, writeAtomically } from "./local-state";
 import { SampleRelay } from "./osc-samples";
 
 const TYPE_ARITY = new Map([["float", 1], ["vec2", 2], ["vec3", 3], ["vec4", 4]]);
@@ -137,6 +137,9 @@ type Attempt = {
   context: number;
   peer: Peer;
 };
+
+const glslCompanion = (hydra?: HydraProvenance) => hydra?.version === 3 ? hydra.glslCompanion : undefined;
+const usesWgsl = (attempt: Attempt) => attempt.language === "wgsl" || !!glslCompanion(attempt.hydra);
 type WireComponent = { fixed: number } | { slot: string; low: number; high: number };
 type WireBindings = Record<string, { type?: string; components: WireComponent[] }>;
 type Prepared = RunIdentity & Version & {
@@ -301,7 +304,7 @@ export class Workspace {
     const document = this.document;
     const accepted = document?.accepted;
     if (!document || !accepted?.hydra) return undefined;
-    const { digest, base64 } = accepted.project.source;
+    const { digest, base64 } = glslCompanion(accepted.hydra) ?? accepted.project.source;
     return {
       source: Buffer.from(base64, "base64").toString("utf8"), digest,
       label: accepted.revision === null ? `Accepted artifact ${accepted.id.slice(0, 8)}` : `Accepted revision ${accepted.revision}`,
@@ -324,6 +327,7 @@ export class Workspace {
         ...(accepted.rendering ? { backend: accepted.rendering.backend } : accepted.language === "wgsl" ?
           { backend: "webgpu" as const } : {}),
         id: accepted.id, sourceDigest: accepted.project.source.digest, revision: accepted.revision,
+        replayAvailable: accepted.language === "wgsl" || accepted.rendering?.backend !== "webgpu" || !!accepted.translatedWgsl,
         saved: this.savedArtifact === accepted.id,
         ...(accepted.hydra ? { generated: this.acceptedGenerated() } : {}),
         stale: source.digest !== (accepted.hydra?.patch.digest ?? accepted.project.source.digest) ||
@@ -442,7 +446,8 @@ export class Workspace {
     const title = Array.from(document.title.replace(/[/\\:]/g, "_")).slice(0, 48).join("");
     const name = `GLSL from ${title}.frag`;
     const origin = `Hydra · ${generated.label} · Hydra patch SHA-256 ${patchDigest}`;
-    const bytes = (kind === "accepted" ? document.accepted?.project.source : undefined) ??
+    const accepted = document.accepted;
+    const bytes = (kind === "accepted" ? glslCompanion(accepted?.hydra) ?? accepted?.project.source : undefined) ??
       sourceWithText({ name, origin, base64: "", digest: "" }, generated.source);
     if (bytes.digest !== generated.digest) {
       throw new HostError("invalid_source", "The generated GLSL no longer matches its digest.");
@@ -638,7 +643,7 @@ export class Workspace {
 
   private adopt(state: ReflectedDraft, project: DraftProject, pendingMappings?: PendingMapping[],
                 workingOverride?: DraftControls,
-                run?: { language: DraftLanguage; hydra?: HydraProvenance; rendering?: AcceptedRendering }) {
+                run?: { language: DraftLanguage; hydra?: HydraProvenance; rendering?: AcceptedRendering; translatedWgsl?: DraftSource }) {
     const callbackValue = callbackReadback(state);
     if (!state.receipt) throw new HostError("missing_drawn_receipt", "The host did not acknowledge a drawn frame.");
     this.acknowledged = { epoch: state.epoch, revision: state.revision, receipt: state.receipt };
@@ -649,7 +654,7 @@ export class Workspace {
     const { name, origin, digest, base64 } = project.source;
     const acceptedProject = { ...project, source: { name, origin, digest, base64 } };
     const accepted = this.document.accepted;
-    const { language, hydra, rendering } = run ?? accepted ?? {};
+    const { language, hydra, rendering, translatedWgsl } = run ?? accepted ?? {};
     this.document = { ...this.document, version: rendering ? 3 : 2,
       destination: this.document.destination ?? project.destination,
       controls: workingOverride ?? { slots: project.slots, bindings: project.bindings, signatures,
@@ -658,6 +663,7 @@ export class Workspace {
       accepted: { id: randomUUID(), revision: state.revision, project: acceptedProject, signatures,
         ...(language === "wgsl" ? { language } : {}), ...(hydra ? { hydra } : {}),
         ...(rendering ? { rendering } : {}),
+        ...(translatedWgsl ? { translatedWgsl } : {}),
         ...(callbackValue === undefined ? {} : { callbackValue }) } };
     this.notice = null;
     return this.view();
@@ -875,12 +881,13 @@ export class Workspace {
     if (!this.current(attempt)) return;
     const { documentId, generation, editSequence, runSequence } = attempt.identity;
     const patchDigest = attempt.hydra?.patch.digest;
+    const generated = glslCompanion(attempt.hydra) ?? attempt.source;
     this.runView = { ...this.runView, phase, message, mode: attempt.mode, problems, review,
       attempt: { source: editorText(attempt.hydra?.patch ?? attempt.source),
         sourceDigest: patchDigest ?? attempt.source.digest, editSequence, runSequence,
-        ...(patchDigest ? { generated: { source: Buffer.from(attempt.source.base64, "base64").toString("utf8"),
-          digest: attempt.source.digest, label: `${attempt.restoring ? "Restore" : "Run"} ${runSequence}`,
-          selection: { documentId, generation, kind: "attempt", runSequence, patchDigest, generatedDigest: attempt.source.digest },
+        ...(patchDigest ? { generated: { source: editorText(generated),
+          digest: generated.digest, label: `${attempt.restoring ? "Restore" : "Run"} ${runSequence}`,
+          selection: { documentId, generation, kind: "attempt", runSequence, patchDigest, generatedDigest: generated.digest },
         } } : {}) },
       paused: ["mapping_review", "reconciling", "uncertain", "restore_required"].includes(phase),
     };
@@ -909,7 +916,7 @@ export class Workspace {
 
   private cancelledBeforeCommit(attempt: Attempt, prepared?: Prepared) {
     return attempt.identity.runSequence <= this.cancelledRun ||
-      ((attempt.language === "wgsl" || prepared?.backend === "webgpu") &&
+      ((usesWgsl(attempt) || prepared?.backend === "webgpu") &&
         !!this.queue && this.queue.identity.runSequence > attempt.identity.runSequence);
   }
 
@@ -995,6 +1002,7 @@ export class Workspace {
 
   private async prepareAndMaybeCommit(attempt: Attempt) {
     try {
+      let wgslAlternative: Attempt | undefined;
       this.requirePreAdmission(attempt);
       if (!attempt.source.base64) throw new HostError("empty_source", "Enter source before running.");
       if (attempt.language === "hydra-js" && !attempt.restoring) {
@@ -1005,12 +1013,20 @@ export class Workspace {
         try {
           const patch = attempt.source;
           const patchText = new TextDecoder().decode(Buffer.from(patch.base64, "base64"));
-          const { fragment, spans } = await this.evaluateHydra(patchText, job.signal);
+          const { fragment, spans, directWgsl } = await this.evaluateHydra(patchText, job.signal);
           if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
           const source = sourceWithText({ name: "Generated Hydra GLSL", origin: patch.name, digest: "", base64: "" }, fragment);
+          const provenance = { compilerId: TRIODE_COMPILER_ID, patch, generatedDigest: source.digest, spans };
           attempt = { ...attempt, source, identity: { ...attempt.identity, sourceDigest: source.digest },
-            hydra: { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, compilerId: TRIODE_COMPILER_ID,
-              patch, generatedDigest: source.digest, spans } };
+            hydra: directWgsl ? { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, ...provenance } :
+              { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, ...provenance } };
+          if (directWgsl) {
+            const wgsl = sourceWithText({ name: "Generated Hydra WGSL", origin: patch.name, digest: "", base64: "" },
+              directWgsl.fragment);
+            wgslAlternative = { ...attempt, source: wgsl, identity: { ...attempt.identity, sourceDigest: wgsl.digest },
+              hydra: { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, ...provenance,
+                generatedDigest: wgsl.digest, spans: directWgsl.spans, glslCompanion: source } };
+          }
         } catch (error) {
           if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
           throw error;
@@ -1018,7 +1034,7 @@ export class Workspace {
           if (this.evaluation === job) this.evaluation = null;
         }
       }
-      const compiling = `Compiling ${attempt.language === "wgsl" ? "WGSL" : "GLSL"} on the render host.`;
+      const compiling = `Compiling ${usesWgsl(attempt) ? "WGSL" : "GLSL"} on the render host.`;
       this.setPhase(attempt, "preparing", compiling);
       await this.observation;
       await this.sampleTask;
@@ -1053,42 +1069,30 @@ export class Workspace {
       }
       lease.version = state;
       this.lease = lease;
-      const id = randomUUID();
-      const identity = { ...attempt.identity, lease: lease.id };
-      const intent = encodeBindings(attempt.controls);
-      const { sourceDigest, ...wireAttempt } = identity;
-      const wgsl = attempt.language === "wgsl";
-      const rendering = attempt.rendering;
-      const translation = rendering?.backend === "webgpu" && !wgsl ? rendering : undefined;
-      const hydraFeedback = !wgsl && attempt.hydra?.generatedDigest === sourceDigest &&
-        hasSingleOutputHistory(editorText(attempt.source));
-      if (translation && hydraFeedback && state.hydraSelfFeedback !== true) {
-        throw new HostError("translation_unavailable", "Install the matching Render Host and shader tools to restore this WebGPU Hydra feedback draft.");
+      let candidate: Prepared;
+      if (wgslAlternative && state.hydraTslWgsl === true) {
+        const glslAttempt = attempt;
+        attempt = wgslAlternative;
+        this.setPhase(attempt, "preparing", "Compiling WGSL on the render host.");
+        try {
+          candidate = await this.prepareArtifact(attempt, state, lease);
+        } catch (error) {
+          if (!(error instanceof HostError) || error.code !== "hydra_tsl_unavailable" || error.uncertainId) throw error;
+          this.requirePreAdmission(attempt);
+          const now = await lease.host.rpc("reflect", {}) as ReflectedDraft;
+          this.requirePreAdmission(attempt);
+          if (this.lease !== lease || now?.target !== state.target || now.epoch !== state.epoch ||
+              now.revision !== state.revision || now.lease !== state.lease) {
+            throw new HostError("state_mismatch", "The render host changed before the GLSL preparation.");
+          }
+          attempt = glslAttempt;
+          this.setPhase(attempt, "preparing", "Compiling GLSL on the render host.");
+          candidate = await this.prepareArtifact(attempt, state, lease);
+        }
+      } else {
+        candidate = await this.prepareArtifact(attempt, state, lease);
       }
-      if (translation && state.webgpuAuto !== true) {
-        throw new HostError("translation_unavailable", "This Render Host cannot restore the accepted translation. Run the source again.");
-      }
-      const backend = state.webgpuAuto !== true ? undefined : attempt.restoring ?
-        rendering?.backend ?? (wgsl ? "webgpu" : "opengl") : wgsl ? undefined : "auto";
-      const feedbackProfile = hydraFeedback && state.hydraSelfFeedback === true &&
-        (backend === "auto" || backend === "webgpu");
-      let result: unknown;
-      try {
-        result = await lease.host.rpc("run.prepare", { ...wireAttempt, source: attempt.source.base64,
-          sha256: sourceDigest, slots: attempt.controls.slots, bindings: intent,
-          ...(wgsl ? { language: "wgsl" } : {}), ...(backend ? { backend } : {}),
-          ...(feedbackProfile ? { translationProfile: HYDRA_FEEDBACK_PROFILE } : {}),
-          ...(translation ? { artifactDigest: translation.artifactDigest, compilerIdentity: translation.compilerIdentity } : {}),
-        }, state, id);
-      } catch (error) {
-        if (!(error instanceof HostError) || !error.uncertainId) throw error;
-        const receipt = await this.lookup(lease.host, id);
-        if (receipt?.error) throw receipt.error;
-        if (!receipt) throw new HostError("prepare_unconfirmed", "The preparation was not confirmed. Run again after the host responds.");
-        result = receipt.result;
-      }
-      this.requireCurrent(attempt);
-      const candidate = this.preparedResult(result, identity, state, id, intent, attempt, backend);
+      const id = candidate.token;
       if (this.cancelledBeforeCommit(attempt, candidate) ||
           (attempt.language === "hydra-js" && !attempt.restoring && !this.freshHydraRun(attempt))) {
         await lease.host.rpc("run.cancel", { lease: lease.id, token: id }, candidate);
@@ -1113,6 +1117,57 @@ export class Workspace {
     }
   }
 
+  private async prepareArtifact(attempt: Attempt, state: ReflectedDraft, lease: Lease) {
+    const id = randomUUID();
+    const identity = { ...attempt.identity, lease: lease.id };
+    const intent = encodeBindings(attempt.controls);
+    const { sourceDigest, ...wireAttempt } = identity;
+    const wgsl = usesWgsl(attempt);
+    const direct = !!glslCompanion(attempt.hydra);
+    const rendering = attempt.rendering;
+    const translation = rendering?.backend === "webgpu" && !wgsl ? rendering : undefined;
+    const hydraFeedback = !wgsl && attempt.hydra?.generatedDigest === sourceDigest &&
+      hasSingleOutputHistory(editorText(attempt.source));
+    if (direct && state.hydraTslWgsl !== true) {
+      throw new HostError("hydra_tsl_unavailable", "Install a Render Host with direct Hydra WGSL support to restore this draft.");
+    }
+    if (translation && hydraFeedback && state.hydraSelfFeedback !== true) {
+      throw new HostError("translation_unavailable", "Install the matching Render Host and shader tools to restore this WebGPU Hydra feedback draft.");
+    }
+    if (translation && state.webgpuAuto !== true) {
+      throw new HostError("translation_unavailable", "This Render Host cannot restore the accepted translation. Run the source again.");
+    }
+    const backend = direct ? "webgpu" : state.webgpuAuto !== true ? undefined : attempt.restoring ?
+      rendering?.backend ?? (wgsl ? "webgpu" : "opengl") : wgsl ? undefined :
+        attempt.hydra?.version === 3 ? "opengl" : "auto";
+    const feedbackProfile = hydraFeedback && state.hydraSelfFeedback === true &&
+      (backend === "auto" || backend === "webgpu");
+    let result: unknown;
+    try {
+      result = await lease.host.rpc("run.prepare", { ...wireAttempt, source: attempt.source.base64,
+        sha256: sourceDigest, slots: attempt.controls.slots, bindings: intent,
+        ...(wgsl ? { language: "wgsl" } : {}), ...(backend ? { backend } : {}),
+        ...(direct ? { shaderProfile: HYDRA_TSL_WGSL_PROFILE } : {}),
+        ...(feedbackProfile ? { translationProfile: HYDRA_FEEDBACK_PROFILE } : {}),
+        ...(translation ? { artifactDigest: translation.artifactDigest, compilerIdentity: translation.compilerIdentity } : {}),
+      }, state, id);
+    } catch (error) {
+      if (!(error instanceof HostError) || !error.uncertainId) throw error;
+      const receipt = await this.lookup(lease.host, id);
+      if (receipt?.error) {
+        // A recovered capability miss cannot authorize a second preparation.
+        if (receipt.error.code === "hydra_tsl_unavailable") {
+          throw new HostError("prepare_unconfirmed", receipt.error.message);
+        }
+        throw receipt.error;
+      }
+      if (!receipt) throw new HostError("prepare_unconfirmed", "The preparation was not confirmed. Run again after the host responds.");
+      result = receipt.result;
+    }
+    this.requireCurrent(attempt);
+    return this.preparedResult(result, identity, state, id, intent, attempt, backend);
+  }
+
   private preparedResult(raw: unknown, identity: RunIdentity, state: ReflectedDraft, token: string,
                          intent: WireBindings, attempt: Attempt, preference?: "auto" | "opengl" | "webgpu"): Prepared {
     const result = raw as Prepared | null;
@@ -1121,10 +1176,11 @@ export class Workspace {
         !result.bindings || typeof result.bindings !== "object" || Array.isArray(result.bindings) || !Array.isArray(result.conflicts)) {
       throw new HostError("state_mismatch", "The prepared candidate does not match this Run.");
     }
-    const wgsl = attempt.language === "wgsl";
+    const wgsl = usesWgsl(attempt);
     const translated = result.backend === "webgpu" && !wgsl;
     const requested = attempt.rendering;
-    if ((result.backend !== undefined && (result.backend !== "opengl" && result.backend !== "webgpu" ||
+    if ((glslCompanion(attempt.hydra) && result.backend !== "webgpu") ||
+        (result.backend !== undefined && (result.backend !== "opengl" && result.backend !== "webgpu" ||
           (wgsl && result.backend !== "webgpu") || (!preference && translated) ||
           (preference && preference !== "auto" && preference !== result.backend))) ||
         (translated ? !isDraftDigest(result.artifactDigest) || !isDraftDigest(result.compilerIdentity) :
@@ -1191,7 +1247,7 @@ export class Workspace {
     const scene = receipt?.result?.scene;
     const layers = scene?.layers as { shader?: { loaded?: boolean; program?: number } }[] | undefined;
     const shader = Array.isArray(layers) ? layers[0]?.shader : undefined;
-    const webgpu = prepared.backend === "webgpu" || attempt.language === "wgsl";
+    const webgpu = prepared.backend === "webgpu" || usesWgsl(attempt);
     const activation = scene?.draft_activation as Record<string, unknown> | undefined;
     const matchingBackend = webgpu ?
       state?.backend === "webgpu" && scene?.backend === "webgpu" && receipt?.result?.backend === "webgpu" &&
@@ -1226,14 +1282,28 @@ export class Workspace {
       pending.push({ name, reason, bindings: attempt.controls.bindings.filter(item => item.name === name),
         signature: signatureOf(attempt.controls, name) });
     }
-    const observed = this.receive(state, true);
-    this.unknownCommit = null;
     const rendering: AcceptedRendering | undefined = prepared.backend === "opengl" ? { backend: "opengl" } :
       webgpu ? prepared.artifactDigest && prepared.compilerIdentity ?
         { backend: "webgpu", artifactDigest: prepared.artifactDigest, compilerIdentity: prepared.compilerIdentity } :
         { backend: "webgpu" } : attempt.rendering;
+    const savedTranslation = attempt.restoring ? this.document?.accepted?.translatedWgsl : undefined;
+    let translatedWgsl = savedTranslation?.digest === prepared.artifactDigest ? savedTranslation : undefined;
+    const translated = receipt.result?.translated_wgsl;
+    if (translated !== undefined) {
+      if (typeof translated !== "string" || translated.length > SOURCE_LIMIT || !prepared.artifactDigest) {
+        throw new HostError("readback_mismatch", "The render host returned invalid translated WGSL.");
+      }
+      const bytes = Buffer.from(translated, "utf8");
+      if (hash(bytes) !== prepared.artifactDigest) {
+        throw new HostError("readback_mismatch", "The native WGSL bytes did not match the accepted translation digest.");
+      }
+      translatedWgsl = checkedSource({ name: "Translated.wgsl", origin: "Native GLSL translation",
+        base64: bytes.toString("base64"), digest: prepared.artifactDigest });
+    }
+    const observed = this.receive(state, true);
+    this.unknownCommit = null;
     this.adopt(observed, project, pending, attempt.restoring ? this.document?.controls : undefined,
-      { language: attempt.language, hydra: attempt.hydra, rendering });
+      { language: usesWgsl(attempt) ? "wgsl" : attempt.language, hydra: attempt.hydra, rendering, translatedWgsl });
     this.startCallback(observed);
     commit.terminal = true;
     if (attempt.mode === "manual" && !attempt.restoring && attempt.language === "glsl") this.runView = { ...this.runView, manualReady: true };
@@ -1701,14 +1771,15 @@ export class Workspace {
   captureExport() {
     const accepted = this.document?.accepted;
     if (!accepted) throw new HostError("no_draft", "There is no accepted native artifact to export.");
-    if (accepted.language === "wgsl" || accepted.rendering?.backend === "webgpu") {
-      throw new HostError("export_unsupported", "WebGPU previews can be saved as VOSC drafts. Standalone replay export is unavailable.");
+    if (accepted.language !== "wgsl" && accepted.rendering?.backend === "webgpu" && !accepted.translatedWgsl) {
+      throw new HostError("export_unsupported", "This translated preview saved the GLSL source and compiler identity. Replay needs the exact WGSL bytes.");
     }
     const { callbackValue } = accepted;
     return {
       label: accepted.revision === null ? `Artifact ${accepted.id.slice(0, 8)}` : `Revision ${accepted.revision}`,
       callbackValue,
-      write: (directory: string) => writeReplay(directory, accepted.project, callbackValue),
+      write: (directory: string) => accepted.language === "wgsl" || accepted.translatedWgsl ? writeWebGpuReplay(directory, accepted) :
+        writeReplay(directory, accepted.project, callbackValue),
     };
   }
 

@@ -23,11 +23,16 @@ final class DraftRenderer {
 
     fileprivate static var fixture: FeedbackRenderer!
     let process = ProcessState()
-    let supportsDraftWgsl = true
+    var supportsDraftWgsl: Bool { Self.fixture.supportsWgsl }
     var supportsDraftWebgpuAuto: Bool { Self.fixture.supportsWebgpuAuto }
+    var supportsDraftBackendHandoff: Bool { false }
     var supportsDraftHydraSelfFeedback: Bool { Self.fixture.supportsFeedback }
+    var supportsDraftHydraTslWgsl: Bool { Self.fixture.supportsDirectHydra }
 
-    init(validation: Bool) throws { precondition(!validation) }
+    init(validation: Bool) throws {
+        precondition(!validation)
+        Self.fixture.startCount += 1
+    }
     func stop() { process.isRunning = false }
 
     func query(_ method: String) throws -> WireObject {
@@ -48,6 +53,7 @@ final class DraftRenderer {
 private let lease = "d5ee0aaa-5a50-4fdc-9dc9-e5d15fed7044"
 private let slot: WireObject = ["id": "input", "label": "Input", "default": 0.25]
 private let feedbackProfile = "hydra-self-feedback-v1"
+private let directHydraProfile = "hydra-tsl-wgsl-v1"
 private let artifactDigest = String(repeating: "a", count: 64)
 private let compilerIdentity = String(repeating: "b", count: 64)
 private typealias Edit = (path: [String], value: Any?)
@@ -68,8 +74,11 @@ private final class FeedbackRenderer {
     let descriptor: WireObject = ["enabled": true, "interface_version": 1, "context_id": 4,
                                   "width": 640, "height": 480, "format": "bgra8unorm"]
     var scene: WireObject = ["revision": 7]
+    var supportsWgsl = true
     var supportsWebgpuAuto = true
     var supportsFeedback = true
+    var supportsDirectHydra = false
+    var startCount = 0
     var prepareBackend: String? = "webgpu"
     var prepareParams: WireObject = [:]
     private var translationIdentity: WireObject = [:]
@@ -223,7 +232,38 @@ private func verify(translated: Bool) throws {
 
     let cold = try execute("reflect")
     check(cold["hydraSelfFeedback"] as? Bool == true, "Host profile must be advertised before preparation")
+    check(cold["hydraTslWgsl"] as? Bool == true, "Host direct Hydra support must be advertised before renderer startup")
     check(native.mutations.isEmpty, "Cold reflection must not mutate native renderer")
+    if !translated {
+        let direct: WireObject = ["shaderProfile": directHydraProfile, "backend": "auto"]
+        try rejects("cold renderer lacks direct Hydra profile", code: "hydra_tsl_unavailable") {
+            try prepare(cold, override: direct)
+        }
+        check(native.startCount == 1, "Direct Hydra must check the actual private child")
+        check(native.mutations.isEmpty, "Cold capability miss must not stage a draft")
+        let legacy = try prepare(cold)
+        check(native.prepareParams["shader_profile"] == nil, "Plain WGSL received the direct Hydra profile")
+        let mutations = native.mutations
+        for invalid: WireObject in [["shaderProfile": "invalid"], ["shaderProfile": NSNull()],
+                                    ["shaderProfile": directHydraProfile, "language": "glsl", "backend": "auto"],
+                                    ["shaderProfile": directHydraProfile, "backend": "opengl"]] {
+            try rejects("invalid direct Hydra profile", code: "invalid_request") {
+                try prepare(cold, override: invalid)
+            }
+        }
+        try rejects("missing direct Hydra profile", code: "hydra_tsl_unavailable") {
+            try prepare(cold, override: direct)
+        }
+        native.supportsDirectHydra = true
+        native.supportsWgsl = false
+        try rejects("missing WGSL capability", code: "hydra_tsl_unavailable") {
+            try prepare(cold, override: direct)
+        }
+        check(native.mutations == mutations, "Invalid or unavailable direct Hydra mutated the private renderer")
+        native.supportsWgsl = true
+        _ = try execute("run.cancel", legacy, ["lease": lease, "token": legacy["token"]!])
+        check(native.mutations.count == mutations.count + 1, "Capability misses must leave an existing candidate staged")
+    }
     let descriptorErrors: WireObject = ["enabled": 1, "interface_version": 2, "context_id": 0,
                                        "width": -1, "height": 0.5, "format": "rgba8unorm-srgb"]
     for (key, wrong) in descriptorErrors {
@@ -282,13 +322,31 @@ private func verify(translated: Bool) throws {
         _ = try execute("run.cancel", unavailable, ["lease": lease, "token": unavailable["token"]!])
         native.prepareBackend = "webgpu"
     }
-    let first = try prepare(cold)
+    if !translated { native.supportsWebgpuAuto = false }
+    let first = try prepare(cold, override: translated ? [:] : ["shaderProfile": directHydraProfile, "backend": "auto"])
     check(native.prepareParams["translation_profile"] as? String == (translated ? feedbackProfile : nil),
           "Native profile forwarding did not match the requested preparation")
+    if !translated {
+        check(native.prepareParams["shader_profile"] as? String == directHydraProfile, "Missing direct Hydra profile")
+        check(native.prepareParams["backend"] as? String == "webgpu", "Direct Hydra must explicitly select WebGPU")
+        check(first["backend"] as? String == "webgpu", "Direct Hydra receipt must confirm WebGPU")
+        check(first["sourceDigest"] as? String == sourceDigest, "Direct Hydra receipt must confirm exact source bytes")
+        native.supportsWebgpuAuto = true
+    }
     native.dropReply = true
     let accepted = try commit(first, "first")
     check(native.recoveries == 1, "Initial commit did not use recovered receipt")
     check(wireInt((accepted["selfFeedback"] as? WireObject)?["step"]) == 1, "Initial step must be 1")
+    if !translated {
+        native.supportsDirectHydra = false
+        let mutations = native.mutations
+        try rejects("active renderer lacks direct Hydra profile", code: "hydra_tsl_unavailable") {
+            try prepare(accepted, override: ["shaderProfile": directHydraProfile])
+        }
+        check(native.mutations == mutations, "Capability miss with active preview mutated the private renderer")
+        try retained(accepted)
+        native.supportsDirectHydra = true
+    }
     if translated {
         native.prepareBackend = "opengl"
         try rejects("active WebGPU fallback", code: "backend_switch_required") { try prepare(accepted) }

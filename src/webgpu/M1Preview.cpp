@@ -18,8 +18,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <numbers>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #ifdef __APPLE__
@@ -45,6 +48,38 @@ struct VertexOutput {
 @vertex fn vs_main(@builtin(vertex_index) vertex: u32) -> VertexOutput {
     let uv = vec2f(f32((vertex << 1u) & 2u), f32(vertex & 2u));
     return VertexOutput(vec4f(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y, 0.0, 1.0), uv);
+}
+)";
+
+constexpr auto layerSource = R"(
+struct Transform {
+    rect: vec4f,
+    rotation_viewport: vec4f,
+    opacity: vec4f,
+}
+struct VertexOutput {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+}
+@group(0) @binding(0) var<uniform> transform: Transform;
+@group(0) @binding(1) var pixels: texture_2d<f32>;
+@group(0) @binding(2) var linear_clamp: sampler;
+
+@vertex fn vs_main(@builtin(vertex_index) vertex: u32) -> VertexOutput {
+    let corners = array<vec2f, 6>(vec2f(0, 0), vec2f(1, 0), vec2f(0, 1),
+                                 vec2f(0, 1), vec2f(1, 0), vec2f(1, 1));
+    let uv = corners[vertex];
+    let local = (uv - vec2f(0.5)) * transform.rect.zw;
+    let rotation = transform.rotation_viewport.xy;
+    let point = transform.rect.xy + vec2f(local.x * rotation.x - local.y * rotation.y,
+                                         local.x * rotation.y + local.y * rotation.x);
+    let clip = point / transform.rotation_viewport.zw * vec2f(2, -2) + vec2f(-1, 1);
+    return VertexOutput(vec4f(clip, 0, 1), uv);
+}
+
+@fragment fn fs_main(input: VertexOutput) -> @location(0) vec4f {
+    let color = textureSample(pixels, linear_clamp, input.uv);
+    return vec4f(color.rgb, color.a * transform.opacity.x);
 }
 )";
 
@@ -118,20 +153,35 @@ struct Creation {
     std::string detail;
 };
 
+wgpu::Future requestPipeline(wgpu::Device device, const wgpu::RenderPipelineDescriptor& descriptor,
+                            std::shared_ptr<Creation<wgpu::RenderPipeline>>& result) {
+    result = std::make_shared<Creation<wgpu::RenderPipeline>>();
+    return device.CreateRenderPipelineAsync(&descriptor, waitOnly,
+        [result](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline handle, wgpu::StringView detail) {
+            if (status == wgpu::CreatePipelineAsyncStatus::Success) result->handle = std::move(handle);
+            else result->detail = message(detail);
+        });
+}
+
 using Window = std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)>;
+
+Window createWindow(int width, int height, const std::string& title) {
+    glfwDefaultWindowHints();
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    Window window(glfwCreateWindow(width, height, title.c_str(), nullptr, nullptr),
+                  glfwDestroyWindow);
+    glfwDefaultWindowHints();
+    if (!window) throw std::runtime_error("Could not create the WebGPU preview window");
+    return window;
+}
 
 Window createWindow(GLFWwindow* outgoing) {
     int x, y, width, height;
     glfwGetWindowPos(outgoing, &x, &y);
     glfwGetWindowSize(outgoing, &width, &height);
-    glfwDefaultWindowHints();
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-    Window window(glfwCreateWindow(width, height, "VOSC Draft Preview (WebGPU)", nullptr, nullptr),
-                  glfwDestroyWindow);
-    glfwDefaultWindowHints();
-    if (!window) throw std::runtime_error("Could not create the WebGPU preview window");
+    auto window = createWindow(width, height, "VOSC Draft Preview (WebGPU)");
     glfwSetWindowPos(window.get(), x, y);
     return window;
 }
@@ -163,8 +213,8 @@ wgpu::ShaderModule shaderModule(wgpu::Device device, std::string_view code) {
 } // namespace
 
 struct M1Preview::State {
-    explicit State(GLFWwindow* outgoing) : window(createWindow(outgoing)) {}
-    enum class Preparation { idle, adapter, device, pipeline, ready };
+    explicit State(Window window) : window(std::move(window)) {}
+    enum class Preparation { idle, adapter, device, pipeline, layers, ready };
     Window window;
     Clock::time_point started = Clock::now();
     wgpu::Instance instance;
@@ -185,8 +235,27 @@ struct M1Preview::State {
         wgpu::BindGroup nextGroup;
         wgpu::PipelineLayout layout;
         wgpu::Buffer controlBuffer;
+        wgpu::Buffer frameBuffer;
         std::vector<ControlLane> controls;
         std::optional<float> fixedTime;
+    };
+    struct LayerPass {
+        wgpu::Texture output;
+        wgpu::Texture previous;
+        wgpu::BindGroup group;
+        wgpu::BindGroup previousGroup;
+        Bindings shaderBindings;
+        std::shared_ptr<Creation<wgpu::RenderPipeline>> shaderProgram;
+        std::optional<wgpu::Future> future;
+        size_t blend;
+        LayerFeedback feedback = LayerFeedback::none;
+    };
+    struct Composition {
+        std::vector<LayerPass> layers;
+        std::array<std::shared_ptr<Creation<wgpu::RenderPipeline>>, 3> mixers{};
+        std::array<std::optional<wgpu::Future>, 3> futures{};
+        std::optional<float> fixedTime;
+        uint64_t step = 0;
     };
     Bindings frameBindings;
     Bindings activeBindings;
@@ -198,6 +267,9 @@ struct M1Preview::State {
     std::string entryPoint;
     std::optional<float> candidateTime;
     bool candidateFeedback = false;
+    std::vector<Layer> layerSources;
+    std::unique_ptr<Composition> candidateComposition;
+    std::unique_ptr<Composition> activeComposition;
     bool indeterminate = false;
     uint64_t feedbackStep = 0;
     wgpu::ShaderModule vertex;
@@ -221,20 +293,31 @@ struct M1Preview::State {
 
     void configure(uint32_t& width, uint32_t& height);
     Bindings makeBindings(const std::vector<ControlLane>& controls,
-                          const wgpu::Texture& history = {}, const wgpu::Texture& next = {});
+                          const wgpu::Texture& history = {}, const wgpu::Texture& next = {},
+                          const wgpu::Buffer& layerFrame = {}, const wgpu::Sampler& sampler = {});
+    void startPreparation(uint32_t width, uint32_t height);
+    void compileLayers(uint32_t width, uint32_t height);
+    bool pollLayers();
+    void renderLayers(wgpu::CommandEncoder encoder, const Composition& composition,
+                      const wgpu::Texture& target, float time);
+    static void acceptLayers(Composition& composition);
+    static uint64_t nextLayerStep(const Composition& composition);
     void writeControls(const Bindings& bindings, const std::vector<ControlLane>& controls);
     void compile(uint32_t width, uint32_t height);
     void clearCandidate() noexcept;
     void swapHistory() noexcept;
     float frameTime(const Bindings& bindings) const;
     wgpu::Texture makeImage(uint32_t width, uint32_t height, bool history) const;
-    wgpu::RenderPassEncoder beginImagePass(wgpu::CommandEncoder encoder, const wgpu::Texture& target);
+    wgpu::Texture makeLayerImage(uint32_t width, uint32_t height, wgpu::TextureUsage usage) const;
+    wgpu::RenderPassEncoder beginImagePass(wgpu::CommandEncoder encoder, const wgpu::Texture& target,
+                                           wgpu::Color clear = {0, 0, 0, 0});
     void render(wgpu::CommandEncoder encoder, const wgpu::RenderPipeline& program,
                 const Bindings& bindings, const wgpu::Texture& target, float time);
     std::array<Pixel, 4> renderAndRead(const wgpu::RenderPipeline& program, const Bindings& bindings,
                                      wgpu::Texture& target, uint32_t width, uint32_t height,
                                      float time, Clock::time_point deadline,
-                                     const wgpu::Texture& seed = {}, const std::vector<ControlLane>* values = nullptr);
+                                     const wgpu::Texture& seed = {}, const std::vector<ControlLane>* values = nullptr,
+                                     const Composition* composition = nullptr);
     void gpuDone(Clock::time_point deadline, const char* operation);
     bool deviceLost() const;
     wgpu::Texture acquireSurface();
@@ -244,7 +327,12 @@ struct M1Preview::State {
     void record(Publication publication, PublicationEvent event, uint64_t acquisition = 0) noexcept;
 };
 
-M1Preview::M1Preview(GLFWwindow* outgoing) : state(std::make_unique<State>(outgoing)) {
+M1Preview::M1Preview(GLFWwindow* outgoing) : M1Preview(std::make_unique<State>(createWindow(outgoing))) {}
+
+M1Preview::M1Preview(int width, int height, const std::string& title)
+    : M1Preview(std::make_unique<State>(createWindow(width, height, title))) {}
+
+M1Preview::M1Preview(std::unique_ptr<State> previewState) : state(std::move(previewState)) {
     auto& gpu = *state;
     const auto timedWait = wgpu::InstanceFeatureName::TimedWaitAny;
     wgpu::InstanceDescriptor instanceDescriptor;
@@ -272,32 +360,108 @@ bool M1Preview::prepare(const std::string& fragment, std::string entryPoint,
     gpu.candidateControls = controls;
     gpu.candidateTime = fixedTime;
     gpu.candidateFeedback = selfFeedback;
-    if (gpu.device) {
+    gpu.startPreparation(width, height);
+    return true;
+}
+
+void M1Preview::validateLayers(const std::vector<Layer>& layers, uint32_t width, uint32_t height) {
+    constexpr uint32_t maxSide = 4096;
+    constexpr uint64_t maxPixels = 16'000'000;
+    constexpr size_t maxShaderBytes = 128 * 1024;
+    constexpr float maxPosition = 16384;
+    if (layers.empty() || layers.size() > 8 || width < 2 || height < 2 || width > maxSide || height > maxSide)
+        throw std::invalid_argument("WebGPU composition requires one to eight layers and a bounded viewport");
+    uint64_t pixels = 2ull * width * height;
+    bool hasFeedback = false;
+    for (const auto& layer : layers) {
+        if (!std::all_of(layer.rect.begin(), layer.rect.end(), [](float value) {
+                return std::isfinite(value) && std::abs(value) <= maxPosition;
+            }) || layer.rect[2] <= 0 || layer.rect[3] <= 0 || !std::isfinite(layer.rotationDegrees) ||
+            !std::isfinite(layer.opacity) || layer.opacity < 0 || layer.opacity > 1 ||
+            static_cast<size_t>(layer.blend) > static_cast<size_t>(LayerBlend::add))
+            throw std::invalid_argument("Invalid WebGPU layer transform or blend");
+        std::visit([&](const auto& source) {
+            if (!source.width || !source.height || source.width > maxSide || source.height > maxSide)
+                throw std::invalid_argument("Invalid WebGPU layer source extent");
+            const uint64_t pixelCount = uint64_t(source.width) * source.height;
+            pixels += pixelCount;
+            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, LayerImage>) {
+                if (source.rgba.size() != pixelCount * 4)
+                    throw std::invalid_argument("WebGPU image bytes do not match its extent");
+            } else {
+                if (source.wgsl.empty() || source.wgsl.size() > maxShaderBytes ||
+                    source.wgsl.find('\0') != std::string::npos || source.controls.size() > 128 ||
+                    !std::all_of(source.controls.begin(), source.controls.end(), [](const auto& lane) {
+                        return std::all_of(lane.begin(), lane.end(), [](float value) { return std::isfinite(value); });
+                    }))
+                    throw std::invalid_argument("Invalid WebGPU layer shader or controls");
+                if (source.feedback != LayerFeedback::none) {
+                    if (hasFeedback || source.width > 800 || source.height > 600 ||
+                        (source.feedback != LayerFeedback::staticOnce && source.feedback != LayerFeedback::continuous))
+                        throw std::invalid_argument("WebGPU composition supports one feedback pair up to 800 x 600");
+                    hasFeedback = true;
+                    pixels += pixelCount;
+                }
+            }
+        }, layer.source);
+        if (pixels > maxPixels) throw std::invalid_argument("WebGPU composition exceeds the 64 MB texture budget");
+    }
+}
+
+bool M1Preview::prepareLayers(std::vector<Layer> layers, std::optional<float> fixedTime) {
+    auto& gpu = *state;
+    if (gpu.indeterminate) throw std::runtime_error("WebGPU preview state was lost");
+    if (gpu.phase != State::Preparation::idle) return false;
+    int backingWidth, backingHeight;
+    glfwGetFramebufferSize(gpu.window.get(), &backingWidth, &backingHeight);
+    validateLayers(layers, std::max(backingWidth, 0), std::max(backingHeight, 0));
+    if (fixedTime && !std::isfinite(*fixedTime)) throw std::invalid_argument("Invalid WebGPU composition time");
+    gpu.layerSources = std::move(layers);
+    gpu.candidateTime = fixedTime;
+    gpu.startPreparation(width, height);
+    return true;
+}
+
+void M1Preview::State::startPreparation(uint32_t width, uint32_t height) {
+    if (device) {
         try {
-            gpu.compile(width, height);
+            compile(width, height);
         } catch (...) {
-            cancelPreparation();
+            clearCandidate();
             throw;
         }
     } else {
         wgpu::RequestAdapterOptions options;
-        options.backendType = gpu.nativeBackend;
-        options.compatibleSurface = gpu.surface;
-        gpu.selected = std::make_shared<Creation<wgpu::Adapter>>();
-        gpu.future = gpu.instance.RequestAdapter(&options, waitOnly,
-            [result = gpu.selected](wgpu::RequestAdapterStatus status, wgpu::Adapter handle, wgpu::StringView detail) {
+        options.backendType = nativeBackend;
+        options.compatibleSurface = surface;
+        selected = std::make_shared<Creation<wgpu::Adapter>>();
+        future = instance.RequestAdapter(&options, waitOnly,
+            [result = selected](wgpu::RequestAdapterStatus status, wgpu::Adapter handle, wgpu::StringView detail) {
                 if (status == wgpu::RequestAdapterStatus::Success) result->handle = std::move(handle);
                 else result->detail = message(detail);
             });
-        gpu.phase = State::Preparation::adapter;
+        phase = Preparation::adapter;
     }
-    return true;
 }
 
 bool M1Preview::pollPreparation() {
     auto& gpu = *state;
     using Phase = State::Preparation;
     if (gpu.phase == Phase::ready) return true;
+    if (gpu.phase == Phase::layers) {
+        try {
+            if (!gpu.pollLayers()) return false;
+        } catch (...) {
+            gpu.clearCandidate();
+            throw;
+        }
+        if (std::exchange(gpu.abandoned, false)) {
+            gpu.clearCandidate();
+            return false;
+        }
+        gpu.phase = Phase::ready;
+        return true;
+    }
     if (gpu.phase == Phase::idle || gpu.instance.WaitAny(gpu.future, 0) != wgpu::WaitStatus::Success)
         return false;
     const auto phase = std::exchange(gpu.phase, Phase::idle);
@@ -334,9 +498,15 @@ bool M1Preview::pollPreparation() {
             contextId = ++nextContextId;
         } catch (...) {
             gpu.device = nullptr;
+            gpu.clearCandidate();
             throw;
         }
-        gpu.compile(width, height);
+        try {
+            gpu.compile(width, height);
+        } catch (...) {
+            gpu.clearCandidate();
+            throw;
+        }
     } else {
         if (!gpu.compiled->handle) {
             auto result = std::move(gpu.compiled);
@@ -368,6 +538,10 @@ void M1Preview::State::clearCandidate() noexcept {
     candidateInput = nullptr;
     candidateImage = nullptr;
     candidateFeedback = false;
+    layerSources.clear();
+    candidateComposition.reset();
+    source.clear();
+    candidateControls.clear();
     phase = Preparation::idle;
 }
 
@@ -414,16 +588,18 @@ void M1Preview::State::configure(uint32_t& width, uint32_t& height) {
 }
 
 M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<ControlLane>& controls,
-                                                         const wgpu::Texture& history, const wgpu::Texture& next) {
+                                                         const wgpu::Texture& history, const wgpu::Texture& next,
+                                                         const wgpu::Buffer& layerFrame, const wgpu::Sampler& sampler) {
     Bindings bindings;
-    std::array<wgpu::BindGroupLayoutEntry, 3> entries{};
-    std::array<wgpu::BindGroupEntry, 3> resources{};
+    bindings.frameBuffer = layerFrame ? layerFrame : uniformBuffer;
+    std::array<wgpu::BindGroupLayoutEntry, 4> entries{};
+    std::array<wgpu::BindGroupEntry, 4> resources{};
     entries[0].binding = 0;
     entries[0].visibility = wgpu::ShaderStage::Fragment;
     entries[0].buffer.type = wgpu::BufferBindingType::Uniform;
     entries[0].buffer.minBindingSize = rendererUniformBytes;
     resources[0].binding = 0;
-    resources[0].buffer = uniformBuffer;
+    resources[0].buffer = bindings.frameBuffer;
     resources[0].size = rendererUniformBytes;
     if (!controls.empty()) {
         static_assert(sizeof(ControlLane) == 16);
@@ -442,6 +618,7 @@ M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<Cont
         resources[1].size = descriptor.size;
     }
     size_t count = controls.empty() ? 1 : 2;
+    const size_t historyIndex = count;
     if (history) {
         auto& input = entries[count];
         input.binding = 2;
@@ -450,6 +627,14 @@ M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<Cont
         input.texture.viewDimension = wgpu::TextureViewDimension::e2D;
         resources[count].binding = 2;
         resources[count].textureView = history.CreateView();
+        ++count;
+    }
+    if (sampler) {
+        entries[count].binding = 3;
+        entries[count].visibility = wgpu::ShaderStage::Fragment;
+        entries[count].sampler.type = wgpu::SamplerBindingType::Filtering;
+        resources[count].binding = 3;
+        resources[count].sampler = sampler;
         ++count;
     }
     wgpu::BindGroupLayoutDescriptor groupLayoutDescriptor;
@@ -465,7 +650,7 @@ M1Preview::State::Bindings M1Preview::State::makeBindings(const std::vector<Cont
     layoutDescriptor.bindGroupLayouts = &groupLayout;
     bindings.group = device.CreateBindGroup(&bindDescriptor);
     if (history) {
-        resources[count - 1].textureView = next.CreateView();
+        resources[historyIndex].textureView = next.CreateView();
         bindings.nextGroup = device.CreateBindGroup(&bindDescriptor);
     }
     bindings.layout = device.CreatePipelineLayout(&layoutDescriptor);
@@ -482,6 +667,7 @@ void M1Preview::setPreparedControls(const std::vector<ControlLane>& controls) {
     auto& gpu = *state;
     if (gpu.phase != State::Preparation::ready)
         throw std::runtime_error("There is no prepared WebGPU pipeline");
+    if (gpu.candidateComposition) throw std::invalid_argument("WebGPU layer controls belong to the scene");
     if (gpu.candidateBindings.controls.size() != controls.size())
         throw std::invalid_argument("The WebGPU control values do not match the prepared layout");
     auto values = controls;
@@ -494,6 +680,10 @@ void M1Preview::setPreparedControls(const std::vector<ControlLane>& controls) {
 }
 
 void M1Preview::State::compile(uint32_t width, uint32_t height) {
+    if (!layerSources.empty()) {
+        compileLayers(width, height);
+        return;
+    }
     if (candidateFeedback) {
         ErrorScopes errors(device);
         candidateInput = makeImage(width, height, true);
@@ -517,14 +707,197 @@ void M1Preview::State::compile(uint32_t width, uint32_t height) {
     descriptor.vertex.module = vertex;
     descriptor.vertex.entryPoint = "vs_main";
     descriptor.fragment = &fragment;
-    compiled = std::make_shared<Creation<wgpu::RenderPipeline>>();
-    future = device.CreateRenderPipelineAsync(&descriptor, waitOnly,
-        [result = compiled](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline handle, wgpu::StringView detail) {
-            if (status == wgpu::CreatePipelineAsyncStatus::Success) result->handle = std::move(handle);
-            else result->detail = message(detail);
-        });
+    future = requestPipeline(device, descriptor, compiled);
     source.clear();
     phase = Preparation::pipeline;
+}
+
+void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
+    validateLayers(layerSources, width, height);
+    ErrorScopes errors(device);
+    auto composition = std::make_unique<Composition>();
+    composition->fixedTime = candidateTime;
+    composition->layers.reserve(layerSources.size());
+
+    wgpu::SamplerDescriptor samplerDescriptor;
+    samplerDescriptor.magFilter = wgpu::FilterMode::Linear;
+    samplerDescriptor.minFilter = wgpu::FilterMode::Linear;
+    const auto sampler = device.CreateSampler(&samplerDescriptor);
+    const auto mixer = shaderModule(device, layerSource);
+    std::array<wgpu::BindGroupLayoutEntry, 3> layoutEntries{};
+    layoutEntries[0].binding = 0;
+    layoutEntries[0].visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment;
+    layoutEntries[0].buffer.type = wgpu::BufferBindingType::Uniform;
+    layoutEntries[0].buffer.minBindingSize = 12 * sizeof(float);
+    layoutEntries[1].binding = 1;
+    layoutEntries[1].visibility = wgpu::ShaderStage::Fragment;
+    layoutEntries[1].texture.sampleType = wgpu::TextureSampleType::Float;
+    layoutEntries[1].texture.viewDimension = wgpu::TextureViewDimension::e2D;
+    layoutEntries[2].binding = 2;
+    layoutEntries[2].visibility = wgpu::ShaderStage::Fragment;
+    layoutEntries[2].sampler.type = wgpu::SamplerBindingType::Filtering;
+    wgpu::BindGroupLayoutDescriptor groupLayoutDescriptor;
+    groupLayoutDescriptor.entryCount = layoutEntries.size();
+    groupLayoutDescriptor.entries = layoutEntries.data();
+    const auto groupLayout = device.CreateBindGroupLayout(&groupLayoutDescriptor);
+    wgpu::PipelineLayoutDescriptor pipelineLayoutDescriptor;
+    pipelineLayoutDescriptor.bindGroupLayoutCount = 1;
+    pipelineLayoutDescriptor.bindGroupLayouts = &groupLayout;
+    const auto pipelineLayout = device.CreatePipelineLayout(&pipelineLayoutDescriptor);
+
+    const auto createPipeline = [&](const wgpu::ShaderModule& vertexModule, const wgpu::ShaderModule& fragmentModule,
+                                    const wgpu::PipelineLayout& layout, wgpu::TextureFormat targetFormat,
+                                    std::shared_ptr<Creation<wgpu::RenderPipeline>>& result,
+                                    const wgpu::BlendState* blend = nullptr, const char* entryPoint = "fs_main") {
+        wgpu::ColorTargetState target;
+        target.format = targetFormat;
+        target.blend = blend;
+        wgpu::FragmentState fragment;
+        fragment.module = fragmentModule;
+        fragment.entryPoint = entryPoint;
+        fragment.targetCount = 1;
+        fragment.targets = &target;
+        wgpu::RenderPipelineDescriptor descriptor;
+        descriptor.vertex.module = vertexModule;
+        descriptor.vertex.entryPoint = "vs_main";
+        descriptor.fragment = &fragment;
+        descriptor.layout = layout;
+        return requestPipeline(device, descriptor, result);
+    };
+
+    for (const auto& layer : layerSources) {
+        LayerPass pass;
+        pass.blend = static_cast<size_t>(layer.blend);
+        auto& pipeline = composition->mixers[pass.blend];
+        if (!pipeline) {
+            // Match the OpenGL layer blend factors for all four channels.
+            wgpu::BlendState blend;
+            blend.color.operation = wgpu::BlendOperation::Add;
+            blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha;
+            blend.color.dstFactor = layer.blend == LayerBlend::alpha ? wgpu::BlendFactor::OneMinusSrcAlpha
+                                                                   : wgpu::BlendFactor::One;
+            blend.alpha = blend.color;
+            composition->futures[pass.blend] = createPipeline(mixer, mixer, pipelineLayout, format, pipeline,
+                layer.blend == LayerBlend::replace ? nullptr : &blend);
+        }
+
+        if (const auto* image = std::get_if<LayerImage>(&layer.source)) {
+            pass.output = makeLayerImage(image->width, image->height, wgpu::TextureUsage::CopyDst);
+            wgpu::TexelCopyTextureInfo destination;
+            destination.texture = pass.output;
+            wgpu::TexelCopyBufferLayout layout;
+            layout.bytesPerRow = image->width * 4;
+            layout.rowsPerImage = image->height;
+            const wgpu::Extent3D size{image->width, image->height, 1};
+            queue.WriteTexture(&destination, image->rgba.data(), image->rgba.size(), &layout, &size);
+        } else {
+            const auto& shader = std::get<LayerShader>(layer.source);
+            pass.feedback = shader.feedback;
+            pass.output = makeLayerImage(shader.width, shader.height, wgpu::TextureUsage::RenderAttachment);
+            if (pass.feedback != LayerFeedback::none)
+                pass.previous = makeLayerImage(shader.width, shader.height, wgpu::TextureUsage::RenderAttachment);
+            wgpu::BufferDescriptor frameDescriptor;
+            frameDescriptor.size = rendererUniformBytes;
+            frameDescriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+            const auto frame = device.CreateBuffer(&frameDescriptor);
+            pass.shaderBindings = makeBindings(shader.controls, pass.previous, pass.output, frame,
+                                                pass.previous ? sampler : wgpu::Sampler{});
+            pass.future = createPipeline(vertex, shaderModule(device, shader.wgsl), pass.shaderBindings.layout,
+                wgpu::TextureFormat::RGBA8Unorm, pass.shaderProgram, nullptr, shader.translated ? "main" : "fs_main");
+        }
+
+        const auto angle = std::remainder(layer.rotationDegrees, 360.f) * std::numbers::pi_v<float> / 180.f;
+        const auto [x, y, w, h] = layer.rect;
+        const std::array<float, 12> transform{x + w * .5f, y + h * .5f, w, h, std::cos(angle), std::sin(angle),
+            static_cast<float>(width), static_cast<float>(height), layer.opacity, 0, 0, 0};
+        wgpu::BufferDescriptor transformDescriptor;
+        transformDescriptor.size = sizeof(transform);
+        transformDescriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+        const auto transformBuffer = device.CreateBuffer(&transformDescriptor);
+        queue.WriteBuffer(transformBuffer, 0, transform.data(), sizeof(transform));
+        std::array<wgpu::BindGroupEntry, 3> resources{};
+        resources[0].binding = 0;
+        resources[0].buffer = transformBuffer;
+        resources[0].size = sizeof(transform);
+        resources[1].binding = 1;
+        resources[1].textureView = pass.output.CreateView();
+        resources[2].binding = 2;
+        resources[2].sampler = sampler;
+        wgpu::BindGroupDescriptor bindDescriptor;
+        bindDescriptor.layout = groupLayout;
+        bindDescriptor.entryCount = resources.size();
+        bindDescriptor.entries = resources.data();
+        pass.group = device.CreateBindGroup(&bindDescriptor);
+        if (pass.previous) {
+            resources[1].textureView = pass.previous.CreateView();
+            pass.previousGroup = device.CreateBindGroup(&bindDescriptor);
+        }
+        composition->layers.push_back(std::move(pass));
+    }
+    candidateInput = makeImage(width, height, false);
+    errors.check(instance, Clock::now() + frameTimeout, "WebGPU layer resource setup");
+    candidateComposition = std::move(composition);
+    layerSources.clear();
+    phase = Preparation::layers;
+}
+
+bool M1Preview::State::pollLayers() {
+    auto& composition = *candidateComposition;
+    const auto poll = [&](std::optional<wgpu::Future>& pending) {
+        if (!pending) return true;
+        if (instance.WaitAny(*pending, 0) != wgpu::WaitStatus::Success) return false;
+        pending.reset();
+        return true;
+    };
+    for (auto& pending : composition.futures)
+        if (!poll(pending)) return false;
+    for (auto& pass : composition.layers)
+        if (!poll(pass.future)) return false;
+    if (abandoned) return true;
+    for (const auto& pipeline : composition.mixers)
+        if (pipeline && !pipeline->handle) throw std::runtime_error("WebGPU layer mixer pipeline failed: " + pipeline->detail);
+    for (const auto& pass : composition.layers)
+        if (pass.shaderProgram && !pass.shaderProgram->handle)
+            throw std::runtime_error("WebGPU layer shader pipeline failed: " + pass.shaderProgram->detail);
+    return true;
+}
+
+void M1Preview::State::renderLayers(wgpu::CommandEncoder encoder, const Composition& composition,
+                                    const wgpu::Texture& target, float time) {
+    for (const auto& layer : composition.layers) {
+        if (!layer.shaderProgram || (layer.feedback == LayerFeedback::staticOnce && composition.step)) continue;
+        if (layer.previous && !composition.step) beginImagePass(encoder, layer.previous, {1, 1, 1, 1}).End();
+        render(encoder, layer.shaderProgram->handle, layer.shaderBindings, layer.output, time);
+    }
+    const auto pass = beginImagePass(encoder, target);
+    for (const auto& layer : composition.layers) {
+        const bool retained = layer.feedback == LayerFeedback::staticOnce && composition.step;
+        pass.SetPipeline(composition.mixers[layer.blend]->handle);
+        pass.SetBindGroup(0, retained ? layer.previousGroup : layer.group);
+        pass.Draw(6);
+    }
+    pass.End();
+}
+
+uint64_t M1Preview::State::nextLayerStep(const Composition& composition) {
+    for (const auto& pass : composition.layers) {
+        if (pass.feedback == LayerFeedback::continuous ||
+            (pass.feedback == LayerFeedback::staticOnce && !composition.step)) return composition.step + 1;
+    }
+    return composition.step;
+}
+
+void M1Preview::State::acceptLayers(Composition& composition) {
+    const auto step = nextLayerStep(composition);
+    if (step == composition.step) return;
+    for (auto& pass : composition.layers) {
+        if (!pass.previous) continue;
+        std::swap(pass.output, pass.previous);
+        std::swap(pass.group, pass.previousGroup);
+        std::swap(pass.shaderBindings.group, pass.shaderBindings.nextGroup);
+        break;
+    }
+    composition.step = step;
 }
 
 M1Preview::M1Preview(GLFWwindow* outgoing, const std::string& fragment) : M1Preview(outgoing) {
@@ -546,13 +919,21 @@ wgpu::Texture M1Preview::State::makeImage(uint32_t width, uint32_t height, bool 
     return device.CreateTexture(&descriptor);
 }
 
+wgpu::Texture M1Preview::State::makeLayerImage(uint32_t width, uint32_t height, wgpu::TextureUsage usage) const {
+    wgpu::TextureDescriptor descriptor;
+    descriptor.format = wgpu::TextureFormat::RGBA8Unorm;
+    descriptor.size = {width, height, 1};
+    descriptor.usage = wgpu::TextureUsage::TextureBinding | usage;
+    return device.CreateTexture(&descriptor);
+}
+
 wgpu::RenderPassEncoder M1Preview::State::beginImagePass(wgpu::CommandEncoder encoder,
-                                                        const wgpu::Texture& target) {
+                                                        const wgpu::Texture& target, wgpu::Color clear) {
     wgpu::RenderPassColorAttachment color;
     color.view = target.CreateView();
     color.loadOp = wgpu::LoadOp::Clear;
     color.storeOp = wgpu::StoreOp::Store;
-    color.clearValue = {0, 0, 0, 0};
+    color.clearValue = clear;
     wgpu::RenderPassDescriptor descriptor;
     descriptor.colorAttachmentCount = 1;
     descriptor.colorAttachments = &color;
@@ -562,7 +943,7 @@ wgpu::RenderPassEncoder M1Preview::State::beginImagePass(wgpu::CommandEncoder en
 std::array<M1Preview::Pixel, 4> M1Preview::State::renderAndRead(
         const wgpu::RenderPipeline& program, const Bindings& bindings, wgpu::Texture& target,
         uint32_t width, uint32_t height, float time, Clock::time_point deadline,
-        const wgpu::Texture& seed, const std::vector<ControlLane>* values) {
+        const wgpu::Texture& seed, const std::vector<ControlLane>* values, const Composition* composition) {
     ErrorScopes errors(device);
     if (!target) target = makeImage(width, height, false);
     if (values) writeControls(bindings, *values);
@@ -575,7 +956,8 @@ std::array<M1Preview::Pixel, 4> M1Preview::State::renderAndRead(
     auto readback = device.CreateBuffer(&readbackDescriptor);
     auto encoder = device.CreateCommandEncoder();
     if (seed) beginImagePass(encoder, seed).End();
-    render(encoder, program, bindings, target, time);
+    if (composition) renderLayers(encoder, *composition, target, time);
+    else render(encoder, program, bindings, target, time);
     const wgpu::Extent3D onePixel{1, 1, 1};
     for (size_t i = 0; i < samples.size(); ++i) {
         wgpu::TexelCopyTextureInfo from;
@@ -612,17 +994,22 @@ M1Preview::Frame M1Preview::stagePrepared() {
     if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
     if (deviceLost() || gpu.indeterminate) throw std::runtime_error("WebGPU preview state was lost");
     const auto deadline = Clock::now() + frameTimeout;
-    const float time = gpu.frameTime(gpu.candidateBindings);
-    const auto samples = gpu.renderAndRead(gpu.compiled->handle, gpu.candidateBindings, gpu.candidateImage,
-                                           width, height, time, deadline, gpu.candidateInput);
-    gpu.record({PublicationOwner::candidate, 0, gpu.candidateFeedback ? 1u : 0u}, PublicationEvent::render_complete);
+    const auto* composition = gpu.candidateComposition.get();
+    const float time = composition && composition->fixedTime ? *composition->fixedTime : gpu.frameTime(gpu.candidateBindings);
+    const auto samples = gpu.renderAndRead(composition ? wgpu::RenderPipeline{} : gpu.compiled->handle,
+        gpu.candidateBindings, gpu.candidateImage, width, height, time, deadline,
+        composition ? wgpu::Texture{} : gpu.candidateInput, nullptr, composition);
+    const auto step = composition ? State::nextLayerStep(*composition) : (gpu.candidateFeedback ? 1u : 0u);
+    gpu.record({PublicationOwner::candidate, 0, step}, PublicationEvent::render_complete);
     return gpu.candidateFrame.emplace(Frame{samples, time});
 }
 
 void M1Preview::publishPrepared(bool rejectFrame, bool rejectLate, bool failAfterPresent) {
     auto& gpu = *state;
     if (!gpu.candidateFrame) throw std::runtime_error("There is no staged WebGPU frame");
-    const State::Publication publication{PublicationOwner::candidate, 0, gpu.candidateFeedback ? 1u : 0u};
+    const auto* composition = gpu.candidateComposition.get();
+    const auto step = composition ? State::nextLayerStep(*composition) : (gpu.candidateFeedback ? 1u : 0u);
+    const State::Publication publication{PublicationOwner::candidate, 0, step};
 #ifdef VOSC_RECOVERY_TESTING
     if (rejectFrame) {
         gpu.record(publication, PublicationEvent::injected_early);
@@ -645,11 +1032,17 @@ void M1Preview::publishPrepared(bool rejectFrame, bool rejectLate, bool failAfte
 #ifndef __APPLE__
     if (!frames) glfwShowWindow(gpu.window.get());
 #endif
-    gpu.pipeline = std::move(gpu.compiled->handle);
+    gpu.activeComposition = std::move(gpu.candidateComposition);
+    if (gpu.activeComposition) {
+        State::acceptLayers(*gpu.activeComposition);
+        gpu.pipeline = nullptr;
+    } else {
+        gpu.pipeline = std::move(gpu.compiled->handle);
+    }
     gpu.activeBindings = std::move(gpu.candidateBindings);
     gpu.image = std::move(gpu.candidateImage);
     gpu.nextImage = std::move(gpu.candidateInput);
-    if (gpu.nextImage) std::swap(gpu.activeBindings.group, gpu.activeBindings.nextGroup);
+    if (gpu.nextImage && !gpu.activeComposition) std::swap(gpu.activeBindings.group, gpu.activeBindings.nextGroup);
     gpu.feedbackStep = publication.outputStep;
     pixels = gpu.candidateFrame->pixels;
     presentedTime = gpu.candidateFrame->time;
@@ -668,6 +1061,7 @@ M1Preview::Frame M1Preview::stageControls(const std::vector<ControlLane>& contro
     if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
     if (deviceLost() || gpu.indeterminate) throw std::runtime_error("WebGPU preview state was lost");
     if (gpu.stagedControls) throw std::runtime_error("A WebGPU control update is already staged");
+    if (gpu.activeComposition) throw std::invalid_argument("WebGPU layer controls belong to the scene");
     if (gpu.activeBindings.controls.size() != controls.size())
         throw std::invalid_argument("The WebGPU control values do not match the active layout");
     gpu.stagedControls.emplace(controls);
@@ -760,7 +1154,7 @@ void M1Preview::State::render(wgpu::CommandEncoder encoder, const wgpu::RenderPi
     const std::array<float, 4> values{static_cast<float>(target.GetWidth()), static_cast<float>(target.GetHeight()),
         time, 0.f};
     static_assert(sizeof(values) == rendererUniformBytes);
-    queue.WriteBuffer(uniformBuffer, 0, values.data(), sizeof(values));
+    queue.WriteBuffer(bindings.frameBuffer, 0, values.data(), sizeof(values));
     auto pass = beginImagePass(encoder, target);
     pass.SetPipeline(program);
     pass.SetBindGroup(0, bindings.group);
@@ -803,7 +1197,10 @@ void M1Preview::State::publishFrame(const wgpu::Texture& target, Publication pub
     acquisition = acquisitionSequence;
 #endif
     auto encoder = device.CreateCommandEncoder();
-    if (renderTime) render(encoder, pipeline, activeBindings, target, *renderTime);
+    if (renderTime) {
+        if (activeComposition) renderLayers(encoder, *activeComposition, target, *renderTime);
+        else render(encoder, pipeline, activeBindings, target, *renderTime);
+    }
     copyToSurface(encoder, target, drawable);
     const auto commands = encoder.Finish();
     queue.Submit(1, &commands);
@@ -865,16 +1262,24 @@ void M1Preview::draw() {
     if (shouldClose()) throw std::runtime_error("WebGPU preview window closed");
     if (gpu.indeterminate) throw std::runtime_error("WebGPU preview state was lost");
     gpu.instance.ProcessEvents();
-    const float time = gpu.frameTime(gpu.activeBindings);
-    if (gpu.feedbackStep) {
-        const State::Publication publication{PublicationOwner::next, gpu.feedbackStep, gpu.feedbackStep + 1};
+    auto* composition = gpu.activeComposition.get();
+    const float time = composition && composition->fixedTime ? *composition->fixedTime : gpu.frameTime(gpu.activeBindings);
+    if (composition || gpu.feedbackStep) {
+        const auto step = composition ? State::nextLayerStep(*composition) : gpu.feedbackStep + 1;
+        const State::Publication publication{PublicationOwner::next, gpu.feedbackStep, step};
         try {
             gpu.publishFrame(gpu.nextImage, publication, Clock::now() + frameTimeout, false, false, time);
         } catch (...) {
             if (!gpu.indeterminate && !deviceLost()) rePresent();
             throw;
         }
-        gpu.swapHistory();
+        if (composition) {
+            State::acceptLayers(*composition);
+            std::swap(gpu.image, gpu.nextImage);
+            gpu.feedbackStep = step;
+        } else {
+            gpu.swapHistory();
+        }
         gpu.record(publication, PublicationEvent::accepted);
     } else {
         const auto drawable = gpu.acquireSurface();
@@ -893,7 +1298,7 @@ void M1Preview::draw() {
 uint64_t M1Preview::feedbackStep() const { return state->feedbackStep; }
 
 const char* M1Preview::feedbackFormat() const {
-    return state->format == wgpu::TextureFormat::BGRA8Unorm ? "bgra8unorm" : "rgba8unorm";
+    return !state->activeComposition && state->format == wgpu::TextureFormat::BGRA8Unorm ? "bgra8unorm" : "rgba8unorm";
 }
 
 bool M1Preview::presentationIndeterminate() const { return state->indeterminate; }
@@ -905,7 +1310,8 @@ const M1Preview::PublicationTrace& M1Preview::publicationTrace() const { return 
 
 std::vector<uint8_t> M1Preview::readbackFixedFrame() const {
     const auto& gpu = *state;
-    if (!gpu.activeBindings.fixedTime || !gpu.image || gpu.indeterminate ||
+    const auto fixedTime = gpu.activeComposition ? gpu.activeComposition->fixedTime : gpu.activeBindings.fixedTime;
+    if (!fixedTime || !gpu.image || gpu.indeterminate ||
         uint64_t(width) * height > 1024 * 1024)
         throw std::runtime_error("A bounded fixed-time WebGPU frame is required");
     const uint32_t rowBytes = width * 4;
