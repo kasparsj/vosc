@@ -248,7 +248,7 @@ def run_negatives(args, output, execute):
         command = next(c for c in scene["commands"] if c["address"] == address and c["args"][1]["value"] == prop)
         command["args"][2]["value"] = value
 
-    fixture("unknown-version", "intro", lambda d: d.update(version=3), "unsupported scene version")
+    fixture("unknown-version", "intro", lambda d: d.update(version=4), "unsupported scene version")
     fixture("v2-into-v1", "intro", lambda d: d.update(version=1), "invalid type or value for argument 1")
     fixture("unknown-field", "intro", lambda d: d.update(unexpected=True), "expected scene metadata")
     fixture("invalid-source-tag", "intro", lambda d: update_source(d, "/tex", kind="raw"), "invalid source descriptor")

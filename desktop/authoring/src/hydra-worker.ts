@@ -1,4 +1,4 @@
-import { HYDRA_EXCHANGE_LIMIT, HYDRA_SOURCE_LIMIT } from "./hydra-compiler";
+import { HYDRA_EXCHANGE_LIMIT, HYDRA_SOURCE_LIMIT, record } from "./hydra-graph";
 import { evaluateHydraPatch, patchErrorLocation, UnsupportedHydraOperation } from "./hydra-patch";
 
 const encode = new TextEncoder();
@@ -6,7 +6,7 @@ const byteLength = (text: string) => encode.encode(text).length;
 const stringify = JSON.stringify;
 
 globalThis.addEventListener("message", (event: MessageEvent<unknown>) => {
-  const source = event.data;
+  const { source } = record(event.data) ? event.data : {};
   const port = event.ports[0];
   if (!port) return;
   const send = port.postMessage.bind(port);
@@ -15,7 +15,7 @@ globalThis.addEventListener("message", (event: MessageEvent<unknown>) => {
       throw new Error("Hydra source exceeds 128 KiB.");
     }
     const result = stringify(evaluateHydraPatch(source));
-    if (byteLength(result) > HYDRA_EXCHANGE_LIMIT) throw new Error("Triode compiler result exceeds 64 KiB.");
+    if (byteLength(result) > HYDRA_EXCHANGE_LIMIT) throw new Error("Hydra evaluator result exceeds 64 KiB.");
     send(result);
   } catch (error) {
     const code = error instanceof SyntaxError ? "hydra_syntax" :

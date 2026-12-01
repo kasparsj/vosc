@@ -9,6 +9,7 @@ import { build, version } from "esbuild";
 import {
   adapterSource, compilerInputs, digest, disposition, editor, entry, metadataFiles, pinPath, readPin,
   readStagedCompiler, reviewedProofSha256, reviewedRevision, stagePath, triodeInputs,
+  legacyShaderInputs, legacyShaderRevision, threeInputs, threeMetadataFiles,
 } from "./triode-compiler.mjs";
 
 async function buildCompiler(source) {
@@ -58,12 +59,26 @@ if (expectedPin) {
   assert.equal(revision, expectedPin.compilerRevision, "Triode checkout does not match the pinned compiler commit");
 }
 execFileSync("git", ["merge-base", "--is-ancestor", reviewedRevision, revision], { cwd: source });
+execFileSync("git", ["merge-base", "--is-ancestor", legacyShaderRevision, revision], { cwd: source });
 
 const copies = [...metadataFiles, ...triodeInputs].map(relative => [
   relative, execFileSync("git", ["show", `${revision}:${relative}`], { cwd: source }),
 ]);
+for (const relative of legacyShaderInputs) {
+  copies.push([relative, execFileSync("git", ["show", `${legacyShaderRevision}:${relative}`], { cwd: source })]);
+}
+const lock = JSON.parse(copies.find(([relative]) => relative === "package-lock.json")[1].toString("utf8"));
+const modulesLock = JSON.parse(await readFile(resolve(source, "node_modules/.package-lock.json"), "utf8"));
+const lockedThree = lock.packages["node_modules/three"];
+const installedThree = modulesLock.packages["node_modules/three"];
+assert.ok(lockedThree?.integrity && installedThree?.version === lockedThree.version &&
+  installedThree?.integrity === lockedThree.integrity, "Run npm ci in the pinned Triode checkout before staging Three.js");
+for (const relative of [...threeInputs, ...threeMetadataFiles]) {
+  copies.push([relative, await readFile(resolve(source, relative))]);
+}
 // Keep the qualified bundle's source paths stable while combining both repositories.
 copies.push([entry, await readFile(new URL(adapterSource, editor))]);
+copies.push(["src/vosc-tsl.js", await readFile(new URL("compiler/vosc-tsl.js", editor))]);
 copies.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 const sourceSha256 = Object.fromEntries(copies.map(([path, bytes]) => [path, digest(bytes)]));
 const temporary = await mkdtemp(resolve(tmpdir(), "vosc-triode-"));
@@ -76,9 +91,10 @@ try {
 }
 
 const pin = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   baseRevision: reviewedRevision,
   compilerRevision: revision,
+  legacyShaderRevision,
   proofSha256: reviewedProofSha256,
   entry,
   adapterSource,

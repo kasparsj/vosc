@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { compileHydra, HYDRA_EXCHANGE_LIMIT, HYDRA_SOURCE_LIMIT, validHydraLocation } from "./hydra-compiler";
+import { compileHydra } from "./hydra-compiler";
+import { HYDRA_EXCHANGE_LIMIT, HYDRA_SOURCE_LIMIT, parseHydraWorkerError, UnsupportedHydraOperation } from "./hydra-graph";
 import { HostError } from "./local-state";
 
 export const HYDRA_SCHEME = "vosc-hydra";
@@ -16,7 +17,7 @@ const PATHS = new Map([
   ["/worker.js", "hydra-worker.js"],
 ]);
 
-export type HydraEvaluator = (source: string, signal: AbortSignal) => Promise<ReturnType<typeof compileHydra>>;
+export type HydraEvaluator = (source: string, signal: AbortSignal, legacy?: boolean) => Promise<ReturnType<typeof compileHydra>>;
 
 export class ElectronHydraEvaluator {
   private active: Promise<unknown> | null = null;
@@ -36,18 +37,18 @@ export class ElectronHydraEvaluator {
     return this.isolated = isolated;
   }
 
-  evaluate: HydraEvaluator = async (source, signal) => {
+  evaluate: HydraEvaluator = async (source, signal, legacy = false) => {
     if (Buffer.byteLength(source) > HYDRA_SOURCE_LIMIT) throw new HostError("hydra_source", "Hydra source exceeds 128 KiB.");
     if (this.active) await this.active.catch(() => {});
     if (signal.aborted || this.active) throw new HostError("hydra_cancelled", "Hydra evaluation cancelled.");
     if (this.isolationFault) throw new HostError("hydra_isolation", "Restart the Editor after an evaluator isolation failure.");
-    const job = this.run(source, signal);
+    const job = this.run(source, signal, legacy);
     this.active = job;
     try { return await job; }
     finally { if (this.active === job) this.active = null; }
   };
 
-  private async run(source: string, signal: AbortSignal) {
+  private async run(source: string, signal: AbortSignal, legacy: boolean) {
     const isolated = this.evaluatorSession();
     // Electron retains partitions until shutdown. Each patch receives a unique origin
     // inside the dedicated memory-only partition, which is cleared before the next run.
@@ -104,21 +105,20 @@ export class ElectronHydraEvaluator {
       if (typeof raw !== "string" || Buffer.byteLength(raw) > HYDRA_EXCHANGE_LIMIT) {
         throw new HostError("hydra_graph", "Hydra evaluator result exceeds 64 KiB.");
       }
-      const result = JSON.parse(raw) as { error?: { code?: string; message?: string; location?: unknown } };
-      if (result?.error) {
-        const { code, message, location } = result.error;
-        throw new HostError(code === "hydra_syntax" || code === "hydra_unsupported" ? code : "hydra_evaluation",
-          typeof message === "string" ? message.slice(0, 2048) : "The Hydra patch could not be evaluated.", undefined, [],
-          validHydraLocation(location, source.split(/\r\n|[\n\r\u2028\u2029]/)) ? location : undefined);
-      }
-      return compileHydra(result, source);
+      const result: unknown = JSON.parse(raw);
+      const error = parseHydraWorkerError(result, source);
+      if (error) throw new HostError(error.code, error.message, undefined, [], error.location);
+      const compilation = compileHydra(result, source, legacy);
+      if (!compilation.directWgsl) return compilation;
+      return { ...compilation, legacyArtifact: () => compileHydra(result, source, true) };
     } catch (error) {
       const contents = window?.webContents;
       if (pid && contents && !contents.isDestroyed() && !contents.isCrashed() && contents.getOSProcessId() === pid && distinct(pid)) {
         contents.forcefullyCrashRenderer();
       }
       if (error instanceof HostError) throw error;
-      throw new HostError("hydra_evaluation", error instanceof Error ? error.message : "The Hydra evaluator failed.");
+      throw new HostError(error instanceof UnsupportedHydraOperation ? "hydra_unsupported" : "hydra_evaluation",
+        error instanceof Error ? error.message : "The Hydra evaluator failed.");
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", cancel);

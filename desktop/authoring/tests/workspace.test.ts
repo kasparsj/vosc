@@ -4,7 +4,7 @@ import { X509Certificate } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer, type TLSSocket } from "node:tls";
@@ -1011,14 +1011,16 @@ test("a definitive typed-control renderer loss clears the live preview immediate
 });
 
 const HYDRA = 'osc(11, 0, 0.7).blend(osc(7, 0, 1.1), param("mix", 0.5)).rotate(17).out();';
-const compilePatch = (text: string) => compileHydra(evaluateHydraPatch(text), text);
+const CUSTOM_GLSL = 'setFunction({ name: "identityColor", type: "color", inputs: [], glsl: "return _c0;" });\n';
+const COMPATIBILITY_HYDRA = CUSTOM_GLSL + HYDRA;
+const compilePatch = (text: string, legacy = false) => compileHydra(evaluateHydraPatch(text), text, legacy);
 const candidateCalls = (host: FixtureHost) =>
   host.requested.filter(({ method }) => method === "run.prepare" || method === "run.commit");
 
 test("Hydra keeps an existing patch's local o1 declaration and source locations", () => {
   const source = "const o1 = osc();\no1.out();";
   assert.deepEqual(compilePatch(source), compilePatch("const a1 = osc();\na1.out();"));
-  assert(compilePatch(source).spans.some(span => span.location?.line === 1 && span.location.column === 12));
+  assert(compilePatch(source, true).spans.some(span => span.location?.line === 1 && span.location.column === 12));
   const invalid = "const o1 = osc();\no1.src().out();";
   assert.throws(() => compilePatch(invalid), error => {
     assert(error instanceof Error);
@@ -1032,10 +1034,14 @@ test("Hydra compiler maps helper operations, sorts reachable uniforms and bounds
   const result = compilePatch(animated);
   assert.deepEqual(result, compilePatch(animated));
   assert.match(result.fragment, /^#version 330\nuniform float time;\nuniform vec2 resolution;\nuniform float u_hydra_mix = 0.5;/);
-  assert.match(result.fragment, /vec2 st = gl_FragCoord.xy \/ resolution;/);
-  assert.match(result.fragment, /hydraColor = blend\(osc\(rotate\(rotate\(rotate\(st/);
-  assert.match(result.fragment, /clamp\(u_hydra_mix, 0.0, 1.0\)/);
-  assert(result.spans.some(span => span.location?.line === 2));
+  assert.match(result.fragment, /hydraColor = voscShade\(gl_FragCoord.xy \/ resolution,/);
+  assert.match(result.fragment, /clamp\( u_hydra_mix, 0.0, 1.0 \)/);
+  assert.match(result.directWgsl?.fragment ?? "", /^\/\/ VOSC Hydra defaults: u_hydra_mix=0.5\n/);
+  assert.match(result.directWgsl?.fragment ?? "", /@align\(16\) u_hydra_mix: f32/);
+  assert.match(result.directWgsl?.fragment ?? "", /return voscShade\(st, voscFrame.time, voscFrame.resolution, voscControls.u_hydra_mix\);/);
+  assert.deepEqual(result.spans, []);
+  assert.deepEqual(result.directWgsl?.spans, []);
+  assert(compilePatch(animated, true).spans.some(span => span.location && span.location.line > 0));
   assert.doesNotMatch(compilePatch('param("unused", 0.4); osc().out();').fragment, /u_hydra_unused/);
   assert.throws(() => compilePatch('param("x", 0.4); param("x", 0.5); osc().out();'), /Conflicting/);
   assert.throws(() => compilePatch("osc().out(0);"), /out\(\) or out\(o0\)/);
@@ -1046,17 +1052,17 @@ test("Hydra compiler maps helper operations, sorts reachable uniforms and bounds
   assert.throws(() => compilePatch("let x = osc(); for(let i = 0; i < 32; i++) x = x.rotate(); x.out();"), /depth 32/);
   assert.throws(() => compilePatch("let x = osc(); for(let i = 0; i < 7; i++) x = x.blend(x); x.out();"), /128 operations/);
   assert.throws(() => compilePatch("for(let i = 0; i < 17; i++) param('x' + i, 0); osc().out();"), /16 parameters/);
-  const program = evaluateHydraPatch(HYDRA);
-  assert("functions" in program);
-  assert.throws(() => compileHydra({ ...program, colorExpression: "sampler2D(st)" }, HYDRA), /Invalid Triode/);
+  const graph = evaluateHydraPatch(COMPATIBILITY_HYDRA);
+  assert.throws(() => compileHydra({ ...graph, colorExpression: "sampler2D(st)" }, COMPATIBILITY_HYDRA), /Invalid Hydra graph/);
   assert.throws(() => compilePatch("try { osc().out(0); } catch {} osc().out();"), /exactly one/);
   assert.throws(() => compilePatch("osc([1, 2]).out();"), /array sequences/);
   assert.throws(() => compilePatch("osc().src().out();"), /Unsupported Hydra/);
   assert.throws(() => compilePatch("osc().blend(osc(), () => 1).out();"), /Frame callbacks/);
   assert.throws(() => compilePatch('setFunction({name:"tint",type:"color",inputs:[],glsl:"return texture(s0, st);"}); osc().out();'), /dependency/);
   const reused = compilePatch('const a = osc(1e-38); a.rotate(9).blend(a.rotate(7)).out();').fragment;
-  assert.match(reused, /blend\(osc\(rotate\(st, 9.0,[^,]*\), [\d.e-]+, [^,]*, 0\.0\), osc\(rotate\(st, 7\.0/);
-  assert.match(reused, /9\.999999350456404e-39/);
+  assert.match(reused, /9\.0 \* 0\.017453/);
+  assert.match(reused, /7\.0 \* 0\.017453/);
+  assert.match(reused, /1e-38/);
   assert.doesNotMatch(reused, /offset\/frequency/);
   const commentBody = '// A comment with vec4 tint(vec4 _c0)\nreturn _c0;';
   const colorPatch = (name: string, inputs: unknown[], glsl: string) =>
@@ -1079,9 +1085,9 @@ test("Hydra compiler maps helper operations, sorts reachable uniforms and bounds
     assert.equal(patchErrorLocation(error, unsupported)?.line, 2);
     return true;
   });
-  const badFunctions = program.functions.map((fn, index) =>
-    index ? fn : { ...fn, source: fn.source.replace("float frequency", "vec2 frequency") });
-  assert.throws(() => compileHydra({ ...program, functions: badFunctions }, HYDRA), /Invalid Triode shader function inputs/);
+  const custom = [{ ...graph.custom[0], definition: { ...graph.custom[0].definition,
+    inputs: [{ name: "bad", type: "vec2", default: 1 }] } }];
+  assert.throws(() => compileHydra({ ...graph, custom }, COMPATIBILITY_HYDRA), /invalid custom color input/);
 });
 
 test("Hydra emits a guarded previous-frame sample for its single output", () => {
@@ -1089,14 +1095,17 @@ test("Hydra emits a guarded previous-frame sample for its single output", () => 
   assert.deepEqual(direct, compilePatch("\nsrc(o0).out();"));
   assert.match(direct.fragment, /^#version 330\n#ifndef VOSC_SELF_FEEDBACK\n#error VOSC self-feedback requires a matching renderer\n#endif\nuniform sampler2D u_vosc_previous;/);
   assert.match(direct.fragment, /return texture\(u_vosc_previous, st\);/);
-  assert.match(direct.fragment, /hydraColor = voscPrevious\(st\);/);
-  assert.equal(direct.spans.length, 2);
-  for (const span of direct.spans) assert.equal(span.location?.line, 2);
+  assert.match(direct.fragment, /return voscPrevious\( st \);/);
+  assert.deepEqual(direct.spans, []);
+  assert.equal(compilePatch("\nsrc(o0).out();", true).spans[0].location?.line, 2);
 
   const blended = compilePatch("osc().blend(src(o0).rotate(12), 0.25).blend(src(o0), 0.5).out(o0);");
-  assert.match(blended.fragment, /blend\(blend\(osc\(.+voscPrevious\(rotate\(st, 12\.0, 0\.0\)\), 0\.25\), voscPrevious\(st\), 0\.5\)/);
+  assert.match(blended.fragment, /voscPrevious\(.*12\.0|12\.0 \* 0\.017453/);
+  assert.match(blended.directWgsl?.fragment ?? "", /@group\(0\) @binding\(2\) var voscHistory: texture_2d<f32>;/);
+  assert.match(blended.directWgsl?.fragment ?? "", /textureLoad\(voscHistory, low, 0\)/);
+  assert.doesNotMatch(blended.directWgsl?.fragment ?? "", /voscPrevious\( fract/);
   assert.equal(blended.fragment.match(/uniform sampler2D/g)?.length, 1);
-  assert.equal(blended.fragment.match(/vec4 voscPrevious\(/g)?.length, 1);
+  assert.equal(blended.fragment.match(/vec4 voscPrevious\s*\(/g)?.length, 1);
   assert.doesNotMatch(compilePatch("src(o0); osc().out(o0);").fragment, /VOSC_SELF_FEEDBACK/);
 
   for (const patch of ["src().out();", "src(o0, o0).out();", "src({}).out();", "src('camera').out();"]) {
@@ -1109,12 +1118,10 @@ test("Hydra emits a guarded previous-frame sample for its single output", () => 
   assert.throws(() => compilePatch('setFunction({name:"tint",type:"color",inputs:[],' +
     'glsl:"return texture(u_vosc_previous, _c0.xy);"}); src(o0).tint().out();'), /unsupported custom color dependency/i);
 
-  const patch = "src(o0).out();";
-  const program = evaluateHydraPatch(patch);
-  assert("functions" in program);
-  assert.throws(() => compileHydra({ ...program, feedback: null }, patch), /Invalid Triode/);
-  assert.throws(() => compileHydra({ ...program, feedback: { location: null, source: "untrusted" } }, patch),
-    /Invalid Triode previous-frame source/);
+  const patch = CUSTOM_GLSL + "src(o0).out();";
+  const graph = evaluateHydraPatch(patch);
+  const nodes = [{ ...graph.nodes[0], source: "untrusted" }];
+  assert.throws(() => compileHydra({ ...graph, nodes }, patch), /Invalid Hydra graph/);
 });
 
 const TWO_OUTPUT_HYDRA = [
@@ -1164,14 +1171,11 @@ test("Hydra rejects unbounded or malformed two-output graphs", () => {
   assert.throws(() => compilePatch(`setFunction({name:"tint",type:"color",inputs:[],glsl:${JSON.stringify(markerBody)}});
     src(o0).tint().out(); src(o0).out(o1);`), /pass framing/);
 
-  const program = evaluateHydraPatch(TWO_OUTPUT_HYDRA);
-  assert("passes" in program && program.passes);
-  const [previous, current] = program.passes;
-  assert.throws(() => compileHydra({ passes: [previous] }, TWO_OUTPUT_HYDRA), /two-output compiler result/);
-  assert.throws(() => compileHydra({ passes: [previous, current], feedback: null }, TWO_OUTPUT_HYDRA), /two-output compiler result/);
-  const altered = { ...current, uniforms: current.uniforms.map(uniform => uniform.name === "u_hydra_shared" ?
-    { ...uniform, value: 0.5 } : uniform) };
-  assert.throws(() => compileHydra({ passes: [previous, altered] }, TWO_OUTPUT_HYDRA), /Conflicting defaults/);
+  const graph = evaluateHydraPatch(TWO_OUTPUT_HYDRA);
+  assert.throws(() => compileHydra({ ...graph, display: graph.nodes.length }, TWO_OUTPUT_HYDRA), /invalid operation reference/);
+  assert.throws(() => compileHydra({ ...graph, feedback: null }, TWO_OUTPUT_HYDRA), /unexpected graph structure/);
+  assert.throws(() => compileHydra({ ...graph, parameters: [...graph.parameters, ["shared", 0.5]] }, TWO_OUTPUT_HYDRA),
+    /duplicate parameter ID/);
 });
 
 test("Hydra saves, exports and restores the accepted two-output artifact without re-evaluating", async () => {
@@ -1270,17 +1274,21 @@ test("Feedback Echo stays cold until manual Run and retains accepted GLSL across
     const saved = JSON.parse(await readFile(path, "utf8"));
     assert.equal(saved.accepted.hydra.patch.digest, hash(patch));
     assert.equal(saved.accepted.hydra.generatedDigest, generated.digest);
-    assert.equal(saved.accepted.hydra.version, 2);
+    assert.equal(saved.accepted.hydra.version, 3);
     assert.equal(saved.accepted.hydra.compilerId, TRIODE_COMPILER_ID);
     assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted,
-      hydra: { ...saved.accepted.hydra, version: 3 } } }), /provenance/);
+      hydra: { ...saved.accepted.hydra, emitterVersion: 2 } } }), /provenance/);
     assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted,
       hydra: { ...saved.accepted.hydra, compilerId: "unpinned" } } }), /provenance/);
     assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted,
       hydra: { ...saved.accepted.hydra, generatedDigest: hash("different") } } }), /provenance/);
+    assert.deepEqual(saved.accepted.hydra.spans, []);
     const invalid = structuredClone(saved);
-    invalid.accepted.hydra.spans[0].lastLine = 99999;
+    invalid.accepted.hydra.spans = [{ firstLine: 1, lastLine: 99999, location: null }];
     assert.throws(() => parseDocument(invalid), /provenance/);
+    invalid.accepted.hydra.spans = [{ firstLine: 1, lastLine: generated.source.split("\n").length,
+      location: { line: 1, column: 1 } }];
+    assert.deepEqual(parseDocument(invalid).accepted?.hydra?.spans, []);
     invalid.accepted.hydra.spans = saved.accepted.hydra.spans;
     invalid.accepted.hydra.patch.digest = hash("corrupt patch");
     assert.throws(() => parseDocument(invalid), /digest/);
@@ -1335,7 +1343,7 @@ test("Legacy M4 accepted GLSL and OSC mappings survive Restore before the first 
     const migrated = join(temporary, "triode.vosc-draft");
     await workspace.save(migrated);
     const upgraded = parseDocument(JSON.parse(await readFile(migrated, "utf8")));
-    assert.equal(upgraded.accepted?.hydra?.version, 2);
+    assert.equal(upgraded.accepted?.hydra?.version, 3);
     assert.deepEqual(upgraded.accepted?.project.bindings, artifact.project.bindings);
   } finally {
     await rm(temporary, { recursive: true, force: true });
@@ -1570,12 +1578,14 @@ test("Hydra cancellation after evaluation prevents admission after native reflec
   host.state.lease = "prior-native-lease";
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  host.onReflect = async state => {
-    entered.resolve();
-    await release.promise;
-    return state;
-  };
-  const workspace = new Workspace(host as unknown as HostClient, async text => compilePatch(text));
+  const workspace = new Workspace(host as unknown as HostClient, async text => {
+    host.onReflect = async state => {
+      entered.resolve();
+      await release.promise;
+      return state;
+    };
+    return compilePatch(text);
+  });
   await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
   const pending = workspace.run();
   await entered.promise;
@@ -1610,7 +1620,7 @@ test("WGSL Run and Restore send accepted bytes explicitly as WGSL and save worki
     assert.equal(initialPrepare.params.language, "wgsl");
     assert.equal(initialPrepare.params.source, source.base64);
     assert.equal(initialPrepare.params.sha256, source.digest);
-    assert.throws(() => workspace.captureExport(), { code: "export_unsupported" });
+    assert.equal(accepted.document?.acceptedArtifact?.replayAvailable, true);
 
     const draft = accepted.document!;
     const broken = draft.source.text.replace("vec4f(uv, 0., 1.)", "missing()");
@@ -1634,6 +1644,13 @@ test("WGSL Run and Restore send accepted bytes explicitly as WGSL and save worki
     assert.equal(reopened.document?.source.text, broken);
     assert.equal(reopened.document?.language, "wgsl");
     assert.equal(reopened.document?.acceptedArtifact?.sourceDigest, source.digest);
+    const replayPath = await workspace.export(savedAt);
+    const manifest = JSON.parse(await readFile(replayPath, "utf8"));
+    assert.equal(manifest.version, 3);
+    assert.equal(manifest.backend, "webgpu");
+    assert.equal(manifest.replay.profile, "wgsl-v1");
+    assert.equal(manifest.replay.shader.sha256, source.digest);
+    assert.deepEqual(await readFile(join(dirname(replayPath), "draft.wgsl")), imported);
     host.compileError = null;
     const restored = await workspace.restore();
     assert.equal(restored.run.phase, "drawn");
@@ -1714,7 +1731,7 @@ for (const language of ["glsl", "hydra-js"] as const) {
   test(`Translated ${language} saves editable and compiled identities and restores only the pinned artifact`, async () => {
     const host = new FixtureHost();
     host.state.webgpuAuto = true;
-    const emitted = compilePatch(HYDRA);
+    const emitted = compilePatch(COMPATIBILITY_HYDRA);
     let evaluations = 0;
     const workspace = new Workspace(host as unknown as HostClient, async () => {
       evaluations++;
@@ -1722,7 +1739,7 @@ for (const language of ["glsl", "hydra-js"] as const) {
     });
     const pathRoot = await mkdtemp(join(tmpdir(), "vosc-translated-"));
     const path = join(pathRoot, "Translated.vosc-draft");
-    const editable = language === "glsl" ? SOURCE : sourceWithText(SOURCE, HYDRA);
+    const editable = language === "glsl" ? SOURCE : sourceWithText(SOURCE, COMPATIBILITY_HYDRA);
     const input = language === "glsl" ? SOURCE : sourceWithText(SOURCE, emitted.fragment);
     try {
       await workspace.openSource(editable, language);
@@ -1784,6 +1801,259 @@ for (const language of ["glsl", "hydra-js"] as const) {
   });
 }
 
+test("translated replay uses the WGSL bytes from the accepted draw receipt", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  const wgsl = "@fragment fn main() -> @location(0) vec4f { return vec4f(0.5); }\n";
+  host.translation.artifactDigest = hash(Buffer.from(wgsl));
+  host.corruptRunReceipt = ({ receipt }) => {
+    if (receipt?.result) receipt.result.translated_wgsl = wgsl;
+  };
+  const output = await mkdtemp(join(tmpdir(), "vosc-accepted-translated-"));
+  const workspace = new Workspace(host as unknown as HostClient);
+  try {
+    await workspace.openSource(SOURCE, "glsl");
+    const run = await workspace.run();
+    assert.equal(run.run.phase, "drawn");
+    assert.equal(run.document?.acceptedArtifact?.replayAvailable, true);
+    setSource(workspace, "bad working GLSL");
+    const path = join(output, "translated.vosc-draft");
+    await workspace.save(path);
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(saved.accepted.translatedWgsl.digest, host.translation.artifactDigest);
+    assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted,
+      translatedWgsl: sourceWithText(SOURCE, "different WGSL") } }), { code: "invalid_project" });
+    await workspace.open(path);
+    const recipe = await workspace.export(output);
+    const manifest = JSON.parse(await readFile(recipe, "utf8"));
+    assert.equal(manifest.replay.profile, "glsl-translated-wgsl-v1");
+    assert.equal(manifest.replay.translation.compiler_sha256, host.translation.compilerIdentity);
+    assert.equal(manifest.replay.shader.sha256, host.translation.artifactDigest);
+    assert.equal(await readFile(join(dirname(recipe), "draft.wgsl"), "utf8"), wgsl);
+    assert.deepEqual(await readFile(join(dirname(recipe), "original.frag")), SOURCE_BYTES);
+  } finally {
+    await rm(output, { recursive: true, force: true });
+  }
+});
+
+const directHydraResult = () => ({ ...compilePatch(HYDRA), directWgsl: {
+  fragment: "// VOSC Hydra defaults:\n@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.5); }\n",
+  spans: [{ firstLine: 2, lastLine: 2, location: { line: 1, column: 1 } }],
+} });
+
+for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).out();', true]] as const) {
+  test(`Fresh host capabilities preserve older Hydra translation (${feedback ? "feedback" : "ordinary"})`, async () => {
+    const host = new FixtureHost();
+    host.state.webgpuAuto = true;
+    host.state.hydraTslWgsl = true;
+    host.state.hydraSelfFeedback = true;
+    host.state.backend = "webgpu";
+    const evaluated: boolean[] = [];
+    const workspace = new Workspace(host as unknown as HostClient, async (text, _signal, legacy = false) => {
+      evaluated.push(legacy);
+      return compilePatch(text, legacy);
+    });
+    await workspace.openSource(sourceWithText(SOURCE, source), "hydra-js");
+    await workspace.reflect();
+    host.state.epoch = "older-renderer-epoch";
+    host.state.backend = "opengl";
+    host.state.webgpuTranslation = true;
+    delete host.state.hydraTslWgsl;
+    const result = await workspace.run();
+    const prepare = candidateCalls(host)[0];
+    assert.deepEqual(evaluated, [true]);
+    assert.equal(result.run.phase, "drawn");
+    assert.equal(result.reflected?.backend, "webgpu");
+    assert.equal(prepare.params.backend, "auto");
+    assert.equal(prepare.params.shaderProfile, undefined);
+    assert.equal(prepare.params.translationProfile, feedback ? "hydra-self-feedback-v1" : undefined);
+    assert.equal(prepare.params.sha256, hash(Buffer.from(compilePatch(source, true).fragment)));
+  });
+}
+
+test("Hydra refuses admission when the renderer changes during evaluation", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const workspace = new Workspace(host as unknown as HostClient, async (text, _signal, legacy = false) => {
+    assert.equal(legacy, false);
+    host.state.epoch = "new-renderer-epoch";
+    delete host.state.hydraTslWgsl;
+    return compilePatch(text);
+  });
+  await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+  const result = await workspace.run();
+  assert.equal(result.run.phase, "failed");
+  assert.equal(result.run.problems[0]?.code, "state_mismatch");
+  assert.equal(candidateCalls(host).length, 0);
+});
+
+test("Cancelling Hydra while checking cold capabilities does not evaluate or prepare a patch", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient, async () => assert.fail("Cancelled Hydra was evaluated"));
+  await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  host.onReflect = async state => { entered.resolve(); await release.promise; return state; };
+  const run = workspace.run();
+  await entered.promise;
+  assert.equal((await workspace.cancelRun()).run.phase, "idle");
+  release.resolve();
+  assert.equal((await run).run.phase, "idle");
+  assert.equal(candidateCalls(host).length, 0);
+});
+
+test("Direct Hydra WGSL pins the drawn bytes and retains separate Generated GLSL across Save and Restore", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const emitted = directHydraResult();
+  let evaluations = 0;
+  const workspace = new Workspace(host as unknown as HostClient, async () => { evaluations++; return emitted; });
+  const pathRoot = await mkdtemp(join(tmpdir(), "vosc-hydra-tsl-"));
+  const path = join(pathRoot, "Direct Hydra.vosc-draft");
+  const wgsl = sourceWithText(SOURCE, emitted.directWgsl.fragment);
+  const glsl = sourceWithText(SOURCE, emitted.fragment);
+  try {
+    await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+    const result = await workspace.run();
+    assert.equal(result.run.phase, "drawn");
+    assert.equal(result.document?.language, "hydra-js");
+    assert.equal(result.reflected?.sourceDigest, wgsl.digest);
+    assert.equal(result.document?.acceptedArtifact?.generated?.digest, glsl.digest);
+    const prepared = host.requested.find(call => call.method === "run.prepare");
+    assert.equal(prepared?.params.language, "wgsl");
+    assert.equal(prepared?.params.shaderProfile, "hydra-tsl-wgsl-v1");
+    assert.equal(prepared?.params.source, wgsl.base64);
+    assert.equal(prepared?.params.translationProfile, undefined);
+
+    setSource(workspace, "broken Hydra working text");
+    await workspace.save(path);
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(saved.accepted.hydra.version, 3);
+    assert.equal(saved.accepted.project.source.digest, wgsl.digest);
+    assert.equal(saved.accepted.hydra.glslCompanion.digest, glsl.digest);
+    assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted,
+      hydra: { ...saved.accepted.hydra, glslCompanion: wgsl } } }), { code: "invalid_project" });
+    await workspace.open(path);
+    const replayPath = await workspace.export(pathRoot);
+    const manifest = JSON.parse(await readFile(replayPath, "utf8"));
+    assert.equal(manifest.replay.profile, "hydra-tsl-wgsl-v1");
+    assert.equal(manifest.replay.original.sha256, hash(Buffer.from(HYDRA)));
+    assert.equal(manifest.replay.shader.sha256, wgsl.digest);
+    assert.equal(await readFile(join(dirname(replayPath), "original.js"), "utf8"), HYDRA);
+    assert.deepEqual(await readFile(join(dirname(replayPath), "draft.wgsl")), Buffer.from(wgsl.base64, "base64"));
+    host.state.hydraTslWgsl = false;
+    assert.equal((await workspace.restore()).run.problems[0]?.code, "hydra_tsl_unavailable");
+    assert.equal(host.requested.filter(call => call.method === "run.prepare").length, 1);
+    host.state.hydraTslWgsl = true;
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn");
+    assert.equal(restored.document?.source.text, "broken Hydra working text");
+    assert.equal(restored.reflected?.sourceDigest, wgsl.digest);
+    assert.equal(evaluations, 1);
+    const generated = restored.run.attempt?.generated;
+    assert.ok(generated);
+    const editable = await workspace.openGeneratedDraft(generated.selection, async () => true);
+    assert.equal(editable.document?.language, "glsl");
+    assert.equal(editable.document?.source.digest, glsl.digest);
+  } finally {
+    await rm(pathRoot, { recursive: true, force: true });
+  }
+});
+
+for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).out();', true]] as const) {
+  test(`Cold older renderer keeps automatic compatibility translation (${feedback ? "feedback" : "ordinary"})`, async () => {
+    const host = new FixtureHost();
+    host.state.webgpuAuto = true;
+    host.state.hydraTslWgsl = true;
+    host.state.hydraSelfFeedback = true;
+    host.state.webgpuTranslation = true;
+    const legacy = compilePatch(source, true);
+    let evaluations = 0;
+    let legacyCompilations = 0;
+    const workspace = new Workspace(host as unknown as HostClient, async (_source, _signal, compatibility) => {
+      assert.equal(compatibility, false);
+      evaluations++;
+      return { ...directHydraResult(), legacyArtifact: () => { legacyCompilations++; return legacy; } };
+    });
+    host.onValidate = async () => {
+      host.onValidate = undefined;
+      host.state.backend = "opengl";
+      host.state.hydraTslWgsl = false;
+      throw new HostError("hydra_tsl_unavailable", "Private child does not support direct WGSL.");
+    };
+    await workspace.openSource(sourceWithText(SOURCE, source), "hydra-js");
+    const result = await workspace.run();
+    const [probe, fallback] = candidateCalls(host);
+    assert.equal(probe.params.shaderProfile, "hydra-tsl-wgsl-v1");
+    assert.equal(fallback.params.shaderProfile, undefined);
+    assert.equal(fallback.params.backend, "auto");
+    assert.equal(fallback.params.sha256, hash(Buffer.from(legacy.fragment)));
+    assert.equal(fallback.params.translationProfile, feedback ? "hydra-self-feedback-v1" : undefined);
+    assert.equal(result.run.phase, "drawn");
+    assert.equal(result.reflected?.backend, "webgpu");
+    assert.equal(evaluations, 1);
+    assert.equal(legacyCompilations, 1);
+  });
+}
+
+test("Cold renderer without a translator retains the direct Hydra GLSL companion", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const emitted = directHydraResult();
+  host.onValidate = async () => {
+    host.onValidate = undefined;
+    host.state.backend = "opengl";
+    host.state.hydraTslWgsl = false;
+    host.state.webgpuTranslation = false;
+    throw new HostError("hydra_tsl_unavailable", "Private child only supports OpenGL.");
+  };
+  const workspace = new Workspace(host as unknown as HostClient, async () => ({ ...emitted,
+    legacyArtifact: () => assert.fail("No translator is available for compatibility GLSL") }));
+  await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+  const result = await workspace.run();
+  const [probe, fallback] = candidateCalls(host);
+  assert.equal(probe.params.shaderProfile, "hydra-tsl-wgsl-v1");
+  assert.equal(fallback.params.backend, "opengl");
+  assert.equal(fallback.params.sha256, hash(Buffer.from(emitted.fragment)));
+  assert.equal(result.run.phase, "drawn");
+  assert.equal(result.reflected?.backend, "opengl");
+});
+
+for (const outcome of ["capability miss", "invalid WGSL", "stale host"] as const) {
+  test(`Fresh Hydra Run retries GLSL only for a settled capability miss (${outcome})`, async () => {
+    const host = new FixtureHost();
+    host.state.webgpuAuto = true;
+    host.state.hydraTslWgsl = true;
+    host.autoBackend = "opengl";
+    const emitted = directHydraResult();
+    host.onValidate = async () => {
+      host.onValidate = undefined;
+      if (outcome === "stale host") host.state.revision++;
+      throw new HostError(outcome === "invalid WGSL" ? "shader_failed" : "hydra_tsl_unavailable", outcome);
+    };
+    const workspace = new Workspace(host as unknown as HostClient, async () => emitted);
+    await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+    const result = await workspace.run();
+    const writes = host.requested.filter(call => call.method === "run.prepare");
+    assert.equal(writes[0]?.params.shaderProfile, "hydra-tsl-wgsl-v1");
+    if (outcome === "capability miss") {
+      assert.equal(writes.length, 2);
+      assert.notEqual(writes[0]?.id, writes[1]?.id);
+      assert.equal(writes[1]?.params.sha256, hash(Buffer.from(emitted.fragment)));
+      assert.equal(writes[1]?.params.shaderProfile, undefined);
+      assert.equal(result.run.phase, "drawn");
+    } else {
+      assert.equal(writes.length, 1);
+      assert.equal(result.run.phase, "failed");
+      assert.equal(result.run.problems[0]?.code, outcome === "invalid WGSL" ? "shader_failed" : "state_mismatch");
+      assert.equal(host.mutations, 0);
+    }
+  });
+}
+
 test("Only compiler-owned single-output Hydra history selects translation on Run and Restore", async () => {
   const host = new FixtureHost();
   host.state.webgpuAuto = true;
@@ -1793,7 +2063,7 @@ test("Only compiler-owned single-output Hydra history selects translation on Run
     evaluations++;
     return compilePatch(text);
   });
-  const patch = feedbackExampleSource();
+  const patch = sourceWithText(SOURCE, CUSTOM_GLSL + Buffer.from(feedbackExampleSource().base64, "base64").toString("utf8"));
   const profile = "hydra-self-feedback-v1";
   const directory = await mkdtemp(join(tmpdir(), "vosc-translated-feedback-"));
   const path = join(directory, "Feedback.vosc-draft");
@@ -1846,7 +2116,7 @@ for (const [detection, language] of [["reflect", "glsl"], ["manual Run", "hydra-
     const host = new FixtureHost();
     host.state.webgpuAuto = true;
     const workspace = new Workspace(host as unknown as HostClient, async text => compilePatch(text));
-    await workspace.openSource(language === "glsl" ? SOURCE : sourceWithText(SOURCE, HYDRA), language);
+    await workspace.openSource(language === "glsl" ? SOURCE : sourceWithText(SOURCE, COMPATIBILITY_HYDRA), language);
     const initial = await workspace.run();
     assert.equal(initial.document?.acceptedArtifact?.backend, "webgpu");
     assert.ok(initial.drawnReceipt);
@@ -1883,7 +2153,7 @@ for (const [detection, language] of [["reflect", "glsl"], ["manual Run", "hydra-
     assert.equal(host.mutations, 1);
     const prepare = candidateCalls(host).at(-1)!;
     assert.equal(prepare.method, "run.prepare");
-    assert.equal(prepare.params.backend, "auto");
+    assert.equal(prepare.params.backend, language === "hydra-js" ? "opengl" : "auto");
     assert.notEqual(prepare.params.lease, initial.reflected?.lease);
 
     host.compileError = null;
@@ -1972,7 +2242,7 @@ test("Editor refuses a translated activation carrying a different artifact diges
 test("Translated diagnostics keep original GLSL lines and map emitted Hydra spans", async () => {
   const host = new FixtureHost();
   host.state.webgpuAuto = true;
-  const patch = "\n" + HYDRA;
+  const patch = CUSTOM_GLSL + HYDRA;
   const emitted = compilePatch(patch);
   const span = emitted.spans.find(entry => entry.location?.line === 2)!;
   const workspace = new Workspace(host as unknown as HostClient, async () => emitted);
@@ -1981,5 +2251,30 @@ test("Translated diagnostics keep original GLSL lines and map emitted Hydra span
     diagnostics: [{ message: "unresolved identifier", line: span.firstLine }] });
   const failed = await workspace.run();
   assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: "unresolved identifier",
-    generatedLine: span.firstLine, ...span.location });
+    generatedLanguage: "glsl", generatedLine: span.firstLine, ...span.location });
+});
+
+test("Direct Hydra diagnostics show the generated WGSL location without suggesting a patch line", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const workspace = new Workspace(host as unknown as HostClient, async () => directHydraResult());
+  await workspace.openSource(sourceWithText(SOURCE, "osc()\n  .rotate()\n  .out();"), "hydra-js");
+  const diagnostic = "WGSL shader module: Error while parsing WGSL: :2:3 error: bad generated declaration";
+  host.compileError = reportedError({ code: "shader_failed", message: "WGSL compile failed.",
+    diagnostics: [{ message: diagnostic }] });
+  const failed = await workspace.run();
+  assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: diagnostic,
+    generatedLanguage: "wgsl", generatedLine: 2 });
+});
+
+test("A Hydra evaluator error without a location is displayed as text only", async () => {
+  const host = new FixtureHost();
+  const message = "ERROR: 0:2:1: fixture evaluator error";
+  const workspace = new Workspace(host as unknown as HostClient, async () => {
+    throw new HostError("hydra_evaluation", message);
+  });
+  await workspace.openSource(sourceWithText(SOURCE, "osc()\n  .rotate()\n  .out();"), "hydra-js");
+  const failed = await workspace.run();
+  assert.deepEqual(failed.run.problems, [{ code: "hydra_evaluation", message }]);
 });

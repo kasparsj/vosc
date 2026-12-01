@@ -95,6 +95,7 @@ export interface WebGpuFeedbackFrame extends WebGpuFeedbackDescriptor {
 }
 export type TranslationIdentity = { artifactDigest: string; compilerIdentity: string };
 export const HYDRA_FEEDBACK_PROFILE = "hydra-self-feedback-v1";
+export const HYDRA_TSL_WGSL_PROFILE = "hydra-tsl-wgsl-v1";
 export type AcceptedRendering = { backend: "opengl" } |
   ({ backend: "webgpu" } & (TranslationIdentity | { artifactDigest?: never; compilerIdentity?: never }));
 
@@ -109,7 +110,9 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   frame?: number;
   backend?: DraftBackend;
   webgpuAuto?: boolean;
+  webgpuTranslation?: boolean;
   hydraSelfFeedback?: boolean;
+  hydraTslWgsl?: boolean;
   webgpuControls?: boolean;
   selfFeedback?: WebGpuFeedbackFrame;
   receipt?: DrawReceipt;
@@ -177,7 +180,12 @@ export interface MappingConflict {
   message: string;
 }
 export type RunMode = "manual" | "automatic";
-export interface RunProblem extends Diagnostic { line?: number; column?: number; generatedLine?: number }
+export interface RunProblem extends Diagnostic {
+  line?: number;
+  column?: number;
+  generatedLine?: number;
+  generatedLanguage?: "glsl" | "wgsl";
+}
 export type GeneratedSourceSelection = {
   documentId: string;
   generation: number;
@@ -207,7 +215,8 @@ export function isDraftLanguage(value: unknown): value is DraftLanguage {
   return value === "glsl" || value === "hydra-js" || value === "wgsl";
 }
 export type HydraProvenance = ({ version: 1; emitterVersion: 1 } |
-  { version: 2; emitterVersion: 2; compilerId: string }) & {
+  { version: 2; emitterVersion: 2; compilerId: string } |
+  { version: 3; emitterVersion: 3; compilerId: string; glslCompanion?: DraftSource }) & {
   patch: DraftSource;
   generatedDigest: string;
   spans: HydraSpan[];
@@ -219,6 +228,7 @@ export interface AcceptedArtifact {
   signatures: ControlSignature[];
   language?: "wgsl";
   rendering?: AcceptedRendering;
+  translatedWgsl?: DraftSource;
   hydra?: HydraProvenance;
   callbackValue?: number;
 }
@@ -255,6 +265,7 @@ export interface DocumentView {
     revision: number | null;
     saved: boolean;
     stale: boolean;
+    replayAvailable: boolean;
     backend?: DraftBackend;
     generated?: GeneratedSource;
   } | null;

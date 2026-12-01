@@ -17,8 +17,55 @@ spec = importlib.util.spec_from_file_location("authoring_build", SCRIPTS / "buil
 authoring = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(authoring)
 
+PACKAGING = SCRIPTS.parent / "desktop" / "authoring" / "scripts"
+sys.path.insert(0, str(PACKAGING))
+import package_macos
+
 
 class AuthoringBuildTests(unittest.TestCase):
+    def test_private_package_stages_only_pinned_three_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            desktop = Path(directory)
+            materials = desktop / "build/triode/source"
+            path = "node_modules/three/build/three.tsl.js"
+            three = materials / path
+            three.parent.mkdir(parents=True)
+            three.write_bytes(b"pinned Three TSL module")
+            pin = {"bundleSha256": "test-bundle", "compilerInputs": [path],
+                   "distribution": "private-qualification-only", "externalDistribution": "pending-disposition",
+                   "sourceSha256": {path: package_macos.digest(three)}}
+            pin_file = desktop / "triode-compiler-pin.json"
+            pin_file.write_text(json.dumps(pin))
+
+            def setup_resources(name):
+                resources = desktop / name
+                app = resources / "app"
+                app.mkdir(parents=True)
+                worker = app / "hydra-worker.js"
+                worker.write_bytes(b"private Editor worker")
+                compiler_host = app / "main.cjs"
+                compiler_host.write_bytes(b"trusted compiler host")
+                (app / "triode-compiler-audit.json").write_text(json.dumps({
+                    "bundleSha256": pin["bundleSha256"], "compilerHostSha256": package_macos.digest(compiler_host),
+                    "workerSha256": package_macos.digest(worker),
+                    "compilerInputs": pin["compilerInputs"], "distribution": pin["distribution"],
+                    "externalDistribution": pin["externalDistribution"],
+                }))
+                return resources
+
+            with patch.object(package_macos, "DESKTOP", desktop):
+                resources = setup_resources("success")
+                package_macos.stage_triode_sources(resources)
+                self.assertEqual((resources / "triode-compiler-source" / path).read_bytes(), three.read_bytes())
+                resources = setup_resources("unverified-compiler-host")
+                (resources / "app/main.cjs").write_bytes(b"different compiler host")
+                with self.assertRaisesRegex(RuntimeError, "compiler audit"):
+                    package_macos.stage_triode_sources(resources)
+                pin["sourceSha256"]["node_modules/three/unpinned.js"] = "0" * 64
+                pin_file.write_text(json.dumps(pin))
+                with self.assertRaisesRegex(RuntimeError, "Invalid Triode input path"):
+                    package_macos.stage_triode_sources(setup_resources("rejection"))
+
     def test_nested_default_and_local_sdk_override(self):
         with tempfile.TemporaryDirectory() as directory:
             sdk = Path(directory).resolve() / "sdk"

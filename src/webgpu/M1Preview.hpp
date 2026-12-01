@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 struct GLFWwindow;
@@ -26,11 +27,35 @@ public:
 
     explicit M1Preview(GLFWwindow* outgoing);
     M1Preview(GLFWwindow* outgoing, const std::string& fragment);
+    M1Preview(int width, int height, const std::string& title);
     using ControlLane = std::array<float, 4>;
 
     bool prepare(const std::string& fragment, std::string entryPoint = "fs_main",
                  const std::vector<ControlLane>& controls = {}, std::optional<float> fixedTime = {},
                  bool selfFeedback = false);
+    enum class LayerBlend { replace, alpha, add };
+    enum class LayerFeedback { none, staticOnce, continuous };
+    struct LayerShader {
+        uint32_t width, height;
+        std::string wgsl;
+        std::vector<ControlLane> controls;
+        LayerFeedback feedback = LayerFeedback::none;
+        bool translated = false;
+    };
+    struct LayerImage {
+        uint32_t width, height;
+        std::vector<uint8_t> rgba;
+    };
+    struct Layer {
+        std::variant<LayerShader, LayerImage> source;
+        // Pixel coordinates from the top left. Rotate clockwise around the center.
+        std::array<float, 4> rect;
+        float rotationDegrees = 0;
+        float opacity = 1;
+        LayerBlend blend = LayerBlend::alpha;
+    };
+    static void validateLayers(const std::vector<Layer>& layers, uint32_t width, uint32_t height);
+    bool prepareLayers(std::vector<Layer> layers, std::optional<float> fixedTime = {});
     enum class PublicationOwner { candidate, retained, next };
     enum class PublicationEvent {
         render_complete, surface_copy_complete, injected_early, injected_late,
@@ -82,6 +107,7 @@ public:
 
 private:
     struct State;
+    explicit M1Preview(std::unique_ptr<State> state);
     std::unique_ptr<State> state;
 };
 

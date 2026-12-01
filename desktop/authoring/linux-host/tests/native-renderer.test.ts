@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { Draft } from "../draft";
 import { NativeRenderer } from "../native-renderer";
 
 const fixture = `
@@ -30,7 +32,23 @@ const server = net.createServer(connection => {
     switch (method) {
       case "get_capabilities":
         reply({ result: { version: 1, transport: "unix-ndjson", operations:
-          process.env.DISPLAY === "missing-callback" ? operations.filter(operation => operation !== "draft_callback") : operations } });
+          process.env.DISPLAY === "missing-callback" ? operations.filter(operation => operation !== "draft_callback") : operations,
+          ...(translatorOnly ? { features: { draft_wgsl: true, draft_webgpu_auto: true,
+            draft_webgpu_translation: true, draft_webgpu_hydra_self_feedback: true } } : {}) } });
+        break;
+      case "get_scene":
+        reply({ result: { revision: 2, backend: "opengl" } });
+        break;
+      case "draft_prepare":
+        if (!translatorOnly || params.language !== undefined || params.backend !== "auto" ||
+            params.shader_profile !== undefined || params.translation_profile !== "hydra-self-feedback-v1") {
+          reply({ ok: false, error: { code: "fixture_unexpected", message: "Expected older translated GLSL" } });
+          break;
+        }
+        reply({ status: "prepared", result: { token: id, bindings: {}, conflicts: [], backend: "webgpu",
+          artifact_digest: "a".repeat(64), compiler_identity: "b".repeat(64),
+          self_feedback: { enabled: true, interface_version: 1, context_id: 1,
+            width: 640, height: 480, format: "rgba8unorm" } } });
         break;
       case "configure_layers":
       case "draft_commit":
@@ -83,12 +101,12 @@ const server = net.createServer(connection => {
 server.listen(socket, () => fs.chmodSync(socket, 0o600));
 `;
 
-async function installation() {
+async function installation(translatorOnly = false) {
   const root = await mkdtemp(join(tmpdir(), "vosc-native-fixture-"));
   const renderer = join(root, "renderer");
   await mkdir(renderer);
   const executable = join(renderer, "vosc");
-  await writeFile(executable, `#!${process.execPath}\n${fixture}`);
+  await writeFile(executable, `#!${process.execPath}\nconst translatorOnly = ${translatorOnly};\n${fixture}`);
   await chmod(executable, 0o700);
   for (const asset of [
     "shaders/passthru.vert",
@@ -101,6 +119,41 @@ async function installation() {
   }
   return root;
 }
+
+test("Linux host exposes an older OpenGL child's real capabilities and forwards automatic Hydra translation", async () => {
+  const installDirectory = await installation(true);
+  const target = "old-private-renderer";
+  const draft = new Draft(target, installDirectory);
+  const request = (method: string, id: string, params = {}, state?: Record<string, unknown>) => ({
+    id, method, params, target, version: 1, epoch: state?.epoch as string, revision: state?.revision as number,
+  });
+  const source = (text: string) => ({ source: Buffer.from(text).toString("base64"),
+    sha256: createHash("sha256").update(text).digest("hex") });
+  const identity = { lease: "d5ee0aaa-5a50-4fdc-9dc9-e5d15fed7044", documentId: "ef0a9cc5-5cd9-4725-9c96-682f370b74b3",
+    generation: 0, editSequence: 0, runSequence: 1, slots: [], bindings: {} };
+  try {
+    const cold = await draft.execute(request("reflect", "cold"));
+    assert.equal(cold.hydraTslWgsl, true);
+    await assert.rejects(draft.execute(request("run.prepare", "probe", { ...identity,
+      ...source("@fragment fn fs_main() -> @location(0) vec4f { return vec4f(1.0); }"),
+      language: "wgsl", shaderProfile: "hydra-tsl-wgsl-v1" }, cold)),
+    { code: "hydra_tsl_unavailable" });
+    const active = await draft.execute(request("reflect", "older"));
+    assert.equal(active.backend, "opengl");
+    assert.equal(active.hydraTslWgsl, false);
+    assert.equal(active.webgpuAuto, true);
+    assert.equal(active.webgpuTranslation, true);
+    assert.equal(active.hydraSelfFeedback, true);
+    const prepared = await draft.execute(request("run.prepare", "translated", { ...identity,
+      ...source("#version 330\nout vec4 color; void main(){ color = vec4(1); }\n"),
+      backend: "auto", translationProfile: "hydra-self-feedback-v1" }, active));
+    assert.equal(prepared.backend, "webgpu");
+    assert.equal(prepared.artifactDigest, "a".repeat(64));
+  } finally {
+    await draft.reset();
+    await rm(installDirectory, { recursive: true, force: true });
+  }
+});
 
 test("private native startup, exact receipt recovery and owned cleanup", async () => {
   const installDirectory = await installation();

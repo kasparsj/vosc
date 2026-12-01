@@ -38,6 +38,9 @@ MACH_O = {bytes.fromhex(value) for value in ("cafebabe", "bebafeca", "cafebabf",
                                             "feedface", "cefaedfe", "feedfacf", "cffaedfe")}
 JIT = {"com.apple.security.cs.allow-jit": True}
 IMPORTER_FILES = ("acquire.py", "glsl.py", "import_shader.py", "source_profiles.py")
+THREE_SOURCE_FILES = {"node_modules/three/LICENSE", "node_modules/three/package.json"} | {
+    f"node_modules/three/build/three.{name}.js" for name in ("core", "module", "tsl", "webgpu")
+}
 
 
 def run(argv, *, capture=False, env=None):
@@ -98,18 +101,20 @@ def stage_triode_sources(resources):
         raise RuntimeError("Unexpected distribution disposition for the private Triode package")
     if audit != {
         "bundleSha256": pin["bundleSha256"],
+        "compilerHostSha256": digest(resources / "app/main.cjs"),
         "workerSha256": digest(resources / "app/hydra-worker.js"),
-        "workerCompilerInputs": pin["compilerInputs"],
+        "compilerInputs": pin["compilerInputs"],
         "distribution": pin["distribution"],
         "externalDistribution": pin["externalDistribution"],
     }:
-        raise RuntimeError("Triode compiler audit does not match the pinned Editor worker")
+        raise RuntimeError("Triode compiler audit does not match the trusted Editor and patch worker")
     source_dir = resources / "triode-compiler-source"
     source_dir.mkdir()
     for relative, expected_hash in pin["sourceSha256"].items():
         path = Path(relative)
+        metadata = relative in {"LICENSE", "NOTICE", "package.json", "package-lock.json"}
         if (path.is_absolute() or ".." in path.parts or
-                relative not in ("LICENSE", "NOTICE", "package.json", "package-lock.json") and
+                not metadata and relative not in THREE_SOURCE_FILES and
                 (not path.parts or path.parts[0] != "src")):
             raise RuntimeError(f"Invalid Triode input path: {relative}")
         source = DESKTOP / "build/triode/source" / path

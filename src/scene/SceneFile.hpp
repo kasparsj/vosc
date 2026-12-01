@@ -2,8 +2,11 @@
 
 #include "ofJson.h"
 #include "ofxOscMessage.h"
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,6 +32,40 @@ struct NativeCommand {
     std::map<std::string, std::filesystem::path> stages;
 };
 
+struct ReplayBinding {
+    std::string name;
+    unsigned component;
+    std::string slot;
+    double low;
+    double high;
+};
+
+struct WebGpuReplay {
+    std::string shader;
+    std::string shaderDigest;
+    std::string original;
+    std::string originalDigest;
+    std::string profile;
+    std::string layout;
+    std::string layoutDigest;
+    std::vector<std::string> slots;
+    std::vector<ReplayBinding> bindings;
+};
+
+struct WebGpuLayer {
+    std::array<float, 4> rect{};
+    float rotation = 0;
+    float opacity = 1;
+    std::string blend;
+    std::string feedback;
+    unsigned width = 0;
+    unsigned height = 0;
+    std::optional<WebGpuReplay> replay;
+    std::string imageBytes;
+    std::string imageDigest;
+    std::vector<uint8_t> imageRgba;
+};
+
 struct File {
     std::filesystem::path path;
     int version = 1;
@@ -39,6 +76,8 @@ struct File {
     std::vector<Command> commands;
     std::vector<NativeCommand> nativeCommands;
     std::map<std::filesystem::path, std::string> nativeAssets;
+    std::optional<WebGpuReplay> webGpuReplay;
+    std::vector<WebGpuLayer> webGpuLayers;
     std::string mediaInput;
     std::string manifestBytes;
 };

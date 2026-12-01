@@ -203,6 +203,10 @@ private:
         std::string id;
         std::unique_ptr<DraftCandidate> baseline;
         ofJson previousActivation;
+#ifdef VOSC_WEBGPU_M1
+        ofJson handoffActivation;
+        bool handoffDrawn = false;
+#endif
         uint64_t previousRevision = 0;
         uint64_t previousSampleSequence = 0;
         GLuint expectedProgram = 0;
@@ -229,6 +233,8 @@ private:
     ofJson m1Status() const;
     void drawM1Preview();
     void completeM1OpenGlHandoff();
+    void completeDraftOpenGlHandoff();
+    void rejectDraftOpenGlHandoff(const char* code, const char* message);
     bool draftWebGpuActive() const;
     webgpu::M1Preview* draftWebGpuContext() const;
     bool pollDraftTranslation();

@@ -595,7 +595,8 @@ private:
 #endif
 };
 
-WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional<bool> translatedControls);
+WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional<bool> translatedControls,
+                                          bool layerHistorySampler = false);
 
 class Compiler {
 public:
@@ -850,7 +851,8 @@ GlslProfileResult classifyGlsl(std::string_view source, GlslDraftProfile draftPr
 
 namespace {
 
-WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional<bool> translatedControls) {
+WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional<bool> translatedControls,
+                                          bool layerHistorySampler) {
     if (source.size() > MaxShaderBytes || source.find('\0') != source.npos)
         throw std::invalid_argument("Invalid WGSL shader source");
     std::vector<Token> tokens;
@@ -897,6 +899,7 @@ WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional
     };
     WgslDraftInterface result;
     bool unknownResource = false;
+    bool hasHistorySampler = false;
     bool hasRendererUniform = false;
     std::string_view rendererType;
     // The draft control interface is a named uniform struct at group 0, binding 1.
@@ -927,6 +930,12 @@ WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional
             }
             hasRendererUniform = true;
             index = after - 1;
+        } else if (const auto after = layerHistorySampler ? resource(index, 3) : 0) {
+            if (hasHistorySampler || at(after) != "var" || !identifier(after + 1) || at(after + 2) != ":" ||
+                at(after + 3) != "sampler" || at(after + 4) != ";")
+                throw std::invalid_argument("WGSL layer group 0 binding 3 must be one filtering sampler");
+            hasHistorySampler = true;
+            index = after + 4;
         } else if (at(index) == "@" && (at(index + 1) == "group" || at(index + 1) == "binding")) {
             unknownResource = true;
         }
@@ -939,6 +948,8 @@ WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional
         // Keep the control defaults and offsets reflected by glslang for translated shaders.
         return result;
     }
+    if (layerHistorySampler && (unknownResource || (hasHistorySampler && !result.selfFeedback)))
+        throw std::invalid_argument("Unsupported WGSL layer resources or a sampler without a history texture");
     if (result.selfFeedback && unknownResource)
         throw std::invalid_argument("WGSL self-feedback supports only group 0 bindings 0, 1, and 2");
     if (declaration == tokens.size()) return result;
@@ -993,10 +1004,70 @@ WgslDraftInterface scanWgslDraftInterface(std::string_view source, std::optional
     return result;
 }
 
+void applyHydraControlDefaults(std::string_view source, std::vector<GlslControl>& controls) {
+    constexpr std::string_view marker = "// VOSC Hydra defaults:";
+    constexpr std::string_view prefix = "u_hydra_";
+    constexpr std::size_t maxHydraControls = 16;
+    auto defaults = source.substr(0, source.find_first_of("\r\n"));
+    if (!defaults.starts_with(marker))
+        throw std::invalid_argument("Direct Hydra WGSL must start with the Hydra defaults marker");
+    if (controls.size() > maxHydraControls)
+        throw std::invalid_argument("Direct Hydra WGSL supports at most 16 controls");
+    defaults.remove_prefix(marker.size());
+    if (defaults.starts_with(' ')) defaults.remove_prefix(1);
+
+    const auto lowercase = [](char c) { return c >= 'a' && c <= 'z'; };
+    std::set<std::string_view> names;
+    while (!defaults.empty()) {
+        const auto separator = defaults.find(',');
+        const auto pair = defaults.substr(0, separator);
+        const auto equals = pair.find('=');
+        if (equals == pair.npos)
+            throw std::invalid_argument("Expected a named Hydra control default");
+        const auto name = pair.substr(0, equals);
+        if (!name.starts_with(prefix)) throw std::invalid_argument("Invalid Hydra control default name");
+        const auto id = name.substr(prefix.size());
+        if (id.empty() || id.size() > 32 || !lowercase(id.front()) ||
+            !std::all_of(id.begin(), id.end(), [&](char c) { return lowercase(c) || digit(c) || c == '_'; }))
+            throw std::invalid_argument("Invalid Hydra control default name");
+        if (!names.insert(name).second)
+            throw std::invalid_argument("Duplicate Hydra control default");
+        const auto control = std::find_if(controls.begin(), controls.end(),
+            [&](const auto& field) { return field.name == name; });
+        if (control == controls.end() || control->arity != 1)
+            throw std::invalid_argument("Hydra defaults must match declared scalar controls");
+
+        const auto literal = pair.substr(equals + 1);
+        std::istringstream input{std::string(literal)};
+        input.imbue(std::locale::classic());
+        double value{};
+        if (!(input >> std::noskipws >> value) || !input.eof() || !std::isfinite(value) || value < 0 || value > 1)
+            throw std::invalid_argument("Hydra control defaults must be finite float32 values in [0,1]");
+        const auto rounded = static_cast<float>(value);
+        if (rounded == 0 && literal.substr(0, literal.find_first_of("eE")).find_first_of("123456789") != literal.npos)
+            throw std::invalid_argument("Hydra control default underflows float32");
+        control->defaultValue[0] = rounded;
+
+        if (separator == defaults.npos) break;
+        defaults.remove_prefix(separator + 1);
+        if (defaults.empty()) throw std::invalid_argument("Expected a Hydra control default after the comma");
+    }
+    if (names.size() != controls.size())
+        throw std::invalid_argument("Hydra defaults must match declared scalar controls");
+}
+
 } // namespace
 
-WgslDraftInterface catalogWgslDraftInterface(std::string_view source) {
-    return scanWgslDraftInterface(source, std::nullopt);
+WgslDraftInterface catalogWgslDraftInterface(std::string_view source, bool hydraTsl, bool layerHistorySampler) {
+    auto result = scanWgslDraftInterface(source, std::nullopt, layerHistorySampler);
+    if (hydraTsl) applyHydraControlDefaults(source, result.controls);
+    return result;
+}
+
+std::string shaderDigest(std::string_view source) {
+    Sha256 digest;
+    digest.add(source);
+    return digest.finish();
 }
 
 GlslTranslationTools GlslTranslationTools::fromEnvironment() {

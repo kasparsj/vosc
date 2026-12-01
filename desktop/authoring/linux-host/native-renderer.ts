@@ -69,8 +69,14 @@ export class NativeRenderer {
   get supportsDraftWgsl() { return this.draftWgsl; }
   private draftWebgpuAuto = false;
   get supportsDraftWebgpuAuto() { return this.draftWebgpuAuto; }
+  private draftWebgpuTranslation = false;
+  get supportsDraftWebgpuTranslation() { return this.draftWebgpuTranslation; }
+  private draftBackendHandoff = false;
+  get supportsDraftBackendHandoff() { return this.draftBackendHandoff; }
   private draftHydraSelfFeedback = false;
   get supportsDraftHydraSelfFeedback() { return this.draftHydraSelfFeedback; }
+  private draftHydraTslWgsl = false;
+  get supportsDraftHydraTslWgsl() { return this.draftHydraTslWgsl; }
 
   private exited = false;
   private ready = false;
@@ -179,7 +185,10 @@ export class NativeRenderer {
       }
       renderer.draftWgsl = object(capabilities.features) && capabilities.features.draft_wgsl === true;
       renderer.draftWebgpuAuto = object(capabilities.features) && capabilities.features.draft_webgpu_auto === true;
+      renderer.draftWebgpuTranslation = object(capabilities.features) && capabilities.features.draft_webgpu_translation === true;
+      renderer.draftBackendHandoff = object(capabilities.features) && capabilities.features.draft_backend_handoff === true;
       renderer.draftHydraSelfFeedback = object(capabilities.features) && capabilities.features.draft_webgpu_hydra_self_feedback === true;
+      renderer.draftHydraTslWgsl = object(capabilities.features) && capabilities.features.draft_hydra_tsl_wgsl === true;
       await renderer.mutate("configure_layers", { count: 1, layout: "stack" });
       if (!renderer.running) throw new WireError("renderer_startup", "Private renderer exited during startup");
       renderer.ready = true;

@@ -21,15 +21,17 @@ python3 scripts/package_macos.py \
 
 The staging command combines the signal graph and GLSL compiler modules from
 the Triode commit in `triode-compiler-pin.json` with the Editor's adapter in
-`compiler/vosc-single-pass.js`. The adapter turns the validated graph into the
-input for VOSC's existing GLSL 330 emitter. The Dawn preview still uses VOSC's
-GLSL-to-WGSL translator.
+`compiler/vosc-single-pass.js`. The isolated patch worker returns a bounded
+signal graph. The Editor main process validates that graph and runs the pinned
+compiler to emit GLSL 330 and direct WGSL. The compatibility path still uses
+VOSC's GLSL-to-WGSL translator. Direct TSL diagnostics name the generated shader
+and line when no patch location is available.
 The pin records the source hashes, base revision and historical proof digest.
 For an offline Editor build without a sibling Triode checkout, copy the
 verified `build/triode/` directory into the Editor tree and
 run `node scripts/stage-triode.mjs --verify-staged` before building. The signed
 private qualification package includes the pinned compiler sources, LICENSE and
-NOTICE plus the worker's compiler audit. External distribution awaits a
+NOTICE plus the compiler host and patch worker audit. External distribution awaits a
 decision on the exact AGPL-3.0-only compiler and its use in the package.
 
 Install `controller/VOSC Editor.app` in Applications on the controller Mac. On the render Mac, keep `VOSC Render Host.app` and `vosc.app` beside each other. Open both desktop tools from Finder.
@@ -58,9 +60,12 @@ Unchanged writable uniforms retain compatible fixed values and OSC mappings. Whe
 ## Run a single-pass JavaScript patch
 
 Open a local JavaScript file or choose **New** and **Hydra patch**. Pair with a Render Host and
-choose **Run** to compile the patch in Editor. **Generated GLSL** shows the exact
-shader sent to the host. Save keeps the working patch and the last accepted
-shader separately. Restore and standalone export use that accepted shader.
+choose **Run** to compile the patch in Editor. Triode TSL generates GLSL 330 for
+OpenGL and WGSL for WebGPU. A host that supports direct WGSL can run it without
+GLSL translation tools. Older Render Hosts keep using the compatibility compiler
+and their automatic backend selection. On WebGPU, **Generated GLSL** shows the
+companion OpenGL shader. Save keeps the working patch and the last accepted shader separately.
+Restore and standalone export use the accepted shader.
 
 | Operation | Arguments and behavior |
 | --- | --- |
@@ -81,8 +86,9 @@ osc(11, 0.18, 0.7)
 ```
 
 JavaScript helpers and loops can build a chain during Run. The patch surface supports
-constant transform arguments and the blend parameter described above. It also supports
-the two-output OpenGL feedback graph below.
+constant transform arguments and the blend parameter described above. Custom GLSL
+transforms continue to use the GLSL compatibility compiler. The two-output feedback
+graph below uses OpenGL.
 
 ## Use previous-frame feedback
 
@@ -154,7 +160,18 @@ The host holds the last applied value when Editor disconnects or a callback stop
 
 **Save draft** writes the working source and any accepted snapshot, including its slot definitions and bindings. You can open and save drafts offline, including work with GLSL errors.
 
-**Export replay** uses the named accepted revision and creates a new folder containing `scene.vosc.json` and `draft.frag`. Keep those files together and open the scene in a separate VOSC renderer with `vosc --scene "/path/to/scene.vosc.json"`. Runtime OSC samples stay external to the saved files.
+**Export replay** uses the named accepted revision, including when the working
+draft has errors. An OpenGL export contains `scene.vosc.json` and `draft.frag`.
+A WebGPU export contains a version 3 scene, the exact accepted `draft.wgsl` and
+any original GLSL or Hydra source. Open either scene with
+`vosc --scene "/path/to/scene.vosc.json"`. Keep the exported files together.
+
+WebGPU replay requires a Dawn-enabled VOSC build and an available adapter. It
+starts without Editor, Render Host or the GLSL translator. Translated previews
+saved by older hosts need a confirmed draw on a current host to capture their
+accepted WGSL. Each launch starts with empty feedback history and uses the
+exported fixed values and OSC ranges. Send live samples to VOSC's `VOSC_OSC_PORT`
+(default 33333) using the saved slot IDs. Each range starts at its low value.
 
 ## Run the Linux development Editor
 

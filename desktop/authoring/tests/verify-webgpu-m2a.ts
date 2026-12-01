@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -20,6 +21,11 @@ const uniforms = await readFile(join(fixtures, "m2a-uniforms.wgsl"));
 const glsl = Buffer.from("#version 150\nout vec4 color; void main() { color = vec4(0.1, 0.2, 0.3, 1); }\n");
 const invalid = Buffer.from("@fragment fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {\n    return unknown;\n}\n");
 const extraBinding = Buffer.from("@group(1) @binding(0) var<uniform> extra: vec4f;\n@fragment fn fs_main() -> @location(0) vec4f { return extra; }\n");
+const controlledGl = Buffer.from("#version 150\nuniform float gain; out vec4 color; void main() { color = vec4(gain, 0.2, 0.3, 1); }\n");
+const controlledFeedback = Buffer.from(`struct Controls { @align(16) gain: f32, }
+@group(0) @binding(1) var<uniform> controls: Controls;
+${(await readFile(join(fixtures, "self-feedback.wgsl"), "utf8"))
+    .replace("return vec3u(0u);", "return vec3u(u32(round(controls.gain * 255.0)), 0u, 0u);")}`);
 const renderer = await NativeRenderer.start({ installDirectory: installation, validation: false });
 const lease = "wgsl-preview";
 const controlDigest = "a".repeat(64);
@@ -67,13 +73,13 @@ async function supersedePending(pid: unknown, revision: unknown) {
   await assert.rejects(commit(first, revision), { code: "stale_candidate" });
   return admissions;
 }
-async function retained(revision: unknown, token: string, previousFrames: unknown) {
+async function retained(revision: unknown, token: string, previousFrames: unknown, slots: NativeObject = {}) {
   const live = await scene();
   assert.equal(live.revision, revision);
   assert.equal((live.draft_activation as NativeObject).token, token);
   assert.equal(live.backend, "webgpu");
   assert.deepEqual(live.layers, []);
-  assert.deepEqual(live.draft_slots, {});
+  assert.deepEqual(live.draft_slots, slots);
   for (let i = 0; i < 20; ++i) {
     const state = await status();
     if (Number(state.webgpu_frames) > Number(previousFrames)) return state;
@@ -112,10 +118,11 @@ async function runHost(wgsl: boolean) {
       epoch: state.epoch as string | undefined, revision: state.revision as number | undefined };
     return draft.execute(value);
   }
-  function prepareHost(source: Buffer, cold: NativeObject, language?: string) {
+  let runSequence = 0;
+  function prepareHost(source: Buffer, cold: NativeObject, language?: string, backend?: string) {
     return request("run.prepare", cold, { source: source.toString("base64"), sha256: digest(source),
-      lease: hostLease, documentId, generation: 0, editSequence: 0, runSequence: 1,
-      slots: [], bindings: {}, ...(language ? { language } : {}) });
+      lease: hostLease, documentId, generation: 0, editSequence: 0, runSequence: ++runSequence,
+      slots: [], bindings: {}, ...(language ? { language } : {}), ...(backend ? { backend } : {}) });
   }
   try {
     const cold = await request("health");
@@ -129,10 +136,126 @@ async function runHost(wgsl: boolean) {
     assert.equal(state.frame, receipt.frame);
     if (wgsl) assert.equal(state.backend, "webgpu");
     else assert.notEqual(state.backend, "webgpu"); // Older GL-only renderers omit the backend field.
-    return state;
+    if (!wgsl || !renderer.supportsDraftBackendHandoff) return state;
+
+    await assert.rejects(prepareHost(Buffer.from("#version 150\nvoid main() { broken; }"), state, "glsl", "opengl"),
+      { code: "shader_failed" });
+    const retained = await request("reflect");
+    assert.equal(retained.backend, "webgpu");
+    assert.equal(retained.revision, state.revision);
+    assert.equal(retained.sourceDigest, digest(quadrants));
+    const stagedGl = await prepareHost(glsl, state);
+    assert.equal(stagedGl.backend, "opengl");
+    const opengl = await request("run.commit", stagedGl, { lease: hostLease, token: stagedGl.token });
+    assert.equal(opengl.backend, "opengl");
+    assert.equal(opengl.sourceDigest, digest(glsl));
+    const stagedDawn = await prepareHost(quadrants, opengl, "wgsl", "webgpu");
+    const webgpu = await request("run.commit", stagedDawn, { lease: hostLease, token: stagedDawn.token });
+    assert.equal(webgpu.backend, "webgpu");
+    assert.equal(webgpu.sourceDigest, digest(quadrants));
+    assert.equal(state.epoch, opengl.epoch);
+    assert.equal(state.epoch, webgpu.epoch);
+    return { ...state, handoff: { opengl, webgpu } };
   } finally {
     await draft.reset();
   }
+}
+
+async function verifyHandoff(previous: NativeObject) {
+  const slots = { input: 0.25 };
+  const bindings = { gain: { components: [{ slot: "input", low: 0, high: 1 }] } };
+  function stage(source: Buffer, token: string, revision: unknown, language: "glsl" | "wgsl", backend: string, id = token) {
+    return renderer.mutate("draft_prepare", { ...params(source, token, revision, language), backend, slots, bindings },
+      id, "prepared");
+  }
+  const getNative = async () => (await renderer.query("get_capabilities")).draft_renderer as NativeObject;
+  await stage(controlledFeedback, "before-handoff", previous.revision, "wgsl", "webgpu");
+  const started = await commit("before-handoff", previous.revision);
+  const sampled = await renderer.mutate("draft_sample", { lease, revision: started.revision, slot: "input", sequence: 17, value: 0.75 });
+  const before = await status();
+  const adapter = await getNative();
+  const socket = join(await realpath(`/proc/${before.pid}/cwd`), "control.sock");
+  const inode = (await stat(socket)).ino;
+  const beforeFailure = await scene();
+  assert.equal(adapter.backend, "webgpu");
+  assert.equal(adapter.api, before.backend);
+  assert.equal(adapter.adapter, before.adapter);
+  await assert.rejects(stage(Buffer.from("#version 150\nvoid main() { broken; }"), "invalid-handoff", sampled.revision,
+    "glsl", "opengl"), { code: "shader_failed" });
+  let failedDraw: NativeObject | undefined;
+  if (recovery) {
+    const existing = "test-fail-first-draft-draw";
+    await stage(controlledGl, existing, sampled.revision, "glsl", "opengl", "prepare-rejected-gl");
+    const requestId = "commit-rejected-gl";
+    await assert.rejects(renderer.mutate("draft_commit", { lease, token: existing, revision: sampled.revision,
+      control_digest: controlDigest }, requestId), { code: "draft_rolled_back" });
+    failedDraw = await renderer.query("get_request", { request_id: requestId });
+    assert.equal((failedDraw.result as NativeObject).restored_previous, true);
+  }
+  const retainedStatus = await retained(sampled.revision, "before-handoff", before.webgpu_frames, { input: 0.75 });
+  const retainedScene = await scene();
+  assert.equal(retainedStatus.opengl_visible, false);
+  assert.equal(retainedStatus.webgpu_visible, true);
+  assert.equal(retainedStatus.webgpu_context, before.webgpu_context);
+  assert.ok(Number((retainedScene.self_feedback as NativeObject).step) > Number((beforeFailure.self_feedback as NativeObject).step));
+  assert.deepEqual(retainedScene.draft_slots, { input: 0.75 });
+
+  const capabilities = (await renderer.query("get_capabilities")).features as NativeObject;
+  const preference = capabilities.draft_webgpu_translation ? "opengl" : "auto";
+  const preparedGl = await stage(controlledGl, "handoff-opengl", sampled.revision, "glsl", preference);
+  assert.equal((preparedGl.result as NativeObject).backend, "opengl");
+  assert.equal((await status()).webgpu_visible, true);
+  const glDraw = await commit("handoff-opengl", sampled.revision);
+  const glStatus = await status();
+  const glAdapter = await getNative();
+  const glResult = glDraw.result as NativeObject;
+  const glScene = glResult.scene as NativeObject;
+  assert.equal(glStatus.backend, "OpenGL");
+  assert.equal(glStatus.opengl_visible, true);
+  assert.equal(glStatus.webgpu_visible, false);
+  assert.equal(glAdapter.backend, "opengl");
+  assert.equal(glAdapter.adapter, glStatus.adapter);
+  assert.ok(glAdapter.version);
+  assert.equal(glResult.backend, "opengl");
+  assert.equal(glResult.first_frame, glDraw.frame);
+  assert.equal(glScene.frame, glDraw.frame);
+  assert.equal(glScene.rendered_revision, glDraw.revision);
+  assert.equal(glScene.draft_sample_sequence, 17);
+  assert.deepEqual(glScene.draft_slots, { input: 0.75 });
+  const [{ shader }] = glScene.layers as { shader: { uniforms: NativeObject } }[];
+  assert.equal(JSON.parse((shader.uniforms.gain as NativeObject).rendered_value as string), 0.75);
+  const glCapture = await renderer.mutate("capture_preview", { minimum_revision: glDraw.revision }, undefined, "captured");
+  assert.ok(Number(glCapture.frame) >= Number(glDraw.frame));
+  const png = Buffer.from((glCapture.result as NativeObject).data_base64 as string, "base64");
+  const glPixel: number[] = JSON.parse(execFileSync("python3", ["-B", "-c", [
+    "import json,sys",
+    "sys.path.insert(0, 'scripts')",
+    "from test_engine_api import png_pixels",
+    "w,h,pixels=png_pixels(sys.stdin.buffer.read(),include_alpha=True)",
+    "print(json.dumps(pixels[(h//2)*w+w//2]))",
+  ].join("\n")], { input: png, encoding: "utf8" }));
+  assert.ok(glPixel.every((component, i) => Math.abs(component - [191, 51, 77, 255][i]) <= 1), `${glPixel}`);
+  await writeFile(output + ".opengl.png", png);
+
+  await stage(controlledFeedback, "handoff-dawn", glDraw.revision, "wgsl", "webgpu");
+  const switched = await commit("handoff-dawn", glDraw.revision);
+  const dawnStatus = await status();
+  assert.equal(dawnStatus.opengl_visible, false);
+  assert.equal(dawnStatus.webgpu_visible, true);
+  assert.equal(dawnStatus.adapter, before.adapter);
+  assert.notEqual(dawnStatus.webgpu_context, before.webgpu_context);
+  const dawnScene = (switched.result as { scene: NativeObject }).scene;
+  assert.equal(dawnScene.frame, switched.frame);
+  assert.equal(dawnScene.rendered_revision, switched.revision);
+  assert.equal(dawnScene.draft_sample_sequence, 17);
+  assert.deepEqual(dawnScene.draft_slots, { input: 0.75 });
+  assert.equal((dawnScene.self_feedback as NativeObject).step, 1);
+  const dawnPixels = (switched.result as { pixels: { rgba: number[] }[] }).pixels.map(({ rgba }) => rgba);
+  assert.deepEqual(dawnPixels[0], [208, 29, 43, 255]);
+  assert.deepEqual([glStatus.pid, dawnStatus.pid], [before.pid, before.pid]);
+  assert.equal((await stat(socket)).ino, inode);
+  return { before, adapter, retainedStatus, retainedScene, failedDraw, preference, glStatus, glAdapter, glDraw,
+    capturedOpenGlFrame: glCapture.frame, glPixel, dawnStatus, dawnPixels, switched, socket, inode };
 }
 
 try {
@@ -163,7 +286,9 @@ try {
 
     await assert.rejects(prepare(invalid, "invalid-active", first.revision), { code: "shader_failed" });
     await assert.rejects(prepare(extraBinding, "extra-binding", first.revision), { code: "shader_failed" });
-    await assert.rejects(prepare(glsl, "glsl-after", first.revision, "glsl"), { code: "backend_switch_required" });
+    if (!renderer.supportsDraftBackendHandoff) {
+      await assert.rejects(prepare(glsl, "glsl-after", first.revision, "glsl"), { code: "backend_switch_required" });
+    }
     await assert.rejects(renderer.query("export_scene"), { code: "export_unsupported" });
     await assert.rejects(renderer.mutate("capture_preview", {}), { code: "wgsl_operation_unsupported" });
     const afterFailure = await retained(first.revision, "quadrants", firstStatus.webgpu_frames);
@@ -219,6 +344,7 @@ try {
       evidence.rejectedPresent = rejectedPresent;
       evidence.afterRejectedPresent = await retained(laterClock.revision, "clock-after", replacementStatus.webgpu_frames);
     }
+    if (renderer.supportsDraftBackendHandoff) evidence.handoff = await verifyHandoff(laterClock);
     await renderer.stop();
     evidence.linuxHost = await runHost(true);
     await writeFile(output, JSON.stringify(evidence, null, 2) + "\n");

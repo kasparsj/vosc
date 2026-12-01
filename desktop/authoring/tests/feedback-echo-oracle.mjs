@@ -26,10 +26,9 @@ function address(pixel, limit, wrap) {
   return wrap ? (pixel % limit + limit) % limit : Math.max(0, Math.min(limit - 1, pixel));
 }
 
-export function spatialFrame(step, mutation) {
+export function spatialFrame(step, mutation, controls = []) {
   const [width, height] = echoSize;
   const angle = 13 * Math.PI / 180;
-  const amount = Math.fround(0.55);
   const sin = Math.sin(angle);
   const cos = Math.cos(angle);
   const scanline = Array.from({ length: width }, (_, x) => {
@@ -39,6 +38,7 @@ export function spatialFrame(step, mutation) {
   });
   let previous = new Uint8Array(width * height * 4);
   for (let frame = 0; frame < step; frame++) {
+    const amount = Math.fround(controls[frame] ?? 0.55);
     const next = new Uint8Array(previous.length);
     for (let y = 0; y < height; y++) {
       const v = 0.5 - (y + 0.5) / height;

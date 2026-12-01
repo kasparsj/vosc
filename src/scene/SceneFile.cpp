@@ -55,7 +55,7 @@ fs::path resolveAsset(const fs::path& root, const std::string& name, const char*
     return resolved;
 }
 
-void preflightImage(const fs::path& path, std::string& bytes, size_t& decodedBytes) {
+ofPixels preflightImage(const fs::path& path, std::string& bytes, size_t& decodedBytes) {
     auto extension = path.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char ch) { return std::tolower(ch); });
@@ -93,6 +93,7 @@ void preflightImage(const fs::path& path, std::string& bytes, size_t& decodedByt
         pixels.size() > imageBytes)
         throw std::runtime_error("image could not be decoded within bounds");
     decodedBytes += imageBytes;
+    return pixels;
 }
 
 void preflightFragment(const fs::path& path, const std::string& bytes) {
@@ -173,6 +174,166 @@ int boundedInteger(const ofJson& value, int minimum, int maximum) {
     if (!value.is_number_integer() || value < minimum || value > maximum)
         throw std::runtime_error("expected integer in " + std::to_string(minimum) + ".." + std::to_string(maximum));
     return value.get<int>();
+}
+
+struct ReplayAsset {
+    std::string source;
+    std::string digest;
+};
+
+std::string replayDigest(const ofJson& value) {
+    const auto digest = stringValue(value);
+    if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos)
+        throw std::runtime_error("WebGPU replay assets require lowercase SHA-256");
+    return digest;
+}
+
+ReplayAsset replayAsset(const fs::path& root, const ofJson& asset, const char* extension, bool original = false) {
+    if (!(original ? objectShape(asset, {"path", "sha256", "language"}) : objectShape(asset, {"path", "sha256"})))
+        throw std::runtime_error("invalid WebGPU replay asset descriptor");
+    const auto digest = replayDigest(asset["sha256"]);
+    const auto path = resolveAsset(root, stringValue(asset["path"]), "WebGPU replay source");
+    auto source = readBounded(path, 128 * KiB);
+    if (path.extension() != extension || source.find('\0') != source.npos ||
+        source.find_first_not_of(" \n\r\t") == source.npos)
+        throw std::runtime_error("invalid WebGPU replay source: " + path.string());
+    (void)ofJson(source).dump();
+    return {std::move(source), digest};
+}
+
+double replayBindingValue(const ofJson& value) {
+    if (!value.is_number() || value < -1'000'000 || value > 1'000'000)
+        throw std::runtime_error("WebGPU replay binding is outside -1000000..1000000");
+    return value.get<double>();
+}
+
+WebGpuReplay loadReplay(const ofJson& replay, const fs::path& root) {
+    const bool translated = replay.contains("translation");
+    if (!(translated ? objectShape(replay, {"shader", "original", "profile", "slots", "bindings", "translation"}) :
+        objectShape(replay, {"shader", "original", "profile", "slots", "bindings"})))
+        throw std::runtime_error("invalid WebGPU replay descriptor");
+    const auto profile = stringValue(replay["profile"]);
+    const auto& original = replay["original"];
+    const auto language = stringValue(original.at("language"));
+    const bool direct = profile == "wgsl-v1" && language == "wgsl";
+    const bool directHydra = profile == "hydra-tsl-wgsl-v1" && language == "hydra-js";
+    const bool translatedGlsl = profile == "glsl-translated-wgsl-v1" && language == "glsl";
+    const bool translatedHydra = profile == "hydra-translated-wgsl-v1" && language == "hydra-js";
+    if (!(translated ? translatedGlsl || translatedHydra : direct || directHydra))
+        throw std::runtime_error("unsupported WebGPU replay shader profile");
+    auto shaderAsset = replayAsset(root, replay["shader"], ".wgsl");
+    auto originalAsset = replayAsset(root, original, direct ? ".wgsl" : translatedGlsl ? ".frag" : ".js", true);
+    if (direct && shaderAsset.digest != originalAsset.digest)
+        throw std::runtime_error("direct WGSL replay must identify the original shader");
+    ReplayAsset layout;
+    if (translated) {
+        const auto& translation = replay["translation"];
+        if (!objectShape(translation, {"compiler_sha256", "layout"}))
+            throw std::runtime_error("invalid WebGPU replay translation descriptor");
+        (void)replayDigest(translation["compiler_sha256"]);
+        layout = replayAsset(root, translation["layout"], ".frag");
+        if (translatedGlsl && layout.digest != originalAsset.digest)
+            throw std::runtime_error("translated GLSL replay must identify the original layout");
+    }
+    WebGpuReplay result{std::move(shaderAsset.source), std::move(shaderAsset.digest),
+        std::move(originalAsset.source), std::move(originalAsset.digest), profile,
+        std::move(layout.source), std::move(layout.digest), {}, {}};
+    const auto& slots = replay["slots"];
+    if (!slots.is_array() || slots.size() > 16)
+        throw std::runtime_error("WebGPU replay supports at most 16 input slots");
+    std::set<std::string> slotNames;
+    for (const auto& item : slots) {
+        const auto id = stringValue(item);
+        if (id.size() != 13 || id[0] != 's' || id.find_first_not_of("0123456789abcdef", 1) != id.npos ||
+            !slotNames.insert(id).second)
+            throw std::runtime_error("invalid or duplicate WebGPU replay input slot");
+        result.slots.push_back(id);
+    }
+    const auto& bindings = replay["bindings"];
+    if (!bindings.is_array() || bindings.size() > 512)
+        throw std::runtime_error("WebGPU replay supports at most 512 control components");
+    std::set<std::pair<std::string, unsigned>> components;
+    for (const auto& item : bindings) {
+        if (!objectShape(item, {"name", "component", "binding"}))
+            throw std::runtime_error("invalid WebGPU replay binding");
+        auto name = stringValue(item["name"]);
+        const auto component = static_cast<unsigned>(boundedInteger(item["component"], 0, 3));
+        if (!identifier(name) || !components.emplace(name, component).second)
+            throw std::runtime_error("invalid or duplicate WebGPU replay control component");
+        const auto& binding = item["binding"];
+        const auto mode = stringValue(binding.at("mode"));
+        if (mode == "fixed" && objectShape(binding, {"mode", "value"})) {
+            const auto value = replayBindingValue(binding["value"]);
+            if (value != 0 && static_cast<float>(value) == 0)
+                throw std::runtime_error("WebGPU replay fixed control underflows float32");
+            result.bindings.push_back({std::move(name), component, {}, value, value});
+        } else if (mode == "range" && objectShape(binding, {"mode", "slot", "low", "high"})) {
+            auto slot = stringValue(binding["slot"]);
+            if (!slotNames.contains(slot)) throw std::runtime_error("unknown WebGPU replay input slot " + slot);
+            result.bindings.push_back({std::move(name), component, std::move(slot),
+                replayBindingValue(binding["low"]), replayBindingValue(binding["high"])});
+        } else {
+            throw std::runtime_error("invalid WebGPU replay binding mode");
+        }
+    }
+    return result;
+}
+
+std::vector<WebGpuLayer> loadWebGpuLayers(const ofJson& layers, const fs::path& root) {
+    if (!layers.is_array() || layers.empty() || layers.size() > 8)
+        throw std::runtime_error("WebGPU composition requires one to eight layers");
+    const auto number = [](const ofJson& value, float minimum, float maximum) {
+        if (!value.is_number() || value < minimum || value > maximum)
+            throw std::runtime_error("invalid WebGPU layer transform component");
+        return value.get<float>();
+    };
+    std::vector<WebGpuLayer> result;
+    result.reserve(layers.size());
+    size_t decodedBytes = 0, encodedBytes = 0;
+    for (const auto& layer : layers) {
+        if (!objectShape(layer, {"rect", "rotation", "opacity", "blend", "source"}))
+            throw std::runtime_error("invalid WebGPU layer descriptor");
+        const auto& rect = layer["rect"];
+        if (!rect.is_array() || rect.size() != 4) throw std::runtime_error("invalid WebGPU layer rectangle");
+        auto& next = result.emplace_back();
+        next.rect = {number(rect[0], -16384, 16384), number(rect[1], -16384, 16384),
+                     number(rect[2], 0, 16384), number(rect[3], 0, 16384)};
+        if (next.rect[2] == 0 || next.rect[3] == 0) throw std::runtime_error("empty WebGPU layer rectangle");
+        next.rotation = number(layer["rotation"], -360, 360);
+        next.opacity = number(layer["opacity"], 0, 1);
+        next.blend = stringValue(layer["blend"]);
+        if (next.blend != "replace" && next.blend != "alpha" && next.blend != "add")
+            throw std::runtime_error("unsupported WebGPU layer blend");
+
+        const auto& source = layer["source"];
+        const auto kind = stringValue(source.at("kind"));
+        if (kind == "shader" && objectShape(source, {"kind", "size", "feedback", "replay"})) {
+            const auto& dimensions = source["size"];
+            if (!dimensions.is_array() || dimensions.size() != 2)
+                throw std::runtime_error("invalid WebGPU layer shader extent");
+            next.width = boundedInteger(dimensions[0], 1, MaxImageSide);
+            next.height = boundedInteger(dimensions[1], 1, MaxImageSide);
+            next.feedback = stringValue(source["feedback"]);
+            if (next.feedback != "none" && next.feedback != "static" && next.feedback != "continuous")
+                throw std::runtime_error("unsupported WebGPU layer feedback mode");
+            next.replay = loadReplay(source["replay"], root);
+            if (!next.replay->slots.empty()) throw std::runtime_error("WebGPU layer controls must be fixed");
+        } else if (kind == "image" && objectShape(source, {"kind", "path", "sha256"})) {
+            next.feedback = "none";
+            const auto path = resolveAsset(root, stringValue(source["path"]), "WebGPU layer image");
+            next.imageDigest = replayDigest(source["sha256"]);
+            next.imageBytes = readBounded(path, 8 * MiB - encodedBytes);
+            encodedBytes += next.imageBytes.size();
+            auto pixels = preflightImage(path, next.imageBytes, decodedBytes);
+            pixels.setNumChannels(4);
+            next.width = pixels.getWidth();
+            next.height = pixels.getHeight();
+            next.imageRgba.assign(pixels.begin(), pixels.end());
+        } else {
+            throw std::runtime_error("unsupported WebGPU layer source");
+        }
+    }
+    return result;
 }
 
 class NativeDecoder {
@@ -646,12 +807,18 @@ File load(const fs::path& path, const Inputs& inputs) {
         return true;
     });
     if (!document.is_object() || !document.contains("version") || !document["version"].is_number_integer() ||
-        (document["version"] != 1 && document["version"] != 2))
-        throw std::runtime_error("unsupported scene version (expected 1 or 2)");
+        (document["version"] != 1 && document["version"] != 2 && document["version"] != 3))
+        throw std::runtime_error("unsupported scene version (expected 1, 2, or 3)");
     result.version = document["version"];
     if (result.version == 2 && bytes.size() > MiB)
         throw std::runtime_error("native v2 scene exceeds the 1 MiB manifest limit");
-    if (!objectShape(document, {"version", "title", "size", "commands"}) &&
+    if (result.version == 3) {
+        if (bytes.size() > MiB || (!objectShape(document, {"version", "title", "size", "backend", "replay"}) &&
+            !objectShape(document, {"version", "title", "size", "backend", "layers"})) ||
+            document["backend"] != "webgpu")
+            throw std::runtime_error("expected a bounded v3 WebGPU replay scene");
+        if (!inputs.empty()) throw std::runtime_error("--scene-input requires native scene v2");
+    } else if (!objectShape(document, {"version", "title", "size", "commands"}) &&
         !objectShape(document, {"version", "title", "size", "commands", "onset_gate"}) &&
         !(result.version == 2 &&
             (objectShape(document, {"version", "title", "size", "commands", "inputs"}) ||
@@ -667,6 +834,14 @@ File load(const fs::path& path, const Inputs& inputs) {
     if (!size.is_array() || size.size() != 2) throw std::runtime_error("size must contain width and height");
     result.width = windowDimension(size[0]);
     result.height = windowDimension(size[1]);
+    if (result.version == 3) {
+        if (document.contains("layers")) {
+            result.webGpuLayers = loadWebGpuLayers(document["layers"], result.path.parent_path());
+        } else {
+            result.webGpuReplay.emplace(loadReplay(document["replay"], result.path.parent_path()));
+        }
+        return result;
+    }
     if (document.count("onset_gate")) {
         const auto& gate = document["onset_gate"];
         if (!gate.is_number_integer() || gate < -1 || gate > 1)

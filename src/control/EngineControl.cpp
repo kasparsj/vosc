@@ -56,6 +56,24 @@ void keys(const Json& params, std::initializer_list<const char*> required,
     }
 }
 
+void draftKeys(const std::string& method, const Json& params) {
+    if (method == "draft_prepare")
+        keys(params, {"source_base64", "source_digest", "lease", "token", "revision", "slots", "bindings"},
+             {"language", "backend", "artifact_digest", "compiler_identity", "translation_profile", "shader_profile"
+#if defined(VOSC_WEBGPU_M1) && defined(VOSC_RECOVERY_TESTING)
+              , "recovery_time"
+#endif
+             });
+    else if (method == "draft_commit")
+        keys(params, {"lease", "token", "revision", "control_digest"});
+    else if (method == "draft_cancel") keys(params, {"lease", "token"});
+    else if (method == "draft_fence") keys(params, {"lease"});
+    else if (method == "draft_configure_slot") keys(params, {"lease", "revision", "slot", "initial"});
+    else if (method == "draft_bind_uniform") keys(params, {"lease", "revision", "layer", "name", "components"});
+    else if (method == "draft_callback") keys(params, {"lease", "revision", "sequence", "value"});
+    else keys(params, {"lease", "revision", "sequence", "slot", "value"});
+}
+
 int integer(const Json& value, int minimum, int maximum, const std::string& name) {
     if (!value.is_number_integer() || value.get<double>() < minimum || value.get<double>() > maximum)
         throw Invalid("invalid_params", name + " must be an integer in range " +
@@ -1199,21 +1217,7 @@ void EngineControl::validate(const std::string& method, const Json& params) cons
                method == "draft_fence" || method == "draft_sample" || method == "draft_callback" ||
                method == "draft_configure_slot" || method == "draft_bind_uniform") {
         if (!draftPreview) throw Invalid("unknown_method", "draft operations are disabled");
-        if (method == "draft_prepare")
-            keys(params, {"source_base64", "source_digest", "lease", "token", "revision", "slots", "bindings"},
-                 {"language", "backend", "artifact_digest", "compiler_identity", "translation_profile"
-#if defined(VOSC_WEBGPU_M1) && defined(VOSC_RECOVERY_TESTING)
-                 , "recovery_time"
-#endif
-                 });
-        else if (method == "draft_commit")
-            keys(params, {"lease", "token", "revision", "control_digest"});
-        else if (method == "draft_cancel") keys(params, {"lease", "token"});
-        else if (method == "draft_fence") keys(params, {"lease"});
-        else if (method == "draft_configure_slot") keys(params, {"lease", "revision", "slot", "initial"});
-        else if (method == "draft_bind_uniform") keys(params, {"lease", "revision", "layer", "name", "components"});
-        else if (method == "draft_callback") keys(params, {"lease", "revision", "sequence", "value"});
-        else keys(params, {"lease", "revision", "sequence", "slot", "value"});
+        draftKeys(method, params);
     } else if (method == "publish_shader" || method == "set_uniform" || method == "set_layer") {
         if (method == "publish_shader")
             keys(params, {"layer", draftValidation ? "source_base64" : "source"}, {"timing"});
@@ -1405,6 +1409,10 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
             throw Invalid("lease_capacity", "The private renderer has exhausted its lease capacity");
         fencedDraftLeases.insert(lease);
         if (draftCandidate && draftCandidate->lease == lease) discardDraftCandidate("stale_lease");
+#ifdef VOSC_WEBGPU_M1
+        if (draftDraw.handoffActivation.is_object() && draftDraw.handoffActivation.at("lease") == lease)
+            rejectDraftOpenGlHandoff("stale_lease", "The draft lease was fenced before the OpenGL handoff");
+#endif
         response = reply(id, "ok");
         response["result"] = {{"lease", lease}};
         return true;
@@ -1510,6 +1518,9 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
             throw Invalid("invalid_params", "Expected auto, opengl, or webgpu draft backend");
         if (language == "wgsl" && backend == "opengl")
             throw Invalid("invalid_params", "WGSL drafts require WebGPU");
+        const bool hydraTsl = params.contains("shader_profile");
+        if (hydraTsl && (language != "wgsl" || params["shader_profile"] != "hydra-tsl-wgsl-v1"))
+            throw Invalid("invalid_params", "Expected the Hydra TSL profile for direct WGSL");
         const bool restoreTranslated = language == "glsl" && backend == "webgpu";
         const bool hydraTranslation = params.contains("translation_profile");
         if (hydraTranslation && (language != "glsl" || (backend != "auto" && !restoreTranslated) ||
@@ -1572,7 +1583,7 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
             discardDraftCandidate();
             if (!translate) {
                 try {
-                    auto profile = webgpu::catalogWgslDraftInterface(source);
+                    auto profile = webgpu::catalogWgslDraftInterface(source, hydraTsl);
                     candidate->webGpuControls.catalog = std::move(profile.controls);
                     candidate->selfFeedback = profile.selfFeedback;
                 } catch (const std::invalid_argument& error) {
@@ -1598,10 +1609,6 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
         }
         if (restoreTranslated)
             throw Invalid("wgsl_translation_unavailable", unsupported);
-        if (draftWebGpuActive())
-            throw Invalid("backend_switch_required", unsupported.empty() ?
-                "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again" :
-                unsupported + ". Close the WebGPU preview window to use OpenGL.");
 #else
         if (language == "wgsl" || restoreTranslated || hydraTranslation)
             throw Invalid("wgsl_unavailable", "Install a Dawn-enabled VOSC renderer on this Render Host to run WebGPU drafts");
@@ -1624,10 +1631,20 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
         draftWebGpuCommit = id;
         return true;
     }
+    const bool switchingToOpenGl = draftWebGpuActive();
+    if (switchingToOpenGl) {
+        if (draftWebGpuControlWrite || !draftWebGpuCommit.empty())
+            throw Invalid("draft_busy", "A WebGPU mutation is awaiting presentation");
+        auto* window = nativeGlWindow();
+        if (!window || glfwWindowShouldClose(window))
+            throw Invalid("backend_switch_failed", "The OpenGL preview window is unavailable");
+    }
+#else
+    constexpr bool switchingToOpenGl = false;
 #endif
     auto activation = Json{{"lease", lease}, {"token", token}, {"source_digest", draftCandidate->sourceDigest},
         {"control_digest", controlDigest}, {"commit_id", id}};
-    if (draftCandidate->negotiatedBackend) activation["backend"] = "opengl";
+    if (draftCandidate->negotiatedBackend || switchingToOpenGl) activation["backend"] = "opengl";
     const bool usesCallback = draftCandidate->program.variables.count(draftCallbackUniform) != 0;
     if (usesCallback) activation["callback_uniform"] = draftCallbackUniform;
     auto applied = reply(id, "applied");
@@ -1644,6 +1661,13 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     pending.expectedProgram = draftCandidate->program.source.program->getProgram();
     if (activeLease == lease) {
         for (const auto& [slot, initial] : draftCandidate->slots.items()) {
+#ifdef VOSC_WEBGPU_M1
+            if (switchingToOpenGl) {
+                const auto active = draftWebGpuControls.slots.find(slot);
+                if (active != draftWebGpuControls.slots.end()) draftSample(draftCandidate->inputs, slot, active->get<float>());
+                continue;
+            }
+#endif
             const auto input = runtime().inputs.all().find(slot);
             if (input != runtime().inputs.all().end())
                 draftSample(draftCandidate->inputs, slot, input->second->get());
@@ -1657,6 +1681,13 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     layer.shader.swapDraftProgram(draftCandidate->program);
     runtime().inputs.swap(draftCandidate->inputs);
     pending.baseline = std::move(draftCandidate);
+#ifdef VOSC_WEBGPU_M1
+    if (switchingToOpenGl) {
+        pending.handoffActivation = std::move(activation);
+        draftDraw = std::move(pending);
+        return true;
+    }
+#endif
     draftDraw = std::move(pending);
     draftActivation = std::move(activation);
     if (activeLease != lease) draftSampleSequence = 0;
@@ -1763,6 +1794,16 @@ bool EngineControl::settleDraftDraw() {
         return true;
     };
     bool coherent = coherentDraw();
+#ifdef VOSC_WEBGPU_M1
+    if (draftDraw.handoffActivation.is_object()) {
+#ifdef VOSC_RECOVERY_TESTING
+        if (entry.request["params"]["token"] == "test-fail-first-draft-draw") coherent = false;
+#endif
+        if (coherent) draftDraw.handoffDrawn = true;
+        else rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL candidate did not produce a composed frame");
+        return coherent;
+    }
+#endif
     if (method == "publish_shader") {
         if (!coherent)
             entry.response = failure(draftDraw.id, "shader_failed", "Self-feedback did not produce a composed frame");
@@ -1818,6 +1859,11 @@ bool EngineControl::settleDraftDraw() {
 void EngineControl::observeSelfFeedbackDraw() {
     selfFeedbackDraw = nullptr;
     graphDraw = nullptr;
+#ifdef VOSC_WEBGPU_M1
+    const auto& activation = draftDraw.handoffActivation.is_object() ? draftDraw.handoffActivation : draftActivation;
+#else
+    const auto& activation = draftActivation;
+#endif
     const auto& layers = render().getLayers();
     if (layers.size() != 1 || !layers[0]) return;
     const auto& shader = layers[0]->shader;
@@ -1831,12 +1877,12 @@ void EngineControl::observeSelfFeedbackDraw() {
                          {{"output", "o0"}, {"program", program}, {"source_step", step - 1}},
                          {{"output", "o1"}, {"program", outputProgram}, {"source_step", step}}
                      })}};
-        if (draftPreview && draftActivation.contains("commit_id"))
-            graphDraw["commit_id"] = draftActivation["commit_id"];
+        if (draftPreview && activation.contains("commit_id"))
+            graphDraw["commit_id"] = activation["commit_id"];
     } else {
         selfFeedbackDraw = {{"step", step}, {"program", program}, {"frame", frame}};
-        if (draftPreview && draftActivation.contains("commit_id"))
-            selfFeedbackDraw["commit_id"] = draftActivation["commit_id"];
+        if (draftPreview && activation.contains("commit_id"))
+            selfFeedbackDraw["commit_id"] = activation["commit_id"];
     }
 }
 
@@ -2339,6 +2385,7 @@ void EngineControl::update() {
     }
     server.update([this](const std::string& line) { return handle(line); }, ofGetElapsedTimef());
 #ifdef VOSC_WEBGPU_M1
+    if (draftDraw.handoffDrawn) completeDraftOpenGlHandoff();
     pollDraftWebGpuPrepare();
 #endif
     if (!queuedDraftCommit.empty()) {
@@ -2405,11 +2452,22 @@ Json EngineControl::capabilities() const {
 #ifdef VOSC_WEBGPU_M1
         result["features"]["draft_wgsl"] = true;
         result["features"]["draft_wgsl_self_feedback"] = true;
+        result["features"]["draft_backend_handoff"] = true;
+        result["features"]["draft_hydra_tsl_wgsl"] = true;
         result["features"]["draft_webgpu_translation"] = !translationTools.directory.empty();
         result["features"]["draft_webgpu_hydra_self_feedback"] = !translationTools.directory.empty();
         result["operations"].push_back("draft_m1_status");
         result["operations"].push_back("draft_m1_switch");
+        if (m1Preview)
+            result["draft_renderer"] = {{"backend", "webgpu"}, {"api", m1Preview->backend}, {"adapter", m1Preview->adapter}};
+        else
 #endif
+        {
+            const auto* adapter = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+            const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+            result["draft_renderer"] = {{"backend", "opengl"}, {"adapter", adapter ? adapter : ""},
+                {"version", version ? version : ""}};
+        }
         for (auto method : {"draft_prepare", "draft_commit", "draft_cancel", "draft_fence", "draft_sample",
                             "draft_callback", "draft_configure_slot", "draft_bind_uniform"})
             result["operations"].push_back(method);
@@ -3305,6 +3363,7 @@ bool EngineControl::settleDraftWebGpuDraw() {
         response["revision"] = nextRevision;
         response["method"] = "draft_commit";
         auto result = activation;
+        if (!draftCandidate->artifactDigest.empty()) result["translated_wgsl"] = draftCandidate->webGpuSource;
         addWebGpuPixels(result, *context, staged.pixels);
         result["scene"] = scene(&prospective, id);
         response["result"] = std::move(result);
@@ -3434,6 +3493,47 @@ void EngineControl::completeM1OpenGlHandoff() {
     std::cout << "VOSC_WEBGPU_M1 " << response["result"].dump() << std::endl;
 }
 
+void EngineControl::rejectDraftOpenGlHandoff(const char* code, const char* message) {
+    auto& entry = receipts.at(draftDraw.id);
+    render().getLayers()[0]->shader.swapDraftProgram(draftDraw.baseline->program);
+    runtime().inputs.swap(draftDraw.baseline->inputs);
+    const bool retained = draftWebGpuActive() && !draftWebGpuLost && !m1Preview->deviceLost() && !m1Preview->shouldClose();
+    entry.response = failure(draftDraw.id, retained ? code : "draft_state_lost", message);
+    entry.response["method"] = "draft_commit";
+    entry.response["result"] = {{"scene", scene(nullptr, draftDraw.id)}, {"restored_previous", retained}};
+    draftCommitReceipt = entry;
+    draftDraw = {};
+}
+
+void EngineControl::completeDraftOpenGlHandoff() {
+    // The hidden OpenGL window drew and swapped while the Dawn window stayed visible.
+    auto* window = nativeGlWindow();
+    if (!window || glfwWindowShouldClose(window)) {
+        rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window closed before handoff");
+        return;
+    }
+    glfwShowWindow(window);
+    if (glfwGetWindowAttrib(window, GLFW_VISIBLE) != GLFW_TRUE) {
+        rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window could not be shown");
+        return;
+    }
+    m1Preview.reset();
+    draftWebGpuControls = {};
+    draftWebGpuLost = false;
+    auto& entry = receipts.at(draftDraw.id);
+    if (draftActivation.at("lease") != draftDraw.handoffActivation.at("lease")) draftSampleSequence = 0;
+    draftActivation = std::move(draftDraw.handoffActivation);
+    draftActivation["first_frame"] = frame;
+    renderedRevision = ++revision;
+    entry.response = reply(draftDraw.id, "rendered");
+    entry.response["method"] = "draft_commit";
+    auto result = draftActivation;
+    result["scene"] = scene(nullptr, draftDraw.id);
+    entry.response["result"] = std::move(result);
+    draftCommitReceipt = entry;
+    draftDraw = {};
+}
+
 void EngineControl::drawM1Preview() {
     m1OpenGlFrame = frame;
     const bool rejectedControl = std::exchange(draftWebGpuRejectedControlFrame, 0) == frame;
@@ -3506,6 +3606,10 @@ void EngineControl::afterDraw() {
 #ifdef VOSC_WEBGPU_M1
     if (draftPreview) drawM1Preview();
     if (draftWebGpuActive()) {
+        if (draftDraw.handoffActivation.is_object()) {
+            observeSelfFeedbackDraw();
+            settleDraftDraw();
+        }
         while (!captures.empty()) {
             const auto id = captures.front();
             captures.pop_front();

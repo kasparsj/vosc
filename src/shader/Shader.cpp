@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <locale>
 #include <optional>
@@ -1295,13 +1296,34 @@ void Shader::drawSelfFeedback(TexData& data, const glm::vec3& pos, const glm::ve
     const bool depth = glIsEnabled(GL_DEPTH_TEST);
     ofDisableDepthTest();
     bool updated = false;
-    if (!drewSelfFeedbackThisFrame()) {
+#ifdef VOSC_RECOVERY_TESTING
+    std::filesystem::path qualification;
+    auto* testTime = std::getenv("VOSC_DRAFT_WEBGPU_TEST_TIME");
+    auto* testHold = std::getenv("VOSC_DRAFT_WEBGPU_TEST_HOLD");
+    auto* controlSocket = std::getenv("VOSC_CONTROL_SOCKET");
+    if (testTime && std::string_view(testTime) == "0.25" && testHold &&
+        std::string_view(testHold) == "1" && controlSocket) {
+        qualification = std::filesystem::path(controlSocket).parent_path();
+    }
+    uint64_t target = 1;
+    if (!qualification.empty()) {
+        std::ifstream step(qualification / "qualify-opengl-history-step");
+        if (uint64_t requested; step >> requested) target = requested;
+    }
+    const bool held = !qualification.empty() && history.step >= target;
+#else
+    constexpr bool held = false;
+#endif
+    if (!held && !drewSelfFeedbackThisFrame()) {
         const bool dither = glIsEnabled(GL_DITHER);
         glDisable(GL_DITHER);
         buffers.dest().begin();
         ofDisableBlendMode();
         ofClear(0, 0, 0, 0);
         begin(data);
+#ifdef VOSC_RECOVERY_TESTING
+        if (!qualification.empty()) shader->setUniform1f("time", 0.25f);
+#endif
         setUniform2f("resolution", selfFeedbackWidth, selfFeedbackHeight);
         setUniform2f("offset", 0, 0);
         setUniform1i("layer", layer);
@@ -1324,11 +1346,22 @@ void Shader::drawSelfFeedback(TexData& data, const glm::vec3& pos, const glm::ve
         if (glGetError() == GL_NO_ERROR) {
             ++history.step;
             history.drawFrame = uint64_t(ofGetFrameNum());
+#ifdef VOSC_RECOVERY_TESTING
+            if (!qualification.empty()) {
+                ofPixels pixels;
+                buffers.source().readToPixels(pixels);
+                pixels.mirror(true, false);
+                ofSaveImage(pixels, qualification / ("opengl-history-" + std::to_string(history.step) + ".png"));
+            }
+#endif
         } else {
             buffers.swap();
             ofLogError("Shader") << "Self-feedback presentation failed";
         }
     }
+#ifdef VOSC_RECOVERY_TESTING
+    if (held && glGetError() == GL_NO_ERROR) history.drawFrame = uint64_t(ofGetFrameNum());
+#endif
     if (depth) ofEnableDepthTest();
     ofPopStyle();
 }

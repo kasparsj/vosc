@@ -257,3 +257,5 @@ legacy/prebuilt-library reuse.
 - Source presence, author benchmarks, CI success, milestones, and maintainer
   approvals are different evidence categories and should not be substituted for
   one another.
+
+See the [native WebGPU roadmap](WebGPU-roadmap.md) for implementation gates and hardware evidence.

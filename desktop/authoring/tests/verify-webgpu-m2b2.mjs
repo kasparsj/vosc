@@ -21,16 +21,24 @@ const options = parseArgs({ options: {
   conversion: { type: "boolean" },
   echo: { type: "boolean" },
   "echo-normal": { type: "boolean" },
+  "echo-older-opengl": { type: "boolean" },
+  "echo-direct": { type: "boolean" },
+  "echo-direct-held": { type: "boolean" },
   "echo-opengl": { type: "boolean" },
+  "echo-opengl-held": { type: "boolean" },
   feedback: { type: "boolean" },
   "feedback-normal": { type: "boolean" },
   "feedback-live": { type: "boolean" },
+  "hydra-large": { type: "boolean" },
 } }).values;
-const echoMode = options.echo ? "held" : options["echo-normal"] ? "normal" : options["echo-opengl"] ? "opengl" : null;
+const echoMode = options.echo ? "held" : options["echo-direct"] ? "direct" : options["echo-direct-held"] ? "direct-held" :
+  options["echo-normal"] ? "normal" : options["echo-older-opengl"] ? "older-opengl" :
+  options["echo-opengl"] ? "opengl" : options["echo-opengl-held"] ? "opengl-held" : null;
 if (!options.host || !options.output ||
-    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"],
-      options.echo, options["echo-normal"], options["echo-opengl"]].filter(Boolean).length > 1) {
-  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --echo | --echo-normal | --echo-opengl]");
+    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"], options["hydra-large"],
+      options.echo, options["echo-normal"], options["echo-older-opengl"], options["echo-direct"], options["echo-direct-held"],
+      options["echo-opengl"], options["echo-opengl-held"]].filter(Boolean).length > 1) {
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --hydra-large | --echo | --echo-normal | --echo-older-opengl | --echo-direct | --echo-direct-held | --echo-opengl | --echo-opengl-held]");
 }
 
 const exec = promisify(execFile);
@@ -119,8 +127,8 @@ async function startHost() {
   const env = { ...process.env };
   delete env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
   delete env.VOSC_DRAFT_WEBGPU_TEST_TIME;
-  if (!options["feedback-normal"] && !options["echo-normal"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
-  if (options.feedback || options.echo) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
+  if (!options["feedback-normal"] && !options["echo-normal"] && !options["echo-direct"]) env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
+  if (options.feedback || options.echo || options["echo-direct-held"] || options["echo-opengl-held"]) env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
   const proc = spawn(hostCommand, args, { env,
     stdio: ["pipe", "pipe", "pipe"] });
   proc.on("error", error => { records.hostError = String(error); });
@@ -317,6 +325,17 @@ async function connectNative(host, editor, active = "webgpu") {
       const info = await lstat(path);
       assert.ok(info.isSocket() && info.uid === process.getuid() && (info.mode & 0o777) === 0o600);
       const native = await rpc(path, "draft_m1_status");
+      if (!native.ok && active === "opengl") {
+        const [capabilities, scene] = await Promise.all([
+          rpc(path, "get_capabilities"), rpc(path, "get_scene"),
+        ]);
+        const renderer = capabilities.result?.draft_renderer;
+        if (renderer?.backend !== "opengl" || scene.result?.backend !== "opengl" ||
+            !scene.result.draft_activation?.first_frame) continue;
+        assert.ok(renderer.adapter && renderer.version);
+        return { socket: path, pid: Number(child[1]), active, backend: "OpenGL",
+          adapter: renderer.adapter, version: renderer.version };
+      }
       if (!native.ok || native.result.active !== active) continue;
       assert.equal(native.result.pid, Number(child[1]));
       return { socket: path, ...native.result };
@@ -325,7 +344,7 @@ async function connectNative(host, editor, active = "webgpu") {
   });
   assert.match(status.backend, new RegExp(active === "webgpu" ? expectedBackend : "OpenGL", "i"));
   if (active === "webgpu") assert.ok(status.webgpu_context > 0 && status.webgpu_visible);
-  else assert.ok(status.opengl_visible && !status.webgpu_visible);
+  else if (status.webgpu_visible !== undefined) assert.ok(status.opengl_visible && !status.webgpu_visible);
   records.previews.push({ pid: status.pid, adapter: status.adapter, backend: status.backend, context: status.webgpu_context });
   assert.equal((await editor.view()).reflected.backend, active);
   return status;
@@ -1050,6 +1069,61 @@ async function main() {
   try {
     editor = await startEditor();
     await pair(editor, host);
+    if (options["hydra-large"]) {
+      const source = await readFile(resolve(authoring, "tests/fixtures/hydra/large-oscillator.js"), "utf8");
+      await newDraft(editor, { language: "hydra-js", button: "Hydra patch", source });
+      const drawn = await run(editor);
+      const native = await connectNative(host, editor);
+      const saved = await save(editor, resolve(output, "large-oscillator.vosc-draft"));
+      assert.equal(saved.accepted.hydra.version, 3);
+      assert.equal(saved.accepted.project.source.digest, drawn.drawnReceipt.result.scene.draft_activation.source_digest);
+      const glsl = Buffer.from(saved.accepted.hydra.glslCompanion.base64, "base64").toString();
+      const wgsl = Buffer.from(saved.accepted.project.source.base64, "base64").toString();
+      assert.match(glsl, /^#version 330\n/);
+      assert.match(wgsl, /@fragment fn fs_main\(/);
+      const formerReplyBytes = Buffer.byteLength(JSON.stringify({ directTsl: { glsl, wgsl }, location: null }));
+      assert.ok(formerReplyBytes > 64 * 1024);
+      records.largeHydra = { native, receipt: drawn.drawnReceipt, formerReplyBytes,
+        glslBytes: Buffer.byteLength(glsl), wgslBytes: Buffer.byteLength(wgsl) };
+
+      // The eval worker can change its own JSON serialization. The trusted
+      // compiler must reject a shader-shaped reply before it reaches the host.
+      await editor.edit(`Object.defineProperty(Object.prototype, "toJSON", { value() {
+        delete Object.prototype.toJSON;
+        return { directTsl: { glsl: "#version 330\\nvoid main(){}",
+          wgsl: "// VOSC Hydra defaults:\\n@fragment fn fs_main() {}" }, location: null };
+      }, configurable: true });
+      osc().out();`);
+      const rejected = await run(editor, "failed");
+      assert.match(rejected.run.message, /Invalid Hydra graph/i);
+      assert.equal(rejected.drawnReceipt.id, drawn.drawnReceipt.id);
+      assert.deepEqual((await drawing(native)).activation, drawn.drawnReceipt.result.scene.draft_activation);
+      records.largeHydra.forgedReply = { rejected: rejected.run.message, retained: rejected.drawnReceipt.id };
+
+      await editor.edit(`Object.defineProperty(Object.prototype, "toJSON", { value() {
+        delete Object.prototype.toJSON;
+        return { error: { code: "hydra_evaluation", message: "forged error", location: {
+          line: 1, column: 1, generatedLanguage: [], message: {} } } };
+      }, configurable: true });
+      osc().out();`);
+      const badError = await run(editor, "failed");
+      assert.match(badError.run.message, /Invalid Hydra worker error location/);
+      assert.ok(badError.run.problems.every(problem => problem.line === undefined && problem.generatedLanguage === undefined));
+      assert.equal(badError.drawnReceipt.id, drawn.drawnReceipt.id);
+      records.largeHydra.forgedError = { rejected: badError.run.message, retained: badError.drawnReceipt.id };
+
+      await editor.edit(`Object.defineProperty(Object.prototype, "toJSON", { value() {
+        delete Object.prototype.toJSON;
+        return { error: { code: "hydra_evaluation", message: "ERROR: 0:2:1: worker error", location: null } };
+      }, configurable: true });
+      osc().out();`);
+      const noLocation = await run(editor, "failed");
+      assert.deepEqual(noLocation.run.problems, [{ code: "hydra_evaluation", message: "ERROR: 0:2:1: worker error" }]);
+      assert.equal(noLocation.drawnReceipt.id, drawn.drawnReceipt.id);
+      records.largeHydra.workerError = { problems: noLocation.run.problems, retained: noLocation.drawnReceipt.id };
+      log("PASS large Hydra patch and forged worker reply on " + native.backend + " " + native.adapter);
+      return;
+    }
     if (echoMode || options.feedback || options["feedback-normal"] || options["feedback-live"]) {
       const verify = echoMode ? verifyFeedbackEcho : verifySelfFeedback;
       await verify(editor, host, {

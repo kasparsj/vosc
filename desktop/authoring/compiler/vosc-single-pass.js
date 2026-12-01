@@ -3,6 +3,7 @@ import generateGlsl from './generate-glsl.js'
 import singlePassTransforms from './glsl/single-pass-transforms.js'
 import { createSignalFactory, transformDefinitions } from './graph/index.js'
 import { processGlsl, typeLookup, wrapGlslBody } from './types.js'
+import { compileVoscTsl } from './vosc-tsl.js'
 
 const expressionLimit = 64 * 1024
 const identifier = /^[a-zA-Z][a-zA-Z_0-9]*$/
@@ -32,6 +33,14 @@ function compileTransform(definition) {
 // The caller evaluates source and owns the public patch surface. This API accepts
 // synchronous calls on isolated chains and returns plain shader data.
 export function compileSinglePass(build) {
+  return compilePass(build, false)
+}
+
+export function compileSinglePassTsl(build) {
+  return compilePass(build, true)
+}
+
+function compilePass(build, direct) {
   const transforms = singlePassTransforms()
   transforms.osc.glsl = `
     float phase = (_st.x + time * sync) * frequency;
@@ -138,6 +147,7 @@ export function compileSinglePass(build) {
   }
 
   function setFunction({ name, type, inputs, glsl }) {
+    if (direct) throw new Error('Custom GLSL transforms require the compatibility compiler.')
     if (typeof name !== 'string' || !identifier.test(name) || name.startsWith('gl_') || name.startsWith('u_hydra_') ||
         reserved.has(name) || Object.hasOwn(Chain.prototype, name) || Object.hasOwn(transforms, name) ||
         type !== 'color' || !Array.isArray(inputs) || typeof glsl !== 'string') {
@@ -205,6 +215,7 @@ export function compileSinglePass(build) {
     throw new Error('Single-pass shader expression exceeds 64 KiB.')
   }
   const graph = buildSignal(output.steps).toGraph()
+  if (direct) return compileVoscTsl(graph, parameters)
   const shader = generateGlsl(glslSource(graph), context)
   return {
     colorExpression: shader.fragColor,
