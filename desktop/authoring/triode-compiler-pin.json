@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "baseRevision": "fdd9421dab4b119131c8bec54fe88965949b179f",
-  "compilerRevision": "afe099905cb1c8ab7555f798a866432d3470d4f4",
+  "compilerRevision": "f15c72ba8292ebe26fe6357840f671364daa66e2",
   "legacyShaderRevision": "2c60e1eeed824ae88390605d5f466d06167c13c1",
   "proofSha256": "4de6fb6eb84fe472515a1d70bcd8d85aeb2d5acfd90d84c32c48d3d557795260",
   "entry": "src/vosc-single-pass.js",
