@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "baseRevision": "fdd9421dab4b119131c8bec54fe88965949b179f",
-  "compilerRevision": "0b939b0faa840e674ab319a998164d6645fdc926",
+  "compilerRevision": "ce1fab01e22d7b61f5c6f2bae17fcbefcd2f7f30",
   "legacyShaderRevision": "2c60e1eeed824ae88390605d5f466d06167c13c1",
   "proofSha256": "4de6fb6eb84fe472515a1d70bcd8d85aeb2d5acfd90d84c32c48d3d557795260",
   "entry": "src/vosc-single-pass.js",
@@ -9,7 +9,7 @@
   "esbuild": "0.28.2",
   "distribution": "private-qualification-only",
   "externalDistribution": "pending-disposition",
-  "bundleSha256": "17d25ff3ea14d7171bd1fd58d8ef77147ded05fdbe8c19b6294f16438da70e3e",
+  "bundleSha256": "43f44d5f3d6a6e8284ef037d5cc4bf65a4929f7c764a1bc2e04d00499abc4e6b",
   "compilerInputs": [
     "node_modules/three/build/three.core.js",
     "node_modules/three/build/three.module.js",
@@ -50,7 +50,7 @@
     "src/lib/array-utils.js": "af7a76761337b0a0b32a843fb711e16368feeb2a92e63d2ab1c2a64738334e6a",
     "src/lib/easing-functions.js": "9be979d0202a0c105a641b45efcb528f7098d616dc6396a753488cbffef8ab87",
     "src/tsl/export-signal.d.ts": "2056c1e419143dc77f30ce918eceb1964fa5d646e9386d3fff854b6d74bde03d",
-    "src/tsl/export-signal.js": "ddf2a37c7816301a480fb6a8ea054ae26c78e4794bde981c56d0752c7e7a4e22",
+    "src/tsl/export-signal.js": "a325124f12f6a353b9568747988c53b5e577101d81478bb18620f2cc781c8089",
     "src/tsl/pattern-noise.js": "25b0511b2c579b03f599bb428eb2aeb2438093f89ed4bf8d0791122b7f0e2ffa",
     "src/tsl/signal-node.js": "1b7ae5e368fc16716d66fd4ac96a284df0940927198e9ec0fc59f47202da68eb",
     "src/tsl/transforms.js": "b72a22545e264e809fadb935e9d11e422750afebe6428152a2e0aca7586c6044",
