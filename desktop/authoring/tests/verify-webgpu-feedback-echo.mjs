@@ -390,11 +390,19 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
   }
 
   if (mode === "normal") {
+    const seed = { language: "wgsl", button: "WGSL fragment", path: resolve(output, "live.vosc-draft"),
+      source: "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.25, 0.5, 0.75, 1.0); }\n" };
+    await newDraft(editor, seed);
+    const seeded = await run(editor);
+    const active = await h.connectNative(host, editor);
+    await save(editor, seed.path);
+    evidence.live = { status: active, receipt: seeded.drawnReceipt };
     const fixture = { language: "hydra-js", button: "Hydra patch", path: resolve(output, "ordinary.vosc-draft"),
       source: "osc(1, 0, 0).out();\n" };
     await newDraft(editor, fixture);
     const view = await run(editor);
     native = await h.connectNative(host, editor);
+    assert.deepEqual([native.pid, native.socket, native.webgpu_context], [active.pid, active.socket, active.webgpu_context]);
     const scene = view.drawnReceipt.result.scene;
     assert.equal(scene.backend, "webgpu");
     assert.match(scene.draft_activation.artifact_digest, hexDigest);
