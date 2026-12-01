@@ -1,5 +1,5 @@
 import { TRIODE_COMPILER_ID } from "vosc-triode-identity";
-import { hasSingleOutputHistory, HYDRA_EMITTER_VERSION, HYDRA_TSL_EMITTER_VERSION } from "./hydra-compiler";
+import { hasSingleOutputHistory, HYDRA_EMITTER_VERSION, HYDRA_TSL_EMITTER_VERSION, type HydraCompilation } from "./hydra-compiler";
 import type { HydraEvaluator } from "./hydra-evaluator";
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
@@ -140,7 +140,8 @@ type Attempt = {
 
 const glslCompanion = (hydra?: HydraProvenance) => hydra?.version === 3 ? hydra.glslCompanion : undefined;
 const usesWgsl = (attempt: Attempt) => attempt.language === "wgsl" || !!glslCompanion(attempt.hydra);
-const requiresLegacyHydra = (state: ReflectedDraft) => state.webgpuAuto === true && state.hydraTslWgsl !== true;
+const requiresLegacyHydra = (state: ReflectedDraft) =>
+  state.webgpuAuto === true && state.webgpuTranslation !== false && state.hydraTslWgsl !== true;
 type WireComponent = { fixed: number } | { slot: string; low: number; high: number };
 type WireBindings = Record<string, { type?: string; components: WireComponent[] }>;
 type Prepared = RunIdentity & Version & {
@@ -1001,47 +1002,63 @@ export class Workspace {
     return null;
   }
 
+  private async evaluateHydraAttempt(attempt: Attempt, legacy: boolean) {
+    if (!this.evaluateHydra) throw new HostError("hydra_unavailable", "The isolated Hydra evaluator is unavailable.");
+    const job = new AbortController();
+    this.evaluation = job;
+    try {
+      const patchText = new TextDecoder().decode(Buffer.from(attempt.source.base64, "base64"));
+      const result = await this.evaluateHydra(patchText, job.signal, legacy);
+      if (!job.signal.aborted && this.freshHydraRun(attempt)) return result;
+    } catch (error) {
+      if (!job.signal.aborted && this.freshHydraRun(attempt)) throw error;
+    } finally {
+      if (this.evaluation === job) this.evaluation = null;
+    }
+  }
+
+  private hydraAttempts(attempt: Attempt, { fragment, spans, directWgsl }: HydraCompilation) {
+    const patch = attempt.source;
+    const source = sourceWithText({ name: "Generated Hydra GLSL", origin: patch.name, digest: "", base64: "" }, fragment);
+    const provenance = { compilerId: TRIODE_COMPILER_ID, patch, generatedDigest: source.digest, spans };
+    const glsl: Attempt = { ...attempt, source, identity: { ...attempt.identity, sourceDigest: source.digest },
+      hydra: directWgsl ? { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, ...provenance } :
+        { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, ...provenance } };
+    if (!directWgsl) return { glsl };
+    const sourceWgsl = sourceWithText({ name: "Generated Hydra WGSL", origin: patch.name, digest: "", base64: "" },
+      directWgsl.fragment);
+    const wgsl: Attempt = { ...attempt, source: sourceWgsl, identity: { ...attempt.identity, sourceDigest: sourceWgsl.digest },
+      hydra: { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, ...provenance,
+        generatedDigest: sourceWgsl.digest, spans: directWgsl.spans, glslCompanion: source } };
+    return { glsl, wgsl };
+  }
+
   private async prepareAndMaybeCommit(attempt: Attempt) {
     try {
+      const patchAttempt = attempt;
+      let compilation: HydraCompilation | undefined;
       let wgslAlternative: Attempt | undefined;
       let compiledFor: Pick<ReflectedDraft, "target" | "epoch"> & { legacy: boolean } | undefined;
       this.requirePreAdmission(attempt);
       if (!attempt.source.base64) throw new HostError("empty_source", "Enter source before running.");
       if (attempt.language === "hydra-js" && !attempt.restoring) {
-        if (!this.evaluateHydra) throw new HostError("hydra_unavailable", "The isolated Hydra evaluator is unavailable.");
-        const job = new AbortController();
-        this.evaluation = job;
         this.setPhase(attempt, "evaluating", "Evaluating the Hydra patch.");
+        let capabilities: ReflectedDraft | null;
         try {
-          const patch = attempt.source;
-          const patchText = new TextDecoder().decode(Buffer.from(patch.base64, "base64"));
-          const capabilities = await this.host.rpc("reflect", {}) as ReflectedDraft | null;
-          if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
-          if (capabilities?.target !== attempt.peer.target || typeof capabilities.epoch !== "string") {
-            throw new HostError("state_mismatch", "Could not confirm the Render Host before Hydra evaluation.");
-          }
-          const legacy = requiresLegacyHydra(capabilities);
-          compiledFor = { target: capabilities.target, epoch: capabilities.epoch, legacy };
-          const { fragment, spans, directWgsl } = await this.evaluateHydra(patchText, job.signal, legacy);
-          if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
-          const source = sourceWithText({ name: "Generated Hydra GLSL", origin: patch.name, digest: "", base64: "" }, fragment);
-          const provenance = { compilerId: TRIODE_COMPILER_ID, patch, generatedDigest: source.digest, spans };
-          attempt = { ...attempt, source, identity: { ...attempt.identity, sourceDigest: source.digest },
-            hydra: directWgsl ? { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, ...provenance } :
-              { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, ...provenance } };
-          if (directWgsl) {
-            const wgsl = sourceWithText({ name: "Generated Hydra WGSL", origin: patch.name, digest: "", base64: "" },
-              directWgsl.fragment);
-            wgslAlternative = { ...attempt, source: wgsl, identity: { ...attempt.identity, sourceDigest: wgsl.digest },
-              hydra: { version: 3, emitterVersion: HYDRA_TSL_EMITTER_VERSION, ...provenance,
-                generatedDigest: wgsl.digest, spans: directWgsl.spans, glslCompanion: source } };
-          }
+          capabilities = await this.host.rpc("reflect", {}) as ReflectedDraft | null;
         } catch (error) {
-          if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
+          if (!this.freshHydraRun(attempt) || this.cancelledBeforeCommit(attempt)) return;
           throw error;
-        } finally {
-          if (this.evaluation === job) this.evaluation = null;
         }
+        if (!this.freshHydraRun(attempt) || this.cancelledBeforeCommit(attempt)) return;
+        if (capabilities?.target !== attempt.peer.target || typeof capabilities.epoch !== "string") {
+          throw new HostError("state_mismatch", "Could not confirm the Render Host before Hydra evaluation.");
+        }
+        const legacy = requiresLegacyHydra(capabilities);
+        compiledFor = { target: capabilities.target, epoch: capabilities.epoch, legacy };
+        compilation = await this.evaluateHydraAttempt(attempt, legacy);
+        if (!compilation) return;
+        ({ glsl: attempt, wgsl: wgslAlternative } = this.hydraAttempts(attempt, compilation));
       }
       const compiling = `Compiling ${usesWgsl(attempt) ? "WGSL" : "GLSL"} on the render host.`;
       this.setPhase(attempt, "preparing", compiling);
@@ -1091,16 +1108,30 @@ export class Workspace {
           candidate = await this.prepareArtifact(attempt, state, lease);
         } catch (error) {
           if (!(error instanceof HostError) || error.code !== "hydra_tsl_unavailable" || error.uncertainId) throw error;
-          this.requirePreAdmission(attempt);
-          const now = await lease.host.rpc("reflect", {}) as ReflectedDraft;
-          this.requirePreAdmission(attempt);
-          if (this.lease !== lease || now?.target !== state.target || now.epoch !== state.epoch ||
-              now.revision !== state.revision || now.lease !== state.lease) {
-            throw new HostError("state_mismatch", "The render host changed before the GLSL preparation.");
-          }
+          const confirmFallback = async () => {
+            const raw = await lease.host.rpc("reflect", {}) as ReflectedDraft;
+            this.requirePreAdmission(attempt);
+            if (this.lease !== lease || raw?.target !== state.target || raw.epoch !== state.epoch ||
+                raw.revision !== state.revision || raw.lease !== state.lease) {
+              throw new HostError("state_mismatch", "The render host changed before the GLSL preparation.");
+            }
+            return this.receive(raw);
+          };
+          let fallback = await confirmFallback();
           attempt = glslAttempt;
+          if (requiresLegacyHydra(fallback)) {
+            attempt = patchAttempt;
+            const legacy = compilation?.legacyArtifact?.() ?? await this.evaluateHydraAttempt(patchAttempt, true);
+            if (!legacy) return;
+            fallback = await confirmFallback();
+            if (!requiresLegacyHydra(fallback)) {
+              throw new HostError("state_mismatch", "The render host changed during compatibility compilation. Run again.");
+            }
+            attempt = this.hydraAttempts(patchAttempt, { fragment: legacy.fragment, spans: legacy.spans }).glsl;
+          }
+          lease.version = fallback;
           this.setPhase(attempt, "preparing", "Compiling GLSL on the render host.");
-          candidate = await this.prepareArtifact(attempt, state, lease);
+          candidate = await this.prepareArtifact(attempt, fallback, lease);
         }
       } else {
         candidate = await this.prepareArtifact(attempt, state, lease);
@@ -1397,11 +1428,15 @@ export class Workspace {
     }
     let problems = failure.sourceLocation ? [{ code: failure.code, message: failure.message, ...failure.sourceLocation }] :
       problemEntries(failure, editorText(attempt.source));
-    if (attempt.hydra) {
+    if (attempt.hydra && !failure.sourceLocation) {
+      const generatedLanguage = usesWgsl(attempt) ? "wgsl" : "glsl";
+      // Earlier direct artifacts can contain a coarse map across the whole shader.
+      const spans = attempt.hydra.version === 3 ? [] : attempt.hydra.spans;
       problems = problems.map(({ line, column: _column, ...problem }) => {
         const span = line === undefined ? undefined :
-          attempt.hydra?.spans.find(entry => line >= entry.firstLine && line <= entry.lastLine);
-        return { ...problem, ...(line === undefined ? {} : { generatedLine: line }), ...span?.location };
+          spans.find(entry => line >= entry.firstLine && line <= entry.lastLine);
+        return { ...problem, ...(line !== undefined || failure.diagnostics.length ? { generatedLanguage } : {}),
+          ...(line === undefined ? {} : { generatedLine: line }), ...span?.location };
       });
     }
     this.setPhase(attempt, phase, failure.message.split("\n")[0], problems);

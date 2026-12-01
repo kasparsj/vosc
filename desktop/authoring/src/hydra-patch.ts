@@ -1,18 +1,14 @@
-import { compileSinglePass, compileSinglePassTsl, type Chain, type ColorTransform, type SinglePassApi } from "vosc-triode-compiler";
+import type { ColorTransform } from "vosc-triode-compiler";
 import {
   HYDRA_DEPTH_LIMIT, HYDRA_OPERATION_LIMIT, HYDRA_PARAMETER_LIMIT, HYDRA_EXCHANGE_LIMIT, HYDRA_COLOR_BODY_LIMIT,
-  hydraFrequency, hydraNumber, hydraParameterId, record, validCustomName, validateColorBody, validHydraLocation,
-  type HydraLocation,
-} from "./hydra-compiler";
+  hydraFrequency, hydraNumber, hydraParameterId, record, UnsupportedHydraOperation, validCustomName, validateColorBody, validHydraLocation,
+  type HydraGraph, type HydraLocation,
+} from "./hydra-graph";
 
-export class UnsupportedHydraOperation extends Error {}
+export { UnsupportedHydraOperation } from "./hydra-graph";
 
 type PatchNode = {
-  name: string;
-  args: (number | string)[];
-  input?: PatchNode;
-  other?: PatchNode;
-  location: HydraLocation | null;
+  index: number;
   depth: number;
   expanded: number;
 };
@@ -26,7 +22,8 @@ export function patchErrorLocation(error: Error, source: string) {
   return validHydraLocation(location, source.split(/\r\n|[\n\r\u2028\u2029]/)) ? location : null;
 }
 
-export function evaluateHydraPatch(source: string, legacy = false) {
+export function evaluateHydraPatch(source: string): HydraGraph {
+  const nodes: HydraGraph["nodes"] = [];
   const graphs = new WeakMap<object, PatchNode>();
   const handles = new WeakMap<object, string>();
   const parameters = new Map<string, number>();
@@ -59,7 +56,8 @@ export function evaluateHydraPatch(source: string, legacy = false) {
     if (++operations > HYDRA_OPERATION_LIMIT || expanded > HYDRA_OPERATION_LIMIT || depth > HYDRA_DEPTH_LIMIT) {
       throw new Error("Hydra graph exceeds 128 operations or depth 32.");
     }
-    const node = { name, args, input, other, location: location(), depth, expanded };
+    const node = { index: nodes.length, depth, expanded };
+    nodes.push({ name, args, input: input?.index ?? null, other: other?.index ?? null, location: location() });
     const surface = Object.freeze({
       out(...args: unknown[]) {
         const target = args.length === 0 ? o0 : args[0];
@@ -177,42 +175,6 @@ export function evaluateHydraPatch(source: string, legacy = false) {
     throw new Error("The two-output Hydra graph exceeds 128 expanded operations.");
   }
 
-  function buildPass(root: PatchNode, locations: Map<string, HydraLocation | null>) {
-    return (api: SinglePassApi) => {
-      for (const { definition } of custom.values()) api.setFunction(definition);
-      function replay(node: PatchNode): Chain {
-        const prior = locations.get(node.name);
-        if (!locations.has(node.name)) locations.set(node.name, node.location);
-        else if (prior?.line !== node.location?.line || prior?.column !== node.location?.column) locations.set(node.name, null);
-        if (!node.input) return node.name === "src" ? api.previousFrame() : api.osc(...node.args as number[]);
-        const chain = replay(node.input);
-        const args = node.args.map(value => typeof value === "string" ? api.parameter(value, parameters.get(value)!) : value);
-        return node.other ? chain[node.name](replay(node.other), ...args) : chain[node.name](...args);
-      }
-      replay(root).out();
-    };
-  }
-
-  if (!legacy && !display && custom.size === 0) {
-    return { directTsl: compileSinglePassTsl(buildPass(root, new Map())),
-      location: root.location };
-  }
-
-  function compilePass(root: PatchNode) {
-    const locations = new Map<string, HydraLocation | null>();
-    const program = compileSinglePass(buildPass(root, locations));
-    const { readsPreviousFrame, ...shader } = program;
-    return { ...shader, feedback: readsPreviousFrame ? { location: locations.get("src") ?? null } : null,
-      functions: program.functions.map(fn => ({
-        ...fn, location: custom.get(fn.name)?.location ?? locations.get(fn.name) ?? null,
-      })), location: root.expanded === 1 ? root.location : null };
-  }
-
-  const first = compilePass(root);
-  if (!display) return first;
-  const second = compilePass(display);
-  if (!first.feedback || !second.feedback) {
-    throw new UnsupportedHydraOperation("A two-output Hydra patch must sample src(o0) in both passes.");
-  }
-  return { passes: [first, second] as const };
+  return { version: 1, nodes, root: root.index, display: display?.index ?? null,
+    parameters: [...parameters], custom: [...custom.values()] };
 }

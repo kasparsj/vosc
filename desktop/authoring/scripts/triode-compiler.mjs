@@ -73,7 +73,7 @@ export function compilerPlugin({ pin, bundle }, { includeCompiler = true } = {})
     setup(build) {
       build.onResolve({ filter: /^vosc-triode-(compiler|identity)$/ }, ({ path }) => {
         if (!includeCompiler && path === "vosc-triode-compiler") {
-          return { errors: [{ text: "Triode compilation belongs in the isolated Editor worker." }] };
+          return { errors: [{ text: "Triode compilation belongs in the trusted Editor main process." }] };
         }
         return { path, namespace: "vosc-triode" };
       });

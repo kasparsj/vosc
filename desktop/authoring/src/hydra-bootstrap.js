@@ -1,6 +1,6 @@
 "use strict";
 
-globalThis.evaluateHydra = (source, legacy) => new Promise((resolve, reject) => {
+globalThis.evaluateHydra = (source) => new Promise((resolve, reject) => {
   const worker = new Worker("/worker.js");
   const { port1, port2 } = new MessageChannel();
   const finish = (action, value) => {
@@ -19,5 +19,5 @@ globalThis.evaluateHydra = (source, legacy) => new Promise((resolve, reject) => 
     finish(reject, new Error("Hydra worker failed to start or crashed."));
   }, { once: true });
   port1.start();
-  worker.postMessage({ source, legacy }, [port2]);
+  worker.postMessage({ source }, [port2]);
 });

@@ -899,10 +899,13 @@ final class Draft {
     }
 
     private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
-        let directHydra = scene["backend"] as? String != "webgpu" || renderer?.supportsDraftHydraTslWgsl == true
+        let directHydra = renderer.map { $0.supportsDraftWgsl && $0.supportsDraftHydraTslWgsl } ?? true
         var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
-                                  "revision": revision, "uniforms": uniforms(scene), "webgpuAuto": true,
-                                  "hydraSelfFeedback": true, "hydraTslWgsl": directHydra,
+                                  "revision": revision, "uniforms": uniforms(scene),
+                                  "webgpuAuto": renderer?.supportsDraftWebgpuAuto ?? true,
+                                  "webgpuTranslation": renderer?.supportsDraftWebgpuTranslation ?? true,
+                                  "hydraSelfFeedback": renderer?.supportsDraftHydraSelfFeedback ?? true,
+                                  "hydraTslWgsl": directHydra,
                                   "slots": slots.keys.sorted().compactMap { slots[$0] },
                                   "needsRestore": needsRestore || scene["draft_device_lost"] as? Bool == true]
         if let frame = wireInt(scene["frame"]) { result["frame"] = frame }

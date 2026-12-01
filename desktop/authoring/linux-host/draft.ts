@@ -833,11 +833,13 @@ export class Draft {
 
   private snapshot(scene: Row, receipt?: Row, feedback?: WebGpuFeedbackFrame): Row {
     const samples = object(scene.draft_slots);
+    const child = this.renderer;
     return {
       role: "draft", version: wireVersion, target: this.target, epoch: this.epoch, revision: this.revision,
-      webgpuAuto: true,
-      hydraSelfFeedback: true,
-      hydraTslWgsl: scene.backend !== "webgpu" || this.renderer?.supportsDraftHydraTslWgsl === true,
+      webgpuAuto: !child || child.supportsDraftWebgpuAuto === true,
+      webgpuTranslation: !child || child.supportsDraftWebgpuTranslation === true,
+      hydraSelfFeedback: !child || child.supportsDraftHydraSelfFeedback === true,
+      hydraTslWgsl: !child || (child.supportsDraftWgsl === true && child.supportsDraftHydraTslWgsl === true),
       ...(scene.backend === "webgpu" && object(scene.draft_controls) ? { webgpuControls: true } : {}),
       uniforms: uniforms(scene), slots: [...this.slots.keys()].sort().map(id => this.slots.get(id)!),
       needsRestore: !this.activation || scene.draft_device_lost === true,

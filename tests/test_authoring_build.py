@@ -43,9 +43,12 @@ class AuthoringBuildTests(unittest.TestCase):
                 app.mkdir(parents=True)
                 worker = app / "hydra-worker.js"
                 worker.write_bytes(b"private Editor worker")
+                compiler_host = app / "main.cjs"
+                compiler_host.write_bytes(b"trusted compiler host")
                 (app / "triode-compiler-audit.json").write_text(json.dumps({
-                    "bundleSha256": pin["bundleSha256"], "workerSha256": package_macos.digest(worker),
-                    "workerCompilerInputs": pin["compilerInputs"], "distribution": pin["distribution"],
+                    "bundleSha256": pin["bundleSha256"], "compilerHostSha256": package_macos.digest(compiler_host),
+                    "workerSha256": package_macos.digest(worker),
+                    "compilerInputs": pin["compilerInputs"], "distribution": pin["distribution"],
                     "externalDistribution": pin["externalDistribution"],
                 }))
                 return resources
@@ -54,6 +57,10 @@ class AuthoringBuildTests(unittest.TestCase):
                 resources = setup_resources("success")
                 package_macos.stage_triode_sources(resources)
                 self.assertEqual((resources / "triode-compiler-source" / path).read_bytes(), three.read_bytes())
+                resources = setup_resources("unverified-compiler-host")
+                (resources / "app/main.cjs").write_bytes(b"different compiler host")
+                with self.assertRaisesRegex(RuntimeError, "compiler audit"):
+                    package_macos.stage_triode_sources(resources)
                 pin["sourceSha256"]["node_modules/three/unpinned.js"] = "0" * 64
                 pin_file.write_text(json.dumps(pin))
                 with self.assertRaisesRegex(RuntimeError, "Invalid Triode input path"):

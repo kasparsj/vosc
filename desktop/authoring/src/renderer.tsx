@@ -538,7 +538,8 @@ function App() {
         {!!run?.problems.length && <ul className="native-problems">
           {run.problems.map((item, index) => <li className="problem-row" key={`${run.attempt?.runSequence}-${index}`}>
             <div><p className="problem-source">{draft?.source.name ?? fragmentLanguage}{item.line !== undefined ?
-              ` · Line ${item.line}${item.column ? `, column ${item.column}` : ""}` : ""}{item.generatedLine !== undefined && ` · Generated line ${item.generatedLine}`}</p>
+              ` · Line ${item.line}${item.column ? `, column ${item.column}` : ""}` : ""}{item.generatedLanguage &&
+                ` · Generated ${item.generatedLanguage.toUpperCase()}${item.generatedLine !== undefined ? ` line ${item.generatedLine}` : ""}`}</p>
               <p className="error native-log">{item.message}</p></div>
             {run.attempt && item.line !== undefined && sourceLine(run.attempt.source, item.line, hydra) &&
               <button type="button" onClick={() => jumpToNative(item.line!)}>Jump to line</button>}

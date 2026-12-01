@@ -21,6 +21,7 @@ const options = parseArgs({ options: {
   conversion: { type: "boolean" },
   echo: { type: "boolean" },
   "echo-normal": { type: "boolean" },
+  "echo-older-opengl": { type: "boolean" },
   "echo-direct": { type: "boolean" },
   "echo-direct-held": { type: "boolean" },
   "echo-opengl": { type: "boolean" },
@@ -28,14 +29,16 @@ const options = parseArgs({ options: {
   feedback: { type: "boolean" },
   "feedback-normal": { type: "boolean" },
   "feedback-live": { type: "boolean" },
+  "hydra-large": { type: "boolean" },
 } }).values;
 const echoMode = options.echo ? "held" : options["echo-direct"] ? "direct" : options["echo-direct-held"] ? "direct-held" :
-  options["echo-normal"] ? "normal" : options["echo-opengl"] ? "opengl" : options["echo-opengl-held"] ? "opengl-held" : null;
+  options["echo-normal"] ? "normal" : options["echo-older-opengl"] ? "older-opengl" :
+  options["echo-opengl"] ? "opengl" : options["echo-opengl-held"] ? "opengl-held" : null;
 if (!options.host || !options.output ||
-    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"],
-      options.echo, options["echo-normal"], options["echo-direct"], options["echo-direct-held"], options["echo-opengl"],
-      options["echo-opengl-held"]].filter(Boolean).length > 1) {
-  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --echo | --echo-normal | --echo-direct | --echo-direct-held | --echo-opengl | --echo-opengl-held]");
+    [options.conversion, options.feedback, options["feedback-normal"], options["feedback-live"], options["hydra-large"],
+      options.echo, options["echo-normal"], options["echo-older-opengl"], options["echo-direct"], options["echo-direct-held"],
+      options["echo-opengl"], options["echo-opengl-held"]].filter(Boolean).length > 1) {
+  throw new Error("Usage: node verify-webgpu-m2b2.mjs --host <host launcher> --output <new evidence directory> [--conversion | --feedback | --feedback-normal | --feedback-live | --hydra-large | --echo | --echo-normal | --echo-older-opengl | --echo-direct | --echo-direct-held | --echo-opengl | --echo-opengl-held]");
 }
 
 const exec = promisify(execFile);
@@ -1066,6 +1069,39 @@ async function main() {
   try {
     editor = await startEditor();
     await pair(editor, host);
+    if (options["hydra-large"]) {
+      const source = await readFile(resolve(authoring, "tests/fixtures/hydra/large-oscillator.js"), "utf8");
+      await newDraft(editor, { language: "hydra-js", button: "Hydra patch", source });
+      const drawn = await run(editor);
+      const native = await connectNative(host, editor);
+      const saved = await save(editor, resolve(output, "large-oscillator.vosc-draft"));
+      assert.equal(saved.accepted.hydra.version, 3);
+      assert.equal(saved.accepted.project.source.digest, drawn.drawnReceipt.result.scene.draft_activation.source_digest);
+      const glsl = Buffer.from(saved.accepted.hydra.glslCompanion.base64, "base64").toString();
+      const wgsl = Buffer.from(saved.accepted.project.source.base64, "base64").toString();
+      assert.match(glsl, /^#version 330\n/);
+      assert.match(wgsl, /@fragment fn fs_main\(/);
+      const formerReplyBytes = Buffer.byteLength(JSON.stringify({ directTsl: { glsl, wgsl }, location: null }));
+      assert.ok(formerReplyBytes > 64 * 1024);
+      records.largeHydra = { native, receipt: drawn.drawnReceipt, formerReplyBytes,
+        glslBytes: Buffer.byteLength(glsl), wgslBytes: Buffer.byteLength(wgsl) };
+
+      // The eval worker can change its own JSON serialization. The trusted
+      // compiler must reject a shader-shaped reply before it reaches the host.
+      await editor.edit(`Object.defineProperty(Object.prototype, "toJSON", { value() {
+        delete Object.prototype.toJSON;
+        return { directTsl: { glsl: "#version 330\\nvoid main(){}",
+          wgsl: "// VOSC Hydra defaults:\\n@fragment fn fs_main() {}" }, location: null };
+      }, configurable: true });
+      osc().out();`);
+      const rejected = await run(editor, "failed");
+      assert.match(rejected.run.message, /Invalid Hydra graph/i);
+      assert.equal(rejected.drawnReceipt.id, drawn.drawnReceipt.id);
+      assert.deepEqual((await drawing(native)).activation, drawn.drawnReceipt.result.scene.draft_activation);
+      records.largeHydra.forgedReply = { rejected: rejected.run.message, retained: rejected.drawnReceipt.id };
+      log("PASS large Hydra patch and forged worker reply on " + native.backend + " " + native.adapter);
+      return;
+    }
     if (echoMode || options.feedback || options["feedback-normal"] || options["feedback-live"]) {
       const verify = echoMode ? verifyFeedbackEcho : verifySelfFeedback;
       await verify(editor, host, {

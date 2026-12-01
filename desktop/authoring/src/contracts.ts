@@ -110,6 +110,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   frame?: number;
   backend?: DraftBackend;
   webgpuAuto?: boolean;
+  webgpuTranslation?: boolean;
   hydraSelfFeedback?: boolean;
   hydraTslWgsl?: boolean;
   webgpuControls?: boolean;
@@ -179,7 +180,12 @@ export interface MappingConflict {
   message: string;
 }
 export type RunMode = "manual" | "automatic";
-export interface RunProblem extends Diagnostic { line?: number; column?: number; generatedLine?: number }
+export interface RunProblem extends Diagnostic {
+  line?: number;
+  column?: number;
+  generatedLine?: number;
+  generatedLanguage?: "glsl" | "wgsl";
+}
 export type GeneratedSourceSelection = {
   documentId: string;
   generation: number;

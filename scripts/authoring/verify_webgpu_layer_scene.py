@@ -156,9 +156,27 @@ def verify_reload(executable, folder, scene, size=None):
         assert rejected_gpu["frame"] > rejected["frame"] and rejected_gpu["feedback_step"] > rejected["feedback_step"], rejected_gpu
         assert rejected_gpu["frame"] == rejected_gpu["feedback_step"], rejected_gpu
 
-        applied = reload(scene, 3)
+        (folder / "bad-module.wgsl").write_text("@fragment fn fs_main() -> @location(0) vec4f { return; }\n")
+        malformed = copy.deepcopy(scene)
+        malformed_replay = malformed["layers"][0]["source"]["replay"]
+        malformed_replay["shader"] = descriptor(folder, "bad-module.wgsl")
+        malformed_replay["original"] = descriptor(folder, "bad-module.wgsl", language="wgsl")
+        rejected_module = reload(malformed, 3)
+        assert rejected_module["status"] == "rejected" and "layer resource setup" in rejected_module["reason"], rejected_module
+        assert rejected_module["frame"] > rejected_gpu["frame"], rejected_module
+        assert rejected_module["frame"] == rejected_module["feedback_step"], rejected_module
+
+        count = 4
+        drain_deadline = time.monotonic() + 5
+        while True:
+            applied = reload(scene, count)
+            if applied["status"] == "applied":
+                break
+            assert applied["reason"] == "A canceled WebGPU scene reload is still draining", applied
+            assert time.monotonic() < drain_deadline, applied
+            count += 1
         assert applied["status"] == "applied" and applied["feedback_step"] == 1, applied
-        assert applied["frame"] > rejected_gpu["frame"], applied
+        assert applied["frame"] > rejected_module["frame"], applied
         return events(log_path.read_text(), prefix)
 
 

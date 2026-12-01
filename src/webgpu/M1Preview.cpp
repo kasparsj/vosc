@@ -304,6 +304,7 @@ struct M1Preview::State {
     static uint64_t nextLayerStep(const Composition& composition);
     void writeControls(const Bindings& bindings, const std::vector<ControlLane>& controls);
     void compile(uint32_t width, uint32_t height);
+    void cancelPreparation() noexcept;
     void clearCandidate() noexcept;
     void swapHistory() noexcept;
     float frameTime(const Bindings& bindings) const;
@@ -427,7 +428,7 @@ void M1Preview::State::startPreparation(uint32_t width, uint32_t height) {
         try {
             compile(width, height);
         } catch (...) {
-            clearCandidate();
+            cancelPreparation();
             throw;
         }
     } else {
@@ -504,7 +505,7 @@ bool M1Preview::pollPreparation() {
         try {
             gpu.compile(width, height);
         } catch (...) {
-            gpu.clearCandidate();
+            gpu.cancelPreparation();
             throw;
         }
     } else {
@@ -519,15 +520,16 @@ bool M1Preview::pollPreparation() {
     return gpu.phase == Phase::ready;
 }
 
-void M1Preview::cancelPreparation() {
-    auto& gpu = *state;
-    gpu.source.clear();
-    gpu.candidateControls.clear();
-    if (gpu.phase == State::Preparation::ready || gpu.phase == State::Preparation::idle) {
-        gpu.clearCandidate();
+void M1Preview::cancelPreparation() { state->cancelPreparation(); }
+
+void M1Preview::State::cancelPreparation() noexcept {
+    source.clear();
+    candidateControls.clear();
+    if (phase == Preparation::ready || phase == Preparation::idle) {
+        clearCandidate();
     } else {
-        // Keep one pending Dawn operation until its callback can be drained.
-        gpu.abandoned = true;
+        // Keep pending Dawn operations until their callbacks can be drained.
+        abandoned = true;
     }
 }
 
@@ -714,10 +716,13 @@ void M1Preview::State::compile(uint32_t width, uint32_t height) {
 
 void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
     validateLayers(layerSources, width, height);
+    candidateComposition = std::make_unique<Composition>();
+    auto& composition = *candidateComposition;
+    composition.fixedTime = candidateTime;
+    composition.layers.reserve(layerSources.size());
+    // Own each future before setup can fail so canceled candidates can drain.
+    phase = Preparation::layers;
     ErrorScopes errors(device);
-    auto composition = std::make_unique<Composition>();
-    composition->fixedTime = candidateTime;
-    composition->layers.reserve(layerSources.size());
 
     wgpu::SamplerDescriptor samplerDescriptor;
     samplerDescriptor.magFilter = wgpu::FilterMode::Linear;
@@ -766,9 +771,9 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
     };
 
     for (const auto& layer : layerSources) {
-        LayerPass pass;
+        auto& pass = composition.layers.emplace_back();
         pass.blend = static_cast<size_t>(layer.blend);
-        auto& pipeline = composition->mixers[pass.blend];
+        auto& pipeline = composition.mixers[pass.blend];
         if (!pipeline) {
             // Match the OpenGL layer blend factors for all four channels.
             wgpu::BlendState blend;
@@ -777,7 +782,7 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
             blend.color.dstFactor = layer.blend == LayerBlend::alpha ? wgpu::BlendFactor::OneMinusSrcAlpha
                                                                    : wgpu::BlendFactor::One;
             blend.alpha = blend.color;
-            composition->futures[pass.blend] = createPipeline(mixer, mixer, pipelineLayout, format, pipeline,
+            composition.futures[pass.blend] = createPipeline(mixer, mixer, pipelineLayout, format, pipeline,
                 layer.blend == LayerBlend::replace ? nullptr : &blend);
         }
 
@@ -832,13 +837,10 @@ void M1Preview::State::compileLayers(uint32_t width, uint32_t height) {
             resources[1].textureView = pass.previous.CreateView();
             pass.previousGroup = device.CreateBindGroup(&bindDescriptor);
         }
-        composition->layers.push_back(std::move(pass));
     }
     candidateInput = makeImage(width, height, false);
     errors.check(instance, Clock::now() + frameTimeout, "WebGPU layer resource setup");
-    candidateComposition = std::move(composition);
     layerSources.clear();
-    phase = Preparation::layers;
 }
 
 bool M1Preview::State::pollLayers() {

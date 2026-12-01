@@ -101,12 +101,13 @@ def stage_triode_sources(resources):
         raise RuntimeError("Unexpected distribution disposition for the private Triode package")
     if audit != {
         "bundleSha256": pin["bundleSha256"],
+        "compilerHostSha256": digest(resources / "app/main.cjs"),
         "workerSha256": digest(resources / "app/hydra-worker.js"),
-        "workerCompilerInputs": pin["compilerInputs"],
+        "compilerInputs": pin["compilerInputs"],
         "distribution": pin["distribution"],
         "externalDistribution": pin["externalDistribution"],
     }:
-        raise RuntimeError("Triode compiler audit does not match the pinned Editor worker")
+        raise RuntimeError("Triode compiler audit does not match the trusted Editor and patch worker")
     source_dir = resources / "triode-compiler-source"
     source_dir.mkdir()
     for relative, expected_hash in pin["sourceSha256"].items():

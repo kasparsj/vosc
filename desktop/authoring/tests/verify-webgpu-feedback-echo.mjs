@@ -412,6 +412,29 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     evidence.ordinary = { status: native, receipt: view.drawnReceipt };
   }
 
+  if (mode === "older-opengl") {
+    const seed = { language: "glsl", button: "GLSL fragment", path: resolve(output, "live.vosc-draft"),
+      source: "#version 410\nout vec4 color;\nvoid main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n" };
+    await newDraft(editor, seed);
+    const seeded = await run(editor);
+    const openGl = await h.connectNative(host, editor, "opengl");
+    const old = await rpc(openGl.socket, "get_capabilities");
+    assert.ok(old.ok);
+    const { features } = old.result;
+    assert.equal(features.draft_webgpu_auto, true);
+    assert.equal(features.draft_webgpu_translation, true);
+    assert.notEqual(features.draft_hydra_tsl_wgsl, true);
+    assert.equal(seeded.drawnReceipt.result.scene.backend, "opengl");
+    const source = await selectLibrary(editor, h);
+    const active = await runFirst("older-opengl-echo", source.text);
+    assert.deepEqual([native.pid, native.socket], [openGl.pid, openGl.socket]);
+    assert.match(active.activation.artifact_digest, hexDigest);
+    assert.match(active.activation.compiler_identity, hexDigest);
+    evidence.live = { status: openGl, features, receipt: seeded.drawnReceipt };
+    log("PASS older OpenGL child translated Feedback Echo on " + native.backend + " " + native.adapter);
+    return;
+  }
+
   if (mode !== "held") {
     await verifyLibrary();
     log("PASS Feedback Echo Library " + native.backend + " " + native.adapter);

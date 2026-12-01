@@ -10,7 +10,7 @@ const auditPath = new URL("triode-compiler-audit.json", output);
 await rm(auditPath, { force: true });
 const compiler = await readStagedCompiler();
 await mkdir(output, { recursive: true });
-await build({
+const trusted = await build({
   absWorkingDir: cwd,
   entryPoints: { main: "src/main.ts", preload: "src/preload.ts" },
   bundle: true,
@@ -20,7 +20,8 @@ await build({
   platform: "node",
   format: "cjs",
   target: "es2023",
-  plugins: [compilerPlugin(compiler, { includeCompiler: false })],
+  metafile: true,
+  plugins: [compilerPlugin(compiler)],
 });
 const worker = await build({
   absWorkingDir: cwd,
@@ -33,12 +34,13 @@ const worker = await build({
   jsx: "automatic",
   minify: true,
   metafile: true,
-  plugins: [compilerPlugin(compiler)],
+  plugins: [compilerPlugin(compiler, { includeCompiler: false })],
 });
-const compilerOutputs = Object.entries(worker.metafile.outputs)
-  .filter(([, item]) => item.inputs["vosc-triode:vosc-triode-compiler"]?.bytesInOutput > 0);
-if (compilerOutputs.length !== 1 || compilerOutputs[0][0] !== "build/app/hydra-worker.js") {
-  throw new Error("The staged Triode compiler must be bundled only into the isolated Editor worker.");
+const compilerOutputs = [trusted, worker].flatMap(result => Object.entries(result.metafile.outputs)
+  .filter(([, item]) => item.inputs["vosc-triode:vosc-triode-compiler"]?.bytesInOutput > 0)
+  .map(([path]) => path));
+if (compilerOutputs.length !== 1 || compilerOutputs[0] !== "build/app/main.cjs") {
+  throw new Error("The staged Triode compiler must be bundled only into the trusted Editor main process.");
 }
 for (const file of ["index.html", "styles.css", "hydra-bootstrap.js"]) {
   await cp(new URL(`../src/${file}`, import.meta.url), new URL(file, output));
@@ -55,8 +57,9 @@ await writeFile(new URL("package.json", output), JSON.stringify({
 }) + "\n");
 await writeFile(auditPath, JSON.stringify({
   bundleSha256: compiler.pin.bundleSha256,
+  compilerHostSha256: digest(await readFile(new URL("main.cjs", output))),
   workerSha256: digest(await readFile(new URL("hydra-worker.js", output))),
-  workerCompilerInputs: compiler.pin.compilerInputs,
+  compilerInputs: compiler.pin.compilerInputs,
   distribution: compiler.pin.distribution,
   externalDistribution: compiler.pin.externalDistribution,
 }, null, 2) + "\n");

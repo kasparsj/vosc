@@ -21,15 +21,17 @@ python3 scripts/package_macos.py \
 
 The staging command combines the signal graph and GLSL compiler modules from
 the Triode commit in `triode-compiler-pin.json` with the Editor's adapter in
-`compiler/vosc-single-pass.js`. The adapter turns the validated graph into the
-input for VOSC's existing GLSL 330 emitter. The Dawn preview still uses VOSC's
-GLSL-to-WGSL translator.
+`compiler/vosc-single-pass.js`. The isolated patch worker returns a bounded
+signal graph. The Editor main process validates that graph and runs the pinned
+compiler to emit GLSL 330 and direct WGSL. The compatibility path still uses
+VOSC's GLSL-to-WGSL translator. Direct TSL diagnostics name the generated shader
+and line when no patch location is available.
 The pin records the source hashes, base revision and historical proof digest.
 For an offline Editor build without a sibling Triode checkout, copy the
 verified `build/triode/` directory into the Editor tree and
 run `node scripts/stage-triode.mjs --verify-staged` before building. The signed
 private qualification package includes the pinned compiler sources, LICENSE and
-NOTICE plus the worker's compiler audit. External distribution awaits a
+NOTICE plus the compiler host and patch worker audit. External distribution awaits a
 decision on the exact AGPL-3.0-only compiler and its use in the package.
 
 Install `controller/VOSC Editor.app` in Applications on the controller Mac. On the render Mac, keep `VOSC Render Host.app` and `vosc.app` beside each other. Open both desktop tools from Finder.

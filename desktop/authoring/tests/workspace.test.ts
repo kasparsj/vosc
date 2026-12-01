@@ -1013,14 +1013,14 @@ test("a definitive typed-control renderer loss clears the live preview immediate
 const HYDRA = 'osc(11, 0, 0.7).blend(osc(7, 0, 1.1), param("mix", 0.5)).rotate(17).out();';
 const CUSTOM_GLSL = 'setFunction({ name: "identityColor", type: "color", inputs: [], glsl: "return _c0;" });\n';
 const COMPATIBILITY_HYDRA = CUSTOM_GLSL + HYDRA;
-const compilePatch = (text: string, legacy = false) => compileHydra(evaluateHydraPatch(text, legacy), text);
+const compilePatch = (text: string, legacy = false) => compileHydra(evaluateHydraPatch(text), text, legacy);
 const candidateCalls = (host: FixtureHost) =>
   host.requested.filter(({ method }) => method === "run.prepare" || method === "run.commit");
 
 test("Hydra keeps an existing patch's local o1 declaration and source locations", () => {
   const source = "const o1 = osc();\no1.out();";
   assert.deepEqual(compilePatch(source), compilePatch("const a1 = osc();\na1.out();"));
-  assert(compilePatch(source).spans.some(span => span.location?.line === 1 && span.location.column === 12));
+  assert(compilePatch(source, true).spans.some(span => span.location?.line === 1 && span.location.column === 12));
   const invalid = "const o1 = osc();\no1.src().out();";
   assert.throws(() => compilePatch(invalid), error => {
     assert(error instanceof Error);
@@ -1039,7 +1039,9 @@ test("Hydra compiler maps helper operations, sorts reachable uniforms and bounds
   assert.match(result.directWgsl?.fragment ?? "", /^\/\/ VOSC Hydra defaults: u_hydra_mix=0.5\n/);
   assert.match(result.directWgsl?.fragment ?? "", /@align\(16\) u_hydra_mix: f32/);
   assert.match(result.directWgsl?.fragment ?? "", /return voscShade\(st, voscFrame.time, voscFrame.resolution, voscControls.u_hydra_mix\);/);
-  assert(result.spans.some(span => span.location && span.location.line > 0));
+  assert.deepEqual(result.spans, []);
+  assert.deepEqual(result.directWgsl?.spans, []);
+  assert(compilePatch(animated, true).spans.some(span => span.location && span.location.line > 0));
   assert.doesNotMatch(compilePatch('param("unused", 0.4); osc().out();').fragment, /u_hydra_unused/);
   assert.throws(() => compilePatch('param("x", 0.4); param("x", 0.5); osc().out();'), /Conflicting/);
   assert.throws(() => compilePatch("osc().out(0);"), /out\(\) or out\(o0\)/);
@@ -1050,9 +1052,8 @@ test("Hydra compiler maps helper operations, sorts reachable uniforms and bounds
   assert.throws(() => compilePatch("let x = osc(); for(let i = 0; i < 32; i++) x = x.rotate(); x.out();"), /depth 32/);
   assert.throws(() => compilePatch("let x = osc(); for(let i = 0; i < 7; i++) x = x.blend(x); x.out();"), /128 operations/);
   assert.throws(() => compilePatch("for(let i = 0; i < 17; i++) param('x' + i, 0); osc().out();"), /16 parameters/);
-  const program = evaluateHydraPatch(COMPATIBILITY_HYDRA);
-  assert("functions" in program);
-  assert.throws(() => compileHydra({ ...program, colorExpression: "sampler2D(st)" }, COMPATIBILITY_HYDRA), /Invalid Triode/);
+  const graph = evaluateHydraPatch(COMPATIBILITY_HYDRA);
+  assert.throws(() => compileHydra({ ...graph, colorExpression: "sampler2D(st)" }, COMPATIBILITY_HYDRA), /Invalid Hydra graph/);
   assert.throws(() => compilePatch("try { osc().out(0); } catch {} osc().out();"), /exactly one/);
   assert.throws(() => compilePatch("osc([1, 2]).out();"), /array sequences/);
   assert.throws(() => compilePatch("osc().src().out();"), /Unsupported Hydra/);
@@ -1084,9 +1085,9 @@ test("Hydra compiler maps helper operations, sorts reachable uniforms and bounds
     assert.equal(patchErrorLocation(error, unsupported)?.line, 2);
     return true;
   });
-  const badFunctions = program.functions.map((fn, index) =>
-    index ? fn : { ...fn, source: fn.source.replace("float frequency", "vec2 frequency") });
-  assert.throws(() => compileHydra({ ...program, functions: badFunctions }, COMPATIBILITY_HYDRA), /Invalid Triode shader function inputs/);
+  const custom = [{ ...graph.custom[0], definition: { ...graph.custom[0].definition,
+    inputs: [{ name: "bad", type: "vec2", default: 1 }] } }];
+  assert.throws(() => compileHydra({ ...graph, custom }, COMPATIBILITY_HYDRA), /invalid custom color input/);
 });
 
 test("Hydra emits a guarded previous-frame sample for its single output", () => {
@@ -1095,8 +1096,8 @@ test("Hydra emits a guarded previous-frame sample for its single output", () => 
   assert.match(direct.fragment, /^#version 330\n#ifndef VOSC_SELF_FEEDBACK\n#error VOSC self-feedback requires a matching renderer\n#endif\nuniform sampler2D u_vosc_previous;/);
   assert.match(direct.fragment, /return texture\(u_vosc_previous, st\);/);
   assert.match(direct.fragment, /return voscPrevious\( st \);/);
-  assert.equal(direct.spans.length, 1);
-  for (const span of direct.spans) assert.equal(span.location?.line, 2);
+  assert.deepEqual(direct.spans, []);
+  assert.equal(compilePatch("\nsrc(o0).out();", true).spans[0].location?.line, 2);
 
   const blended = compilePatch("osc().blend(src(o0).rotate(12), 0.25).blend(src(o0), 0.5).out(o0);");
   assert.match(blended.fragment, /voscPrevious\(.*12\.0|12\.0 \* 0\.017453/);
@@ -1118,11 +1119,9 @@ test("Hydra emits a guarded previous-frame sample for its single output", () => 
     'glsl:"return texture(u_vosc_previous, _c0.xy);"}); src(o0).tint().out();'), /unsupported custom color dependency/i);
 
   const patch = CUSTOM_GLSL + "src(o0).out();";
-  const program = evaluateHydraPatch(patch);
-  assert("functions" in program);
-  assert.throws(() => compileHydra({ ...program, feedback: null }, patch), /Invalid Triode/);
-  assert.throws(() => compileHydra({ ...program, feedback: { location: null, source: "untrusted" } }, patch),
-    /Invalid Triode previous-frame source/);
+  const graph = evaluateHydraPatch(patch);
+  const nodes = [{ ...graph.nodes[0], source: "untrusted" }];
+  assert.throws(() => compileHydra({ ...graph, nodes }, patch), /Invalid Hydra graph/);
 });
 
 const TWO_OUTPUT_HYDRA = [
@@ -1172,14 +1171,11 @@ test("Hydra rejects unbounded or malformed two-output graphs", () => {
   assert.throws(() => compilePatch(`setFunction({name:"tint",type:"color",inputs:[],glsl:${JSON.stringify(markerBody)}});
     src(o0).tint().out(); src(o0).out(o1);`), /pass framing/);
 
-  const program = evaluateHydraPatch(TWO_OUTPUT_HYDRA);
-  assert("passes" in program && program.passes);
-  const [previous, current] = program.passes;
-  assert.throws(() => compileHydra({ passes: [previous] }, TWO_OUTPUT_HYDRA), /two-output compiler result/);
-  assert.throws(() => compileHydra({ passes: [previous, current], feedback: null }, TWO_OUTPUT_HYDRA), /two-output compiler result/);
-  const altered = { ...current, uniforms: current.uniforms.map(uniform => uniform.name === "u_hydra_shared" ?
-    { ...uniform, value: 0.5 } : uniform) };
-  assert.throws(() => compileHydra({ passes: [previous, altered] }, TWO_OUTPUT_HYDRA), /Conflicting defaults/);
+  const graph = evaluateHydraPatch(TWO_OUTPUT_HYDRA);
+  assert.throws(() => compileHydra({ ...graph, display: graph.nodes.length }, TWO_OUTPUT_HYDRA), /invalid operation reference/);
+  assert.throws(() => compileHydra({ ...graph, feedback: null }, TWO_OUTPUT_HYDRA), /unexpected graph structure/);
+  assert.throws(() => compileHydra({ ...graph, parameters: [...graph.parameters, ["shared", 0.5]] }, TWO_OUTPUT_HYDRA),
+    /duplicate parameter ID/);
 });
 
 test("Hydra saves, exports and restores the accepted two-output artifact without re-evaluating", async () => {
@@ -1286,9 +1282,13 @@ test("Feedback Echo stays cold until manual Run and retains accepted GLSL across
       hydra: { ...saved.accepted.hydra, compilerId: "unpinned" } } }), /provenance/);
     assert.throws(() => parseDocument({ ...saved, accepted: { ...saved.accepted,
       hydra: { ...saved.accepted.hydra, generatedDigest: hash("different") } } }), /provenance/);
+    assert.deepEqual(saved.accepted.hydra.spans, []);
     const invalid = structuredClone(saved);
-    invalid.accepted.hydra.spans[0].lastLine = 99999;
+    invalid.accepted.hydra.spans = [{ firstLine: 1, lastLine: 99999, location: null }];
     assert.throws(() => parseDocument(invalid), /provenance/);
+    invalid.accepted.hydra.spans = [{ firstLine: 1, lastLine: generated.source.split("\n").length,
+      location: { line: 1, column: 1 } }];
+    assert.deepEqual(parseDocument(invalid).accepted?.hydra?.spans, []);
     invalid.accepted.hydra.spans = saved.accepted.hydra.spans;
     invalid.accepted.hydra.patch.digest = hash("corrupt patch");
     assert.throws(() => parseDocument(invalid), /digest/);
@@ -1856,6 +1856,8 @@ for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).ou
     await workspace.openSource(sourceWithText(SOURCE, source), "hydra-js");
     await workspace.reflect();
     host.state.epoch = "older-renderer-epoch";
+    host.state.backend = "opengl";
+    host.state.webgpuTranslation = true;
     delete host.state.hydraTslWgsl;
     const result = await workspace.run();
     const prepare = candidateCalls(host)[0];
@@ -1883,6 +1885,21 @@ test("Hydra refuses admission when the renderer changes during evaluation", asyn
   const result = await workspace.run();
   assert.equal(result.run.phase, "failed");
   assert.equal(result.run.problems[0]?.code, "state_mismatch");
+  assert.equal(candidateCalls(host).length, 0);
+});
+
+test("Cancelling Hydra while checking cold capabilities does not evaluate or prepare a patch", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient, async () => assert.fail("Cancelled Hydra was evaluated"));
+  await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  host.onReflect = async state => { entered.resolve(); await release.promise; return state; };
+  const run = workspace.run();
+  await entered.promise;
+  assert.equal((await workspace.cancelRun()).run.phase, "idle");
+  release.resolve();
+  assert.equal((await run).run.phase, "idle");
   assert.equal(candidateCalls(host).length, 0);
 });
 
@@ -1943,6 +1960,66 @@ test("Direct Hydra WGSL pins the drawn bytes and retains separate Generated GLSL
   } finally {
     await rm(pathRoot, { recursive: true, force: true });
   }
+});
+
+for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).out();', true]] as const) {
+  test(`Cold older renderer keeps automatic compatibility translation (${feedback ? "feedback" : "ordinary"})`, async () => {
+    const host = new FixtureHost();
+    host.state.webgpuAuto = true;
+    host.state.hydraTslWgsl = true;
+    host.state.hydraSelfFeedback = true;
+    host.state.webgpuTranslation = true;
+    const legacy = compilePatch(source, true);
+    let evaluations = 0;
+    let legacyCompilations = 0;
+    const workspace = new Workspace(host as unknown as HostClient, async (_source, _signal, compatibility) => {
+      assert.equal(compatibility, false);
+      evaluations++;
+      return { ...directHydraResult(), legacyArtifact: () => { legacyCompilations++; return legacy; } };
+    });
+    host.onValidate = async () => {
+      host.onValidate = undefined;
+      host.state.backend = "opengl";
+      host.state.hydraTslWgsl = false;
+      throw new HostError("hydra_tsl_unavailable", "Private child does not support direct WGSL.");
+    };
+    await workspace.openSource(sourceWithText(SOURCE, source), "hydra-js");
+    const result = await workspace.run();
+    const [probe, fallback] = candidateCalls(host);
+    assert.equal(probe.params.shaderProfile, "hydra-tsl-wgsl-v1");
+    assert.equal(fallback.params.shaderProfile, undefined);
+    assert.equal(fallback.params.backend, "auto");
+    assert.equal(fallback.params.sha256, hash(Buffer.from(legacy.fragment)));
+    assert.equal(fallback.params.translationProfile, feedback ? "hydra-self-feedback-v1" : undefined);
+    assert.equal(result.run.phase, "drawn");
+    assert.equal(result.reflected?.backend, "webgpu");
+    assert.equal(evaluations, 1);
+    assert.equal(legacyCompilations, 1);
+  });
+}
+
+test("Cold renderer without a translator retains the direct Hydra GLSL companion", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const emitted = directHydraResult();
+  host.onValidate = async () => {
+    host.onValidate = undefined;
+    host.state.backend = "opengl";
+    host.state.hydraTslWgsl = false;
+    host.state.webgpuTranslation = false;
+    throw new HostError("hydra_tsl_unavailable", "Private child only supports OpenGL.");
+  };
+  const workspace = new Workspace(host as unknown as HostClient, async () => ({ ...emitted,
+    legacyArtifact: () => assert.fail("No translator is available for compatibility GLSL") }));
+  await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+  const result = await workspace.run();
+  const [probe, fallback] = candidateCalls(host);
+  assert.equal(probe.params.shaderProfile, "hydra-tsl-wgsl-v1");
+  assert.equal(fallback.params.backend, "opengl");
+  assert.equal(fallback.params.sha256, hash(Buffer.from(emitted.fragment)));
+  assert.equal(result.run.phase, "drawn");
+  assert.equal(result.reflected?.backend, "opengl");
 });
 
 for (const outcome of ["capability miss", "invalid WGSL", "stale host"] as const) {
@@ -2174,5 +2251,18 @@ test("Translated diagnostics keep original GLSL lines and map emitted Hydra span
     diagnostics: [{ message: "unresolved identifier", line: span.firstLine }] });
   const failed = await workspace.run();
   assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: "unresolved identifier",
-    generatedLine: span.firstLine, ...span.location });
+    generatedLanguage: "glsl", generatedLine: span.firstLine, ...span.location });
+});
+
+test("Direct Hydra diagnostics show the generated WGSL location without suggesting a patch line", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const workspace = new Workspace(host as unknown as HostClient, async () => directHydraResult());
+  await workspace.openSource(sourceWithText(SOURCE, "osc()\n  .rotate()\n  .out();"), "hydra-js");
+  host.compileError = reportedError({ code: "shader_failed", message: "WGSL compile failed.",
+    diagnostics: [{ message: "bad generated declaration", line: 2, column: 3 }] });
+  const failed = await workspace.run();
+  assert.deepEqual(failed.run.problems[0], { code: "shader_failed", message: "bad generated declaration",
+    generatedLanguage: "wgsl", generatedLine: 2 });
 });

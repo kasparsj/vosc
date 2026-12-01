@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { compileHydra, HYDRA_EXCHANGE_LIMIT, HYDRA_SOURCE_LIMIT, validHydraLocation } from "./hydra-compiler";
+import { compileHydra } from "./hydra-compiler";
+import { HYDRA_EXCHANGE_LIMIT, HYDRA_SOURCE_LIMIT, UnsupportedHydraOperation, validHydraLocation } from "./hydra-graph";
 import { HostError } from "./local-state";
 
 export const HYDRA_SCHEME = "vosc-hydra";
@@ -98,7 +99,7 @@ export class ElectronHydraEvaluator {
       pid = candidate;
       timer = setTimeout(() => stop(new HostError("hydra_timeout", "Hydra evaluation timed out after 1 second.")), 1000);
       const raw: unknown = await Promise.race([
-        contents.executeJavaScript(`globalThis.evaluateHydra(${JSON.stringify(source)}, ${legacy})`), stopped,
+        contents.executeJavaScript(`globalThis.evaluateHydra(${JSON.stringify(source)})`), stopped,
       ]);
       clearTimeout(timer);
       if (typeof raw !== "string" || Buffer.byteLength(raw) > HYDRA_EXCHANGE_LIMIT) {
@@ -111,14 +112,17 @@ export class ElectronHydraEvaluator {
           typeof message === "string" ? message.slice(0, 2048) : "The Hydra patch could not be evaluated.", undefined, [],
           validHydraLocation(location, source.split(/\r\n|[\n\r\u2028\u2029]/)) ? location : undefined);
       }
-      return compileHydra(result, source);
+      const compilation = compileHydra(result, source, legacy);
+      if (!compilation.directWgsl) return compilation;
+      return { ...compilation, legacyArtifact: () => compileHydra(result, source, true) };
     } catch (error) {
       const contents = window?.webContents;
       if (pid && contents && !contents.isDestroyed() && !contents.isCrashed() && contents.getOSProcessId() === pid && distinct(pid)) {
         contents.forcefullyCrashRenderer();
       }
       if (error instanceof HostError) throw error;
-      throw new HostError("hydra_evaluation", error instanceof Error ? error.message : "The Hydra evaluator failed.");
+      throw new HostError(error instanceof UnsupportedHydraOperation ? "hydra_unsupported" : "hydra_evaluation",
+        error instanceof Error ? error.message : "The Hydra evaluator failed.");
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", cancel);

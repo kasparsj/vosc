@@ -35,6 +35,7 @@ final class DraftRenderer {
     let process: Process
     private(set) var supportsDraftWgsl = false
     private(set) var supportsDraftWebgpuAuto = false
+    private(set) var supportsDraftWebgpuTranslation = false
     private(set) var supportsDraftBackendHandoff = false
     private(set) var supportsDraftHydraSelfFeedback = false
     private(set) var supportsDraftHydraTslWgsl = false
@@ -121,6 +122,9 @@ final class DraftRenderer {
             }
             if let auto = features?["draft_webgpu_auto"] as? NSNumber {
                 supportsDraftWebgpuAuto = CFGetTypeID(auto) == CFBooleanGetTypeID() && auto.boolValue
+            }
+            if let translation = features?["draft_webgpu_translation"] as? NSNumber {
+                supportsDraftWebgpuTranslation = CFGetTypeID(translation) == CFBooleanGetTypeID() && translation.boolValue
             }
             if let handoff = features?["draft_backend_handoff"] as? NSNumber {
                 supportsDraftBackendHandoff = CFGetTypeID(handoff) == CFBooleanGetTypeID() && handoff.boolValue

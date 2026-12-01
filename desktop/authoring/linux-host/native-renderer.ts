@@ -69,6 +69,8 @@ export class NativeRenderer {
   get supportsDraftWgsl() { return this.draftWgsl; }
   private draftWebgpuAuto = false;
   get supportsDraftWebgpuAuto() { return this.draftWebgpuAuto; }
+  private draftWebgpuTranslation = false;
+  get supportsDraftWebgpuTranslation() { return this.draftWebgpuTranslation; }
   private draftBackendHandoff = false;
   get supportsDraftBackendHandoff() { return this.draftBackendHandoff; }
   private draftHydraSelfFeedback = false;
@@ -183,6 +185,7 @@ export class NativeRenderer {
       }
       renderer.draftWgsl = object(capabilities.features) && capabilities.features.draft_wgsl === true;
       renderer.draftWebgpuAuto = object(capabilities.features) && capabilities.features.draft_webgpu_auto === true;
+      renderer.draftWebgpuTranslation = object(capabilities.features) && capabilities.features.draft_webgpu_translation === true;
       renderer.draftBackendHandoff = object(capabilities.features) && capabilities.features.draft_backend_handoff === true;
       renderer.draftHydraSelfFeedback = object(capabilities.features) && capabilities.features.draft_webgpu_hydra_self_feedback === true;
       renderer.draftHydraTslWgsl = object(capabilities.features) && capabilities.features.draft_hydra_tsl_wgsl === true;

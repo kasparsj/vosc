@@ -208,7 +208,7 @@ function parseHydra(value: unknown, generated: DraftSource, wgsl: boolean): Hydr
         typeof value.compilerId === "string" && digestPattern.test(value.compilerId))) ||
       (wgsl ? value.version !== 3 || !value.glslCompanion : value.glslCompanion !== undefined) ||
       value.generatedDigest !== generated.digest || !Array.isArray(value.spans) ||
-      value.spans.length === 0 || value.spans.length > HYDRA_OPERATION_LIMIT ||
+      (value.version !== 3 && value.spans.length === 0) || value.spans.length > HYDRA_OPERATION_LIMIT ||
       Buffer.byteLength(JSON.stringify(value.spans)) > HYDRA_EXCHANGE_LIMIT) throw invalid();
 
   const patch = source(value.patch);
@@ -228,7 +228,10 @@ function parseHydra(value: unknown, generated: DraftSource, wgsl: boolean): Hydr
     return { firstLine: span.firstLine, lastLine: span.lastLine,
       location: span.location && { line: span.location.line, column: span.location.column } };
   });
-  const artifact = { patch, generatedDigest: generated.digest, spans };
+  // Early direct TSL drafts attributed the entire shader to one operation.
+  const coarseMap = value.version === 3 && spans.length === 1 &&
+    spans[0].firstLine === 1 && spans[0].lastLine === generatedLines;
+  const artifact = { patch, generatedDigest: generated.digest, spans: coarseMap ? [] : spans };
   if (value.version === 1) return { version: 1, emitterVersion: 1, ...artifact };
   const compilerId = value.compilerId as string;
   return value.version === 2 ? { version: 2, emitterVersion: HYDRA_EMITTER_VERSION, compilerId, ...artifact } :

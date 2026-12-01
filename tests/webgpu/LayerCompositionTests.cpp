@@ -134,8 +134,28 @@ void verify(const std::string& glsl, const std::string& hydra) {
     catch (const std::runtime_error&) { rejected = true; }
     assert(rejected && preview.feedbackStep() == 2 && preview.readbackFixedFrame() == second);
 
-    assert(preview.prepareLayers(layers, time));
+    auto malformed = layers;
+    std::get<Preview::LayerShader>(malformed[3].source).wgsl =
+        "@fragment fn fs_main() -> @location(0) vec4f { return; }";
+    rejected = false;
+    try { preview.prepareLayers(std::move(malformed), time); }
+    catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()).starts_with("WebGPU layer resource setup");
+    }
+    assert(rejected && preview.feedbackStep() == 2 && preview.readbackFixedFrame() == second);
+    // The setup error must leave its already-submitted requests owned by
+    // the rejected candidate until they have been polled.
+    assert(!preview.prepareLayers(layers, time));
+    const auto context = preview.contextId;
+    const auto drainDeadline = std::chrono::steady_clock::now() + 5s;
+    do {
+        assert(!preview.pollPreparation());
+        assert(std::chrono::steady_clock::now() < drainDeadline);
+        glfwPollEvents();
+        std::this_thread::sleep_for(1ms);
+    } while (!preview.prepareLayers(layers, time));
     waitReady(preview);
+    assert(preview.contextId == context);
     preview.stagePrepared();
     rejected = false;
     try { preview.publishPrepared(false, true); }

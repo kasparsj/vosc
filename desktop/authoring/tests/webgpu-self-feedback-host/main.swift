@@ -25,6 +25,7 @@ final class DraftRenderer {
     let process = ProcessState()
     var supportsDraftWgsl: Bool { Self.fixture.supportsWgsl }
     var supportsDraftWebgpuAuto: Bool { Self.fixture.supportsWebgpuAuto }
+    var supportsDraftWebgpuTranslation: Bool { Self.fixture.supportsTranslation }
     var supportsDraftBackendHandoff: Bool { false }
     var supportsDraftHydraSelfFeedback: Bool { Self.fixture.supportsFeedback }
     var supportsDraftHydraTslWgsl: Bool { Self.fixture.supportsDirectHydra }
@@ -76,6 +77,7 @@ private final class FeedbackRenderer {
     var scene: WireObject = ["revision": 7]
     var supportsWgsl = true
     var supportsWebgpuAuto = true
+    var supportsTranslation = true
     var supportsFeedback = true
     var supportsDirectHydra = false
     var startCount = 0
@@ -235,12 +237,25 @@ private func verify(translated: Bool) throws {
     check(cold["hydraTslWgsl"] as? Bool == true, "Host direct Hydra support must be advertised before renderer startup")
     check(native.mutations.isEmpty, "Cold reflection must not mutate native renderer")
     if !translated {
+        native.scene["backend"] = "opengl"
         let direct: WireObject = ["shaderProfile": directHydraProfile, "backend": "auto"]
         try rejects("cold renderer lacks direct Hydra profile", code: "hydra_tsl_unavailable") {
             try prepare(cold, override: direct)
         }
         check(native.startCount == 1, "Direct Hydra must check the actual private child")
         check(native.mutations.isEmpty, "Cold capability miss must not stage a draft")
+        let older = try execute("reflect")
+        check(older["backend"] as? String == "opengl", "Older child did not begin on OpenGL")
+        check(older["hydraTslWgsl"] as? Bool == false, "OpenGL child must report its actual direct Hydra support")
+        check(older["webgpuAuto"] as? Bool == true, "Older translator child must preserve automatic selection")
+        check(older["webgpuTranslation"] as? Bool == true, "Older child lost its GLSL translator capability")
+        check(older["hydraSelfFeedback"] as? Bool == true, "Older child lost its feedback translator capability")
+        let fallback = try prepare(older, override: ["language": "glsl", "backend": "auto", "translationProfile": feedbackProfile])
+        check(native.prepareParams["translation_profile"] as? String == feedbackProfile, "Older child must receive the translation profile")
+        check(native.prepareParams["backend"] as? String == "auto", "Compatibility compilation must allow automatic selection")
+        check(native.prepareParams["shader_profile"] == nil, "Compatibility compilation sent a direct profile")
+        check(fallback["backend"] as? String == "webgpu", "Automatic compatibility translation did not prepare WebGPU")
+        _ = try execute("run.cancel", fallback, ["lease": lease, "token": fallback["token"]!])
         let legacy = try prepare(cold)
         check(native.prepareParams["shader_profile"] == nil, "Plain WGSL received the direct Hydra profile")
         let mutations = native.mutations

@@ -48,8 +48,10 @@ workflows and platform features that still need it.
 
 1. Pair with the usual Render Host. Create or open a GLSL, WGSL, or Hydra draft
    and press **Run**. The host starts the usual private `vosc` child if needed.
-   The Editor evaluates Hydra in its existing isolated worker and sends the
-   generated shader with its source locations retained for diagnostics.
+   An isolated worker evaluates the Hydra patch and returns a bounded graph.
+   The Editor validates the graph and generates the shader with the pinned
+   Triode compiler. Diagnostics link to known patch locations or identify
+   the generated shader language and line.
 2. VOSC selects a backend and prepares the candidate. When you edit a draft,
    a control with the same name and type keeps its fixed value or OSC range
    and slot. A removed, retyped, or inactive control follows the existing
