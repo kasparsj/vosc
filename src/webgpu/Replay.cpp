@@ -7,13 +7,16 @@
 #include "ofxOscReceiver.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
+#include <string_view>
 
 namespace webgpu {
 namespace {
@@ -26,6 +29,47 @@ struct GlfwSession {
     }
 
     ~GlfwSession() { glfwTerminate(); }
+};
+
+class ReplayTelemetry {
+public:
+    static bool enabled() {
+        const auto* value = std::getenv("VOSC_WEBGPU_REPLAY_TELEMETRY");
+        return value && std::string_view(value) == "1";
+    }
+
+    void accepted(const M1Preview& preview, bool reset = false) {
+        const auto now = Clock::now();
+        if (reset) {
+            count = 0;
+            next = 0;
+        } else {
+            using Milliseconds = std::chrono::duration<double, std::milli>;
+            samples[next] = Milliseconds(now - previous).count();
+            next = (next + 1) % samples.size();
+            count = std::min(count + 1, samples.size());
+        }
+        previous = now;
+        if (!reset && now - lastReport < std::chrono::seconds(1)) return;
+        lastReport = now;
+        auto stats = ofJson{{"min", nullptr}, {"mean", nullptr}, {"max", nullptr}};
+        if (count) {
+            const auto end = samples.begin() + count;
+            const auto [low, high] = std::minmax_element(samples.begin(), end);
+            stats = {{"min", *low}, {"mean", std::accumulate(samples.begin(), end, 0.0) / count}, {"max", *high}};
+        }
+        const auto evidence = ofJson{{"backend", preview.backend}, {"adapter", preview.adapter},
+            {"context", preview.contextId}, {"frame", preview.frames}, {"sample_count", count},
+            {"frame_interval_ms", std::move(stats)}};
+        std::cout << "VOSC_WEBGPU_TELEMETRY " << evidence.dump() << std::endl;
+    }
+
+private:
+    std::array<double, 120> samples{};
+    size_t count = 0;
+    size_t next = 0;
+    Clock::time_point previous;
+    Clock::time_point lastReport;
 };
 
 struct ReplayControls {
@@ -107,6 +151,15 @@ bool prepareReplayLayers(M1Preview& preview, const scene::File& file) {
     layers.reserve(file.webGpuLayers.size());
     for (const auto& layer : file.webGpuLayers) {
         const auto readSource = [&]() -> decltype(M1Preview::Layer::source) {
+            if (layer.boxes) {
+                M1Preview::LayerBoxes boxes{layer.width, layer.height, {}};
+                boxes.instances.reserve(layer.boxes->size());
+                for (const auto& box : *layer.boxes) {
+                    boxes.instances.push_back({box.center[0], box.center[1], box.center[2], box.size,
+                        box.color[0], box.color[1], box.color[2], box.color[3]});
+                }
+                return boxes;
+            }
             if (!layer.replay) {
                 if (shaderDigest(layer.imageBytes) != layer.imageDigest)
                     throw std::runtime_error("WebGPU layer image does not match SHA-256");
@@ -126,6 +179,13 @@ bool prepareReplayLayers(M1Preview& preview, const scene::File& file) {
         layers.push_back({readSource(), layer.rect, layer.rotation, layer.opacity, blend});
     }
     return preview.prepareLayers(std::move(layers));
+}
+
+ofJson replayPixels(const M1Preview& preview) {
+    auto samples = ofJson::array();
+    for (const auto& pixel : preview.pixels)
+        samples.push_back({{"x", pixel.x}, {"y", pixel.y}, {"rgba", pixel.rgba}});
+    return samples;
 }
 
 std::atomic<bool> layerReloadRequested{false};
@@ -192,6 +252,7 @@ private:
         auto evidence = ofJson{{"status", status}, {"context", preview.contextId},
             {"frame", preview.frames}, {"feedback_step", preview.feedbackStep()}};
         if (reason) evidence["reason"] = reason;
+        else evidence["pixels"] = replayPixels(preview);
         std::cout << "VOSC_WEBGPU_RELOAD " << evidence.dump() << std::endl;
     }
 
@@ -235,23 +296,29 @@ int runSceneReplay(const scene::File& file, unsigned int oscPort, int fps, std::
     LayerReload reload(file);
     auto evidence = ofJson{{"backend", preview.backend}, {"adapter", preview.adapter}, {"frame", preview.frames},
         {"size", {preview.width, preview.height}}, {"context", preview.contextId},
-        {"feedback_step", preview.feedbackStep()}, {"pixels", ofJson::array()}};
+        {"feedback_step", preview.feedbackStep()}, {"pixels", replayPixels(preview)}};
     if (replay) evidence["shader_sha256"] = replay->shaderDigest;
     else evidence["layers"] = file.webGpuLayers.size();
-    for (const auto& pixel : preview.pixels)
-        evidence["pixels"].push_back({{"x", pixel.x}, {"y", pixel.y}, {"rgba", pixel.rgba}});
     std::cout << "VOSC_WEBGPU_REPLAY " << evidence.dump() << '\n'
               << "VOSC_SCENE_READY frame=" << preview.frames << " title=" << file.title << std::endl;
 
+    std::optional<ReplayTelemetry> telemetry;
+    if (ReplayTelemetry::enabled()) {
+        telemetry.emplace();
+        telemetry->accepted(preview, true);
+    }
     const auto interval = std::chrono::duration<double>(1.0 / fps);
     while (!preview.shouldClose()) {
         const auto nextFrame = Clock::now() + interval;
+        bool reloaded = false;
         if (oscPort && controls && controls->receive(receiver)) {
             preview.stageControls(controls->values);
             preview.publishControls();
-        } else if (!reload.update(preview)) {
-            preview.draw();
+        } else {
+            reloaded = reload.update(preview);
+            if (!reloaded) preview.draw();
         }
+        if (telemetry) telemetry->accepted(preview, reloaded);
         while (!preview.shouldClose()) {
             const std::chrono::duration<double> remaining = nextFrame - Clock::now();
             if (remaining.count() <= 0) break;

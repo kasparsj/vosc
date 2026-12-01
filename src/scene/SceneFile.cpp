@@ -329,6 +329,35 @@ std::vector<WebGpuLayer> loadWebGpuLayers(const ofJson& layers, const fs::path& 
             next.width = pixels.getWidth();
             next.height = pixels.getHeight();
             next.imageRgba.assign(pixels.begin(), pixels.end());
+        } else if (kind == "boxes" && objectShape(source, {"kind", "size", "instances"})) {
+            const auto& dimensions = source["size"];
+            if (!dimensions.is_array() || dimensions.size() != 2)
+                throw std::runtime_error("invalid WebGPU box layer extent");
+            next.width = boundedInteger(dimensions[0], 1, MaxImageSide);
+            next.height = boundedInteger(dimensions[1], 1, MaxImageSide);
+            const auto& instances = source["instances"];
+            if (!instances.is_array() || instances.empty() || instances.size() > 4356)
+                throw std::runtime_error("WebGPU box layer requires one to 4356 instances");
+            const auto component = [](const ofJson& value, double minimum, double maximum) {
+                if (!value.is_number() || value < minimum || value > maximum)
+                    throw std::runtime_error("invalid WebGPU box instance component");
+                return value.get<float>();
+            };
+            auto& boxes = next.boxes.emplace();
+            boxes.reserve(instances.size());
+            for (const auto& instance : instances) {
+                if (!objectShape(instance, {"center", "size", "color"}) ||
+                    !instance["center"].is_array() || instance["center"].size() != 3 ||
+                    !instance["color"].is_array() || instance["color"].size() != 3)
+                    throw std::runtime_error("invalid WebGPU box instance descriptor");
+                const auto& center = instance["center"];
+                const auto& color = instance["color"];
+                const auto size = component(instance["size"], 0, 1.5);
+                if (size == 0) throw std::runtime_error("WebGPU box size must be positive in float32");
+                boxes.push_back({{component(center[0], -16, 16), component(center[1], -16, 16),
+                                  component(center[2], 1, 16)}, size,
+                                 {component(color[0], 0, 1), component(color[1], 0, 1), component(color[2], 0, 1), 1}});
+            }
         } else {
             throw std::runtime_error("unsupported WebGPU layer source");
         }

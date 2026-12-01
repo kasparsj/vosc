@@ -28,8 +28,8 @@ source revision, pin, staged compiler checksum, and emitted shader checksums.
 The next checkpoints are direct TSL output with paired preview, transactional
 backend switching and standalone WebGPU replay, and mixed-language layered
 2D scenes and feedback. Keep the existing OpenGL replay and private paired
-preview paths usable at each checkpoint. Broader scenes need an agreed show
-corpus and feature order before qualification. The existing private compiler
+preview paths usable at each checkpoint. The broader scene qualification uses the checked-in Camera, Buffer, Video and
+Performance scenes and a focused V3 scene. See the [milestone 5 plan](#milestone-5-scene-coverage). The existing private compiler
 packaging disposition still applies.
 
 ## Goal
@@ -225,6 +225,31 @@ bounded request model.
 | 3. Backend switching and replay | Switch between OpenGL and WebGPU in one `vosc` process. Ship backend status, save and restore, and standalone WebGPU replay. | Switch WebGPU → OpenGL → WebGPU with the same process and socket, retained controls, and a frame for each confirmed backend. Confirm a failed switch leaves the prior preview running. Save a broken working edit, reopen it, and replay the accepted export with the Editor closed. Exercise legacy drafts and V1/V2 scene replay. |
 | 4. Layered 2D and feedback | Add image uploads, transforms, blending, and the bounded RGBA8 ping-pong path. | Composite all three languages on one WebGPU device. Compare orientation, alpha, and blend output. Verify previous-frame reads, initial clear, static and continuous updates, retention after failure, and reset on fresh replay. Reject an incompatible mixed scene before replacing the active scene. |
 | 5. Broader scene coverage | Establish the show corpus and required feature order for 3D, instancing, effects, media, overlay, and telemetry. | Qualify the selected features against those shows and target hardware. Use the results for a separate decision on openFrameworks. |
+
+### Milestone 5 scene coverage
+
+Start with depth-tested geometry and instancing, followed by effects, media,
+the operator overlay, and telemetry. This order establishes what can render
+before qualifying how an operator cues and monitors it.
+
+| Feature | OpenGL baseline | Dawn scope |
+| --- | --- | --- |
+| 3D and instancing | Camera loads a textured model and responds to camera moves. Buffer draws 4,356 instanced boxes and receives live buffer cues. | A V3 scene draws depth-tested boxes in one instanced draw per layer. Compare occlusion in both declaration orders, placement at a rectangular aspect ratio, and bounds and reload behavior. |
+| Effects | Exercise a reversible post effect and record the result of Camera’s FXAA cue. | Compare alpha and additive blending and feedback output with the fixed-time layered composition oracle. |
+| Media | Video decodes a generated local clip. Observe known frames, cue progression, and failed input handling. | Verify oriented, digest-bound PNG/JPEG layers and rejected replacement. |
+| Overlay | On the Mac desktop, open and dismiss the operator dock while scenes render. Compare the window and clean output captures. | The operator dock still requires the OpenGL desktop renderer. |
+| Telemetry | Read the bounded CPU and supported GPU query statistics from the native control API. | Read opt-in wall-clock frame intervals from V3 replay. Identify the adapter and report measured scope. |
+
+Use the GTX 1080 Vulkan lane on Ubuntu and Apple M3 Pro Metal on macOS, with
+native OpenGL controls on both hosts. Run a checked-in OpenGL scene alongside a
+private Dawn preview and verify its live cues and frames during the overlap.
+Record exact sources, binaries, assets, adapters, accepted frames, and pixels.
+
+The checked-in scenes and generated fixtures are a reproducible stand-in for a
+show. A production-show rehearsal remains an evidence gap. Imported models,
+legacy shaders and post effects, live video and camera decoding, and the
+interactive inspector still use the OpenGL renderer. Keep that evidence for
+the separate openFrameworks decision.
 
 ### Validation setup
 

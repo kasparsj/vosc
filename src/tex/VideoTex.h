@@ -17,10 +17,10 @@ public:
     void draw(const glm::vec2 &pos, const glm::vec2 &size) override;
     void choose() override;
     ofTexture & getTexture() override {
-        return videoPlayer.getTexture();
+        return observedFrame ? videoPlayer.getTexture() : emptyTexture;
     }
     const ofTexture & getTexture() const override {
-        return videoPlayer.getTexture();
+        return observedFrame ? videoPlayer.getTexture() : emptyTexture;
     }
     void setUseTexture(bool bUseTex) override {
         videoPlayer.setUseTexture(bUseTex);
@@ -40,5 +40,7 @@ private:
 
     std::unique_ptr<InWindowVideo> inWindow;
     bool observedFrame = false;
+    // openFrameworks can have no texture planes after a failed video load.
+    ofTexture emptyTexture;
     ofVideoPlayer videoPlayer;
 };

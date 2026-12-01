@@ -105,6 +105,8 @@ void verify(const std::string& glsl, const std::string& hydra) {
         {Preview::LayerShader{20, 20, hydra, {}}, {40, 40, 20, 20}, 0, 1, Blend::replace},
         {Preview::LayerShader{16, 16, feedback, {}, Feedback::continuous}, {0, half, 16, 16}, 0, 1, Blend::replace},
         {Preview::LayerImage{1, 1, {128, 0, 0, 128}}, {24, 4, 8, 8}, 0, 1, Blend::add},
+        {Preview::LayerBoxes{16, 16, {{0, 0, 2, 1.4f, 0, 1, 0, 1}, {0, 0, 4, 1.4f, 1, 0, 0, 1}}},
+         {21, 42, 16, 16}, 0, 1, Blend::alpha},
     };
     assert(preview.prepareLayers(layers, time));
     waitReady(preview);
@@ -119,6 +121,8 @@ void verify(const std::string& glsl, const std::string& hydra) {
     checkPixel(first, 8, 8, {30, 16, 239, 255}, 1);
     checkPixel(first, 50, 12, {48, 160, 144, 207}, 1);
     checkPixel(first, 28, 8, {128, 128, 192, 255}, 1);
+    checkPixel(first, 29, 50, {0, 255, 0, 255});
+    checkPixel(first, 22, 43, {64, 128, 192, 255});
     const int hydraValue = std::lround((.5 + .5 * std::sin(10.5 / 20)) * 255);
     checkPixel(first, 50, 50, {hydraValue, hydraValue, hydraValue, 255}, 1);
     checkPixel(first, 5, 37, {153, 128, 64, 255}, 1);
