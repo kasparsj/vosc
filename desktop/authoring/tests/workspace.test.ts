@@ -1578,14 +1578,15 @@ test("Hydra cancellation after evaluation prevents admission after native reflec
   host.state.lease = "prior-native-lease";
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const workspace = new Workspace(host as unknown as HostClient, async text => compilePatch(text));
+  const workspace = new Workspace(host as unknown as HostClient, async text => {
+    host.onReflect = async state => {
+      entered.resolve();
+      await release.promise;
+      return state;
+    };
+    return compilePatch(text);
+  });
   await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
-  await workspace.reflect();
-  host.onReflect = async state => {
-    entered.resolve();
-    await release.promise;
-    return state;
-  };
   const pending = workspace.run();
   await entered.promise;
   assert.equal(workspace.view().run.phase, "preparing");
@@ -1841,9 +1842,10 @@ const directHydraResult = () => ({ ...compilePatch(HYDRA), directWgsl: {
 } });
 
 for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).out();', true]] as const) {
-  test(`Older translator-capable hosts retain the Hydra preview (${feedback ? "feedback" : "ordinary"})`, async () => {
+  test(`Fresh host capabilities preserve older Hydra translation (${feedback ? "feedback" : "ordinary"})`, async () => {
     const host = new FixtureHost();
     host.state.webgpuAuto = true;
+    host.state.hydraTslWgsl = true;
     host.state.hydraSelfFeedback = true;
     host.state.backend = "webgpu";
     const evaluated: boolean[] = [];
@@ -1852,6 +1854,9 @@ for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).ou
       return compilePatch(text, legacy);
     });
     await workspace.openSource(sourceWithText(SOURCE, source), "hydra-js");
+    await workspace.reflect();
+    host.state.epoch = "older-renderer-epoch";
+    delete host.state.hydraTslWgsl;
     const result = await workspace.run();
     const prepare = candidateCalls(host)[0];
     assert.deepEqual(evaluated, [true]);
@@ -1863,6 +1868,23 @@ for (const [source, feedback] of [[HYDRA, false], ['osc().blend(src(o0), 0.6).ou
     assert.equal(prepare.params.sha256, hash(Buffer.from(compilePatch(source, true).fragment)));
   });
 }
+
+test("Hydra refuses admission when the renderer changes during evaluation", async () => {
+  const host = new FixtureHost();
+  host.state.webgpuAuto = true;
+  host.state.hydraTslWgsl = true;
+  const workspace = new Workspace(host as unknown as HostClient, async (text, _signal, legacy = false) => {
+    assert.equal(legacy, false);
+    host.state.epoch = "new-renderer-epoch";
+    delete host.state.hydraTslWgsl;
+    return compilePatch(text);
+  });
+  await workspace.openSource(sourceWithText(SOURCE, HYDRA), "hydra-js");
+  const result = await workspace.run();
+  assert.equal(result.run.phase, "failed");
+  assert.equal(result.run.problems[0]?.code, "state_mismatch");
+  assert.equal(candidateCalls(host).length, 0);
+});
 
 test("Direct Hydra WGSL pins the drawn bytes and retains separate Generated GLSL across Save and Restore", async () => {
   const host = new FixtureHost();

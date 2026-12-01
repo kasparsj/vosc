@@ -140,6 +140,7 @@ type Attempt = {
 
 const glslCompanion = (hydra?: HydraProvenance) => hydra?.version === 3 ? hydra.glslCompanion : undefined;
 const usesWgsl = (attempt: Attempt) => attempt.language === "wgsl" || !!glslCompanion(attempt.hydra);
+const requiresLegacyHydra = (state: ReflectedDraft) => state.webgpuAuto === true && state.hydraTslWgsl !== true;
 type WireComponent = { fixed: number } | { slot: string; low: number; high: number };
 type WireBindings = Record<string, { type?: string; components: WireComponent[] }>;
 type Prepared = RunIdentity & Version & {
@@ -1003,6 +1004,7 @@ export class Workspace {
   private async prepareAndMaybeCommit(attempt: Attempt) {
     try {
       let wgslAlternative: Attempt | undefined;
+      let compiledFor: Pick<ReflectedDraft, "target" | "epoch"> & { legacy: boolean } | undefined;
       this.requirePreAdmission(attempt);
       if (!attempt.source.base64) throw new HostError("empty_source", "Enter source before running.");
       if (attempt.language === "hydra-js" && !attempt.restoring) {
@@ -1013,9 +1015,13 @@ export class Workspace {
         try {
           const patch = attempt.source;
           const patchText = new TextDecoder().decode(Buffer.from(patch.base64, "base64"));
-          const capabilities = this.state ?? await this.host.rpc("reflect", {}) as ReflectedDraft;
+          const capabilities = await this.host.rpc("reflect", {}) as ReflectedDraft | null;
           if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
-          const legacy = capabilities?.webgpuAuto === true && capabilities.hydraTslWgsl !== true;
+          if (capabilities?.target !== attempt.peer.target || typeof capabilities.epoch !== "string") {
+            throw new HostError("state_mismatch", "Could not confirm the Render Host before Hydra evaluation.");
+          }
+          const legacy = requiresLegacyHydra(capabilities);
+          compiledFor = { target: capabilities.target, epoch: capabilities.epoch, legacy };
           const { fragment, spans, directWgsl } = await this.evaluateHydra(patchText, job.signal, legacy);
           if (job.signal.aborted || !this.freshHydraRun(attempt)) return;
           const source = sourceWithText({ name: "Generated Hydra GLSL", origin: patch.name, digest: "", base64: "" }, fragment);
@@ -1051,6 +1057,10 @@ export class Workspace {
       const raw = await lease.host.rpc("reflect", {});
       this.requirePreAdmission(attempt);
       const state = this.receive(raw);
+      if (compiledFor && (compiledFor.target !== state.target || compiledFor.epoch !== state.epoch ||
+          compiledFor.legacy !== requiresLegacyHydra(state))) {
+        throw new HostError("state_mismatch", "The Render Host changed during Hydra evaluation. Run again.");
+      }
       if (lease.version && lease.version.epoch !== state.epoch) {
         this.lease = null;
         this.acknowledged = null;

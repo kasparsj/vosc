@@ -837,7 +837,7 @@ export class Draft {
       role: "draft", version: wireVersion, target: this.target, epoch: this.epoch, revision: this.revision,
       webgpuAuto: true,
       hydraSelfFeedback: true,
-      hydraTslWgsl: true,
+      hydraTslWgsl: scene.backend !== "webgpu" || this.renderer?.supportsDraftHydraTslWgsl === true,
       ...(scene.backend === "webgpu" && object(scene.draft_controls) ? { webgpuControls: true } : {}),
       uniforms: uniforms(scene), slots: [...this.slots.keys()].sort().map(id => this.slots.get(id)!),
       needsRestore: !this.activation || scene.draft_device_lost === true,
