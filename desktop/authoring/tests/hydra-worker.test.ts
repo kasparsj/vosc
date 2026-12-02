@@ -15,6 +15,28 @@ async function workerReply(source: string) {
   return response;
 }
 
+test("The staged defaults fill only the VOSC built-ins and preserve graph links", async () => {
+  const source = `osc(undefined, 2).rotate().rotateDeg(3).rotateRad(undefined, 4)
+    .blend(src(o0)).modulate(osc(5, undefined, 6), undefined).out();`;
+  const graph = parseHydraGraph(JSON.parse(await workerReply(source)), source);
+  assert.deepEqual(graph.nodes.map(({ name, args, input, other }) => [name, args, input, other]), [
+    ["osc", [60, 2, 0], null, null],
+    ["rotate", [10, 0], 0, null],
+    ["rotateDeg", [3, 0], 1, null],
+    ["rotateRad", [0.174533, 4], 2, null],
+    ["src", [], null, null],
+    ["blend", [0.5], 3, 4],
+    ["osc", [5, 0.1, 6], null, null],
+    ["modulate", [0.1], 5, 6],
+  ]);
+  const unsupported = "osc().color().out();";
+  assert.match(parseHydraWorkerError(JSON.parse(await workerReply(unsupported)), unsupported)?.message ?? "",
+    /Unsupported Hydra operation "color"/);
+  const malformed = structuredClone(graph);
+  malformed.nodes[5].args = [];
+  assert.throws(() => parseHydraGraph(malformed, source), /unsupported operation or arity/);
+});
+
 test("A large oscillator patch crosses the 64 KiB worker boundary as a graph", async () => {
   const source = await readFile("tests/fixtures/hydra/large-oscillator.js", "utf8");
   const encoded = await workerReply(source);

@@ -1,7 +1,9 @@
 import type { ColorTransform } from "vosc-triode-compiler";
+import { transforms, type TransformInput } from "vosc-triode-transforms";
 import {
   HYDRA_DEPTH_LIMIT, HYDRA_OPERATION_LIMIT, HYDRA_PARAMETER_LIMIT, HYDRA_EXCHANGE_LIMIT, HYDRA_COLOR_BODY_LIMIT,
-  hydraFrequency, hydraNumber, hydraParameterId, record, UnsupportedHydraOperation, validCustomName, validateColorBody, validHydraLocation,
+  hydraNumber, hydraParameterId, hydraTransform, hydraTransformNumber, record,
+  UnsupportedHydraOperation, validCustomName, validateColorBody, validHydraLocation,
   type HydraGraph, type HydraLocation,
 } from "./hydra-graph";
 
@@ -43,11 +45,27 @@ export function evaluateHydraPatch(source: string): HydraGraph {
     }
   }
 
-  function scalar(value: unknown, label: string, minimum?: number, maximum?: number) {
+  function constant(value: unknown, label: string) {
     if (typeof value === "function" || Array.isArray(value)) {
       throw new UnsupportedHydraOperation(`${label} requires a constant scalar. Frame callbacks and array sequences are unsupported.`);
     }
-    return hydraNumber(value, label, minimum, maximum);
+    return value;
+  }
+
+  function scalar(value: unknown, label: string, minimum?: number, maximum?: number) {
+    return hydraNumber(constant(value, label), label, minimum, maximum);
+  }
+
+  function builtinArgs(name: string, inputs: readonly TransformInput[], args: unknown[], first = 0) {
+    const values: (number | string)[] = [];
+    for (let i = 0; i < inputs.length; i++) {
+      const input = inputs[i];
+      const given = args[first + i];
+      const value = given === undefined ? input.default : given;
+      const handle = name === "blend" && value && typeof value === "object" ? handles.get(value) : undefined;
+      values.push(handle ?? hydraTransformNumber(name, input.name, constant(value, `${name} ${input.name}`)));
+    }
+    return values;
   }
 
   function wrap(name: string, args: (number | string)[], input?: PatchNode, other?: PatchNode) {
@@ -72,22 +90,16 @@ export function evaluateHydraPatch(source: string): HydraGraph {
     const graph = new Proxy(surface, {
       get(target, key) {
         if (key === "out") return target.out;
-        if (key === "rotate" || key === "rotateDeg" || key === "rotateRad") {
+        const builtin = hydraTransform(key);
+        if (typeof key === "string" && builtin && builtin.type !== "src") {
+          const combines = builtin.type === "combine" || builtin.type === "combineCoord";
+          const first = Number(combines);
           return (...args: unknown[]) => {
-            arity(key, args.length, 0, 2);
-            const [angle = key === "rotateRad" ? 0.174533 : 10, speed = 0] = args;
-            return wrap(key, [scalar(angle, `${key} angle`), scalar(speed, `${key} speed`)], node);
-          };
-        }
-        if (key === "blend" || key === "modulate") {
-          return (...args: unknown[]) => {
-            arity(key, args.length, 1, 2);
-            const [other, amount = key === "blend" ? 0.5 : 0.1] = args;
+            arity(key, args.length, first, first + builtin.inputs.length);
+            const other = combines ? args[0] : undefined;
             const branch = other && typeof other === "object" ? graphs.get(other) : undefined;
-            if (!branch) throw new UnsupportedHydraOperation(`${key} requires another single-pass chain.`);
-            const id = key === "blend" && amount && typeof amount === "object" ? handles.get(amount) : undefined;
-            const value = id ?? (key === "blend" ? scalar(amount, "blend amount", 0, 1) : scalar(amount, "modulate amount"));
-            return wrap(key, [value], node, branch);
+            if (combines && !branch) throw new UnsupportedHydraOperation(`${key} requires another single-pass chain.`);
+            return wrap(key, builtinArgs(key, builtin.inputs, args, first), node, branch);
           };
         }
         const entry = typeof key === "string" ? custom.get(key) : undefined;
@@ -107,9 +119,9 @@ export function evaluateHydraPatch(source: string): HydraGraph {
   }
 
   function osc(...args: unknown[]) {
-    arity("osc", args.length, 0, 3);
-    const [frequency = 60, sync = 0.1, offset = 0] = args;
-    return wrap("osc", [hydraFrequency(scalar(frequency, "osc frequency", 0)), scalar(sync, "osc sync"), scalar(offset, "osc offset")]);
+    const { inputs } = transforms.osc;
+    arity("osc", args.length, 0, inputs.length);
+    return wrap("osc", builtinArgs("osc", inputs, args));
   }
 
   function src(...args: unknown[]) {
