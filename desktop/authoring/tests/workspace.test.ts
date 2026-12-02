@@ -16,7 +16,7 @@ import { TRIODE_COMPILER_ID } from "vosc-triode-identity";
 import { compileHydra } from "../src/hydra-compiler";
 import { evaluateHydraPatch, patchErrorLocation } from "../src/hydra-patch";
 import { Workspace } from "../src/workspace";
-import { HostClient, reportedError } from "../src/host-client";
+import { HostClient, isLoopbackHost, reportedError } from "../src/host-client";
 import { Importer } from "../src/importer";
 import { CALLBACK_UNIFORM, type AcceptedRendering, type DraftBackend, type DraftProject, type DraftSource, type DraftUniform, type Peer, type PreviewFrame, type ReflectedDraft } from "../src/contracts";
 
@@ -32,6 +32,15 @@ function oscString(value: string) {
   buffer.write(value, "ascii");
   return buffer;
 }
+
+test("This Mac loopback detection recognizes numeric IPv4, IPv6 and mapped addresses", () => {
+  for (const address of ["127.0.0.1", "127.33.1.9", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::FFFF:7F01:1"]) {
+    assert.equal(isLoopbackHost(address), true, address);
+  }
+  for (const address of ["localhost", "127.300.0.1", "::", "::ffff:192.0.2.1", "192.168.1.153"]) {
+    assert.equal(isLoopbackHost(address), false, address);
+  }
+});
 
 test("the OSC relay accepts only one configured-shape normalized amplitude", () => {
   const sample = Buffer.alloc(4);
@@ -660,6 +669,46 @@ test("queued and in-flight Runs cannot thaw a preview after transport loss", asy
     assert.ok(restored.previewTicket);
     assert.notEqual(restored.previewTicket, ticket);
     assert.equal(restored.document?.acceptedArtifact?.sourceDigest, drawn.document?.acceptedArtifact?.sourceDigest);
+  }
+});
+
+test("same-host re-pairing retires the superseded session and cannot admit its late receipt", async () => {
+  for (const duringCommit of [false, true]) {
+    const host = Object.assign(new FixtureHost(), {
+      async checkPair() {
+        this.peer = { ...PEER }; // Replace the pinned connection without changing the paired identity.
+        return { state: "approved", peer: this.peer };
+      },
+    });
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const original = await workspace.run();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let pending: ReturnType<Workspace["run"]> | undefined;
+    if (duringCommit) {
+      setSource(workspace, "#version 330\nout vec4 color;\nvoid main() { color = vec4(1); }");
+      host.afterCommit = async () => { entered.resolve(); await release.promise; };
+      pending = workspace.run();
+      await entered.promise;
+    }
+    const result = await workspace.checkPair();
+    assert.equal(result.state, "approved");
+    assert.equal(result.workspace?.previewRestoreRequired, true);
+    assert.equal(result.workspace?.previewTicket, null);
+    assert.equal(result.workspace?.document?.acceptedArtifact?.id, original.document?.acceptedArtifact?.id);
+    release.resolve();
+    await pending;
+    host.afterCommit = undefined;
+    assert.equal(workspace.view().previewTicket, null);
+    assert.equal(workspace.view().document?.acceptedArtifact?.id, original.document?.acceptedArtifact?.id);
+    assert.throws(() => workspace.run(), { code: "restore_required" });
+    assert.ok(host.sessionRequests.some(row => row.recovery && row.method === "run.fence"));
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn", JSON.stringify(restored.run));
+    assert.ok(restored.previewTicket);
+    assert.notEqual(restored.reflected?.lease, original.reflected?.lease);
+    assert.equal(restored.document?.acceptedArtifact?.sourceDigest, original.document?.acceptedArtifact?.sourceDigest);
   }
 });
 

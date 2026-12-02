@@ -5,6 +5,7 @@ import Security
 
 typealias WireObject = [String: Any]
 let wireVersion = 1
+let editorPublicationMode = "editor-v1"
 let wireLimit = 256 * 1024
 let previewFrameLimit = 240 * 1024
 
@@ -43,6 +44,7 @@ struct Request {
     let target: String?
     let epoch: String?
     let revision: Int?
+    let editorPublication: Bool
     let params: WireObject
     let bytes: Data
 
@@ -52,7 +54,8 @@ struct Request {
               id.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil,
               let method = object["method"] as? String, method.utf8.count <= 32,
               let params = object["params"] as? WireObject,
-              Set(object.keys).isSubset(of: ["id", "method", "version", "params", "target", "epoch", "revision"]),
+              Set(object.keys).isSubset(of: ["id", "method", "version", "params", "target", "epoch", "revision", "publication"]),
+              object["publication"] == nil || object["publication"] as? String == editorPublicationMode,
               object["target"] == nil || object["target"] is String,
               object["epoch"] == nil || object["epoch"] is String,
               object["revision"] == nil || wireInt(object["revision"]) != nil
@@ -66,6 +69,7 @@ struct Request {
         self.target = object["target"] as? String
         self.epoch = object["epoch"] as? String
         self.revision = wireInt(object["revision"])
+        self.editorPublication = object["publication"] != nil
         self.bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
@@ -88,7 +92,7 @@ final class WireSession {
     private var deadline: DispatchWorkItem?
     private var running = true
     private(set) var peer: String?
-    private(set) var editorPublication = false
+    var loopbackPeer: Bool { Self.isLoopback(connection.endpoint) }
 
     init(_ connection: NWConnection, queue: DispatchQueue, requiresClient: Bool,
          handled: @escaping (WireSession, Request) -> Void, closed: @escaping (UUID) -> Void) {
@@ -113,7 +117,6 @@ final class WireSession {
                     }
                     guard let leaf = leaf else { stop(); return }
                     peer = sha256Hex(SecCertificateCopyData(leaf) as Data)
-                    editorPublication = Self.isLoopback(connection.endpoint)
                 }
                 armDeadline()
                 receive()

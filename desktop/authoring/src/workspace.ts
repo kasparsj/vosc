@@ -12,7 +12,7 @@ import { BINDING_LIMIT, CALLBACK_UNIFORM, HYDRA_FEEDBACK_PROFILE, HYDRA_TSL_WGSL
   type ReflectedDraft, type RunIdentity, type RunMode,
   type RunProblem, type RunView, type Slot, type TranslationIdentity, type WorkspaceView } from "./contracts";
 import { editorText, MAX_PROJECT_BYTES, parseBinding, parseDocument, parseProject, source as checkedSource, sourceWithText, titleFor, validUniformName, writeReplay, writeWebGpuReplay } from "./draft-project";
-import { reportedError, type HostClient, type HostSession } from "./host-client";
+import { isLoopbackHost, reportedError, type HostClient, type HostSession } from "./host-client";
 import { hash, HostError, writeAtomically } from "./local-state";
 import { SampleRelay } from "./osc-samples";
 
@@ -208,10 +208,6 @@ type ReceiptStatus = {
 
 function samePeer(left: Peer | null, right: Peer | null) {
   return left !== null && right !== null && left.target === right.target && left.fingerprint === right.fingerprint;
-}
-
-function localPreviewEndpoint(peer: Peer) {
-  return /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/i.test(peer.endpoint.host);
 }
 
 function hostKey(peer: Peer) { return `${peer.target}:${peer.fingerprint}`; }
@@ -529,7 +525,7 @@ export class Workspace {
       lastObservation: this.lastObservation, document: this.documentView(), documentGeneration: this.documentGeneration, peer: this.host.peer, reflected: this.state, project, previewReady: this.previewMatches(),
       drawnReceipt: this.previewMatches() ? this.acknowledged?.receipt ?? null : null,
       previewTicket: this.previewAuthority && this.previewAuthorityMatches(this.previewAuthority) ? this.previewAuthority.ticket : null,
-      previewAgeLimitMs: this.host.peer && localPreviewEndpoint(this.host.peer) ? 500 : 1000,
+      previewAgeLimitMs: this.host.peer && isLoopbackHost(this.host.peer.endpoint.host) ? 500 : 1000,
       previewRestoreRequired: this.previewRestoreRequired,
       samplePort: this.samples.port, notice: this.notice,
       callback: callbackValue === undefined ? null : { value: callbackValue,
@@ -578,7 +574,7 @@ export class Workspace {
       const reason = error instanceof HostError ? error.code : "frame_error";
       if (this.previewAuthority === authority && authority.lease.host.isSelected() && this.lease === authority.lease) {
         let lost = PREVIEW_LOST_CODES.has(reason);
-        if (!localPreviewEndpoint(authority.lease.host.peer) && this.previewAuthorityMatches(authority, revision)) {
+        if (!isLoopbackHost(authority.lease.host.peer.endpoint.host) && this.previewAuthorityMatches(authority, revision)) {
           if (reason === "renderer_timeout" || reason === "renderer_transport") {
             // An individual readback can miss its deadline. Require a sustained native stall.
             const now = performance.now();
@@ -701,10 +697,11 @@ export class Workspace {
 
   checkPair() {
     return this.perform(async () => {
-      const before = this.host.peer;
       const result = await this.host.checkPair();
-      if (result.peer && !samePeer(before, result.peer)) this.dropRun();
-      return { state: result.state, ...(result.peer ? { workspace: await this.linked() } : {}) };
+      if (!result.peer) return { state: result.state };
+      if (this.previewAuthority) this.previewRestoreRequired = true;
+      this.dropRun();
+      return { state: result.state, workspace: await this.linked() };
     });
   }
 
@@ -866,7 +863,8 @@ export class Workspace {
   }
 
   private currentControl(write: ControlWrite) {
-    return this.context === write.context && this.lease === write.lease && samePeer(this.host.peer, write.lease.host.peer);
+    return this.context === write.context && this.lease === write.lease && write.lease.host.isSelected() &&
+      samePeer(this.host.peer, write.lease.host.peer);
   }
 
   private finishControl(write: ControlWrite) {
@@ -1497,7 +1495,7 @@ export class Workspace {
         receipt.result?.control_digest !== prepared.controlDigest) {
       throw new HostError("missing_drawn_receipt", "A matching native first-frame receipt was not received.");
     }
-    if (!this.current(attempt)) { commit.terminal = true; return; }
+    if (!this.current(attempt) || !commit.lease.host.isSelected()) { commit.terminal = true; return; }
     if (!attempt.restoring && this.mustRestoreBeforeRun(attempt.peer)) {
       // The write reached the renderer before preview loss. Settle its receipt without reopening preview authority.
       commit.lease.version = this.receive(state, true);
@@ -1592,7 +1590,7 @@ export class Workspace {
   private canRunAfterRestart(state: ReflectedDraft, lease: Lease) {
     const accepted = this.document?.accepted;
     const peer = lease.host.peer;
-    return localPreviewEndpoint(peer) && state.editorPublication !== true && !this.unknownCommit && !this.pendingReply &&
+    return isLoopbackHost(peer.endpoint.host) && state.editorPublication !== true && !this.unknownCommit && !this.pendingReply &&
       state.needsRestore && !state.lease && !!accepted &&
       (accepted.rendering?.backend === "webgpu" || accepted.language === "wgsl") &&
       samePeer(this.host.peer, peer) && samePeer(accepted.project.destination, peer) &&

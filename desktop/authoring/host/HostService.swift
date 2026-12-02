@@ -281,6 +281,9 @@ final class HostService {
     private func handle(_ session: WireSession, _ request: Request, authenticated: Bool) {
         do {
             if !authenticated {
+                guard !request.editorPublication else {
+                    throw WireError("invalid_request", "Editor publication requires the paired draft connection")
+                }
                 session.respond(success(request, try pair(request)))
                 return
             }
@@ -291,7 +294,10 @@ final class HostService {
             guard request.target == target else {
                 throw WireError("wrong_target", "The selected service identity does not match this render host")
             }
-            let editorPublication = session.editorPublication
+            let editorPublication = request.editorPublication
+            guard !editorPublication || session.loopbackPeer else {
+                throw WireError("editor_route_required", "Connect to This Mac over a numeric loopback address for Editor publication")
+            }
             let prefix = fingerprint + (editorPublication ? ":local:" : ":remote:")
             let key = prefix + request.id
             if request.method == "frame.snapshot" || request.method == "frame.next" {
@@ -452,7 +458,7 @@ final class HostService {
         let ownsLease = {
             self.leaseOwner == fingerprint && self.previewLease != nil &&
                 self.previewLease == request.params["lease"] as? String && self.revokedPreviewLease == nil &&
-                self.leaseEditorPublication == session.editorPublication
+                self.leaseEditorPublication == request.editorPublication
         }
         guard ownsLease() else {
             throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
@@ -566,7 +572,8 @@ final class HostService {
             guard let rpcPort = authenticated?.port?.rawValue else {
                 throw WireError("not_ready", "Authenticated draft listener is still starting")
             }
-            return ["role": "draft", "target": target, "version": wireVersion, "rpcPort": rpcPort]
+            return ["role": "draft", "target": target, "version": wireVersion, "rpcPort": rpcPort,
+                    "editorPublication": editorPublicationMode]
         }
         guard request.target == target else {
             throw WireError("wrong_target", "Verify the render host identity before pairing")

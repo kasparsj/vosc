@@ -11,6 +11,7 @@ import { browseLocalHosts } from "./local-discovery";
 import type { DiscoveredPeer, Discovery, Endpoint, PairingRequest, Peer, PeerCandidate } from "./contracts";
 
 const PROTOCOL_VERSION = 1;
+const EDITOR_PUBLICATION = "editor-v1";
 const RPC_DEADLINE = 12_000;
 const MAX_FRAME = 1024 * 1024;
 const MAX_PREVIEW_FRAME = 240 * 1024;
@@ -34,6 +35,7 @@ function checkedIdentity(identity: ClientIdentity) {
 interface PinnedPeer extends Peer {
   leaf: Buffer;
   rpcPort: number;
+  publication?: typeof EDITOR_PUBLICATION | "upgrade";
 }
 type DraftVersion = { epoch: string; revision: number };
 type ReplyObservation = { bytes?: number };
@@ -58,6 +60,7 @@ interface Envelope {
   target?: string;
   epoch?: string;
   revision?: number;
+  publication?: typeof EDITOR_PUBLICATION;
   params: Record<string, unknown>;
 }
 type Reply =
@@ -81,6 +84,14 @@ function normalizedFingerprint(value: unknown) {
 
 function exactLeaf(peer: PeerCertificate, leaf: Buffer) {
   return Boolean(peer.raw && peer.raw.length === leaf.length && timingSafeEqual(peer.raw, leaf));
+}
+
+export function isLoopbackHost(host: string) {
+  const family = isIP(host);
+  if (family === 4) return host.startsWith("127.");
+  if (family !== 6 || host.includes("%")) return false;
+  const normalized = new URL(`http://[${host}]/`).hostname;
+  return normalized === "[::1]" || /^\[::ffff:7f[0-9a-f]{2}:/.test(normalized);
 }
 
 function endpoint(value: unknown): Endpoint {
@@ -473,24 +484,29 @@ export class HostClient {
     }, undefined, () => this.requireCandidate(candidate));
     this.requireCandidate(candidate);
     if (!response.ok) throw reportedError(response.error);
-    const data = response.result as { role: string; version: number; target: string; rpcPort: number };
+    const data = response.result as { role: string; version: number; target: string; rpcPort: number; editorPublication?: string };
     if (data?.role !== "draft" || data.version !== PROTOCOL_VERSION || typeof data.target !== "string" ||
         !/^[A-Fa-f0-9-]{36}$/.test(data.target) ||
         (candidate.expectedTarget && candidate.expectedTarget !== data.target)) {
       throw new HostError("wrong_host", "This endpoint is not the selected compatible draft host.");
     }
     const rpc = endpoint({ host: candidate.endpoint.host, port: data.rpcPort });
+    const wantsEditor = process.platform === "darwin" && isLoopbackHost(candidate.endpoint.host);
+    const publication = wantsEditor ? data.editorPublication === EDITOR_PUBLICATION ? EDITOR_PUBLICATION : "upgrade" : undefined;
     return { target: data.target, endpoint: candidate.endpoint, leaf: candidate.leaf,
-      fingerprint: candidate.fingerprint, rpcPort: rpc.port };
+      fingerprint: candidate.fingerprint, rpcPort: rpc.port, publication };
   }
 
   private async connectPeer(peer: PinnedPeer, assertSelected: () => void) {
     const identity = await this.identity();
     assertSelected();
     const result = await this.request(peer, peer.rpcPort, "health", {}, undefined, identity, undefined, assertSelected) as
-      { role?: string; version?: number; target?: string };
+      { role?: string; version?: number; target?: string; editorPublication?: boolean };
     if (result?.role !== "draft" || result.version !== PROTOCOL_VERSION || result.target !== peer.target) {
       throw new HostError("wrong_host", "The authenticated endpoint is not the selected draft host.");
+    }
+    if (peer.publication === EDITOR_PUBLICATION && result.editorPublication !== true) {
+      throw new HostError("editor_route_required", "The Render Host did not confirm This Mac publication. Install the matching signed companion.");
     }
     const known = (await this.trustedHosts()).filter(item => item.target !== peer.target);
     await mkdir(this.data, { recursive: true, mode: 0o700 });
@@ -509,9 +525,14 @@ export class HostClient {
   private async request(peer: PinnedPeer, port: number, method: string, params: Record<string, unknown>,
                         state?: DraftVersion, identity?: ClientIdentity,
                         id: string = randomUUID(), assertSelected?: () => void, observation?: ReplyObservation) {
+    const upgrade = identity && peer.publication === "upgrade";
+    if (upgrade && method !== "health" && method !== "reflect") {
+      throw new HostError("host_upgrade_required", "Update the Render Host to enable This Mac preview.");
+    }
     const envelope: Envelope = {
       id, method, params, version: PROTOCOL_VERSION, target: peer.target,
       epoch: state?.epoch, revision: state?.revision,
+      publication: identity && peer.publication === EDITOR_PUBLICATION ? EDITOR_PUBLICATION : undefined,
     };
     const response = method === "frame.next"
       ? await this.requestLiveFrame(peer, envelope, identity, assertSelected, observation)
@@ -519,7 +540,7 @@ export class HostClient {
     if (!response.ok) {
       throw reportedError(response.error, DRAW_WRITES.has(method) && response.error.code === "renderer_uncertain" ? id : undefined);
     }
-    return response.result;
+    return upgrade ? { ...(response.result as object), inlinePreview: false, livePreview: false } : response.result;
   }
 
   private requestLiveFrame(peer: PinnedPeer, envelope: Envelope, identity?: ClientIdentity,
