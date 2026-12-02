@@ -22,10 +22,12 @@ python3 scripts/package_macos.py \
 The staging command combines the signal graph and GLSL compiler modules from
 the Triode commit in `triode-compiler-pin.json` with the Editor's adapter in
 `compiler/vosc-single-pass.js`. The isolated patch worker returns a bounded
-signal graph. The Editor main process validates that graph and runs the pinned
-compiler to emit GLSL 330 and direct WGSL. The compatibility path still uses
-VOSC's GLSL-to-WGSL translator. Direct TSL diagnostics name the generated shader
-and line when no patch location is available.
+signal graph. The Editor main process validates it and converts it to the typed
+Triode graph. Triode emits the GLSL and WGSL functions, and VOSC supplies the
+native wrappers, controls and previous-frame sampling. Custom GLSL and two-output
+patches keep the compatibility compiler. Older Dawn hosts use VOSC's GLSL-to-WGSL
+translator. Direct TSL diagnostics name the generated shader and line when no
+patch location is available.
 The pin records the source hashes, base revision and historical proof digest.
 For an offline Editor build without a sibling Triode checkout, copy the
 verified `build/triode/` directory into the Editor tree and

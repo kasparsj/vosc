@@ -16,6 +16,7 @@ export const triodeInputs = [
   "src/lib/array-utils.js", "src/lib/easing-functions.js", "src/tsl/export-signal.js",
   "src/tsl/pattern-noise.js", "src/tsl/signal-node.js", "src/tsl/transforms.js",
 ];
+export const compilerTypeFiles = ["src/graph/index.d.ts", "src/tsl/export-signal.d.ts"];
 export const threeInputs = ["core", "module", "tsl", "webgpu"].map(name => `node_modules/three/build/three.${name}.js`);
 export const threeMetadataFiles = ["node_modules/three/LICENSE", "node_modules/three/package.json"];
 export const compilerInputs = [...threeInputs, ...triodeInputs, ...legacyShaderInputs, entry, "src/vosc-tsl.js"].sort();
@@ -69,7 +70,7 @@ export async function readPin() {
       JSON.stringify(pin.compilerInputs) !== JSON.stringify(compilerInputs) ||
       !pin.sourceSha256 || typeof pin.sourceSha256 !== "object" ||
       JSON.stringify(Object.keys(pin.sourceSha256).sort()) !==
-        JSON.stringify([...metadataFiles, ...threeMetadataFiles, ...compilerInputs].sort()) ||
+        JSON.stringify([...metadataFiles, ...threeMetadataFiles, ...compilerInputs, ...compilerTypeFiles].sort()) ||
       !Object.values(pin.sourceSha256).every((hash) => typeof hash === "string" && digestPattern.test(hash))) {
     throw new Error("Invalid Triode compiler pin or mismatched esbuild version.");
   }

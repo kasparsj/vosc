@@ -7,7 +7,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, version } from "esbuild";
 import {
-  adapterSource, compilerInputs, digest, disposition, editor, entry, metadataFiles, pinPath, readPin,
+  adapterSource, compilerInputs, compilerTypeFiles, digest, disposition, editor, entry, metadataFiles, pinPath, readPin,
   readStagedCompiler, reviewedProofSha256, reviewedRevision, stagePath, triodeInputs,
   legacyShaderInputs, legacyShaderRevision, threeInputs, threeMetadataFiles,
 } from "./triode-compiler.mjs";
@@ -61,7 +61,7 @@ if (expectedPin) {
 execFileSync("git", ["merge-base", "--is-ancestor", reviewedRevision, revision], { cwd: source });
 execFileSync("git", ["merge-base", "--is-ancestor", legacyShaderRevision, revision], { cwd: source });
 
-const copies = [...metadataFiles, ...triodeInputs].map(relative => [
+const copies = [...metadataFiles, ...triodeInputs, ...compilerTypeFiles].map(relative => [
   relative, execFileSync("git", ["show", `${revision}:${relative}`], { cwd: source }),
 ]);
 for (const relative of legacyShaderInputs) {

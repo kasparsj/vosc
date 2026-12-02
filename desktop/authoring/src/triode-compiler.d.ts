@@ -20,7 +20,9 @@ declare module "vosc-triode-compiler" {
     functions: { name: string; source: string }[];
     uniforms: { name: string; type: "float"; value: number }[];
   };
-  export function compileSinglePassTsl(build: (api: SinglePassApi) => void): { glsl: string; wgsl: string };
+  export type VoscSignalGraph =
+    Parameters<typeof import("../build/triode/source/src/tsl/export-signal.js").emitSignalFunction<"o0", string>>[0];
+  export function compileVoscTsl(graph: VoscSignalGraph, defaults: ReadonlyMap<string, number>): { glsl: string; wgsl: string };
 }
 
 declare module "vosc-triode-identity" {

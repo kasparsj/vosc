@@ -85,6 +85,16 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     return emitted;
   }
 
+  async function verifyDirectOpenGl(label, emitted, receipt) {
+    const saved = await save(editor, resolve(output, `${label}-accepted.vosc-draft`));
+    const artifact = saved.accepted;
+    assert.equal(artifact.hydra.version, 3, "Expected direct Triode GLSL provenance");
+    assert.deepEqual(artifact.rendering, { backend: "opengl" });
+    assert.equal(artifact.hydra.generatedDigest, emitted.digest);
+    assert.equal(hash(Buffer.from(artifact.project.source.base64, "base64")), emitted.digest);
+    assert.equal(receipt.result.scene.draft_activation.source_digest, emitted.digest);
+  }
+
   async function accepted(label, view, digest, first = true, direct = false) {
     const receipt = view.drawnReceipt;
     assert.equal(receipt.status, "rendered");
@@ -159,6 +169,30 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     return { filename: basename(path), sha256: hash(bytes) };
   }
 
+  async function comparePixels(file, label, expected, tolerance, pixels = []) {
+    const points = [...echoPoints(), ...pixels.map(({ x, y }) => ({ x, y }))];
+    const { stdout } = await exec("python3", ["-B", "-c", [
+      "import json,sys",
+      "from pathlib import Path",
+      "sys.path.insert(0,sys.argv[1])",
+      "from test_engine_api import png_pixels",
+      "w,h,rgba=png_pixels(Path(sys.argv[2]).read_bytes(),include_alpha=True)",
+      "print(json.dumps([w,h,[rgba[p['y']*w+p['x']] for p in json.loads(sys.argv[3])]]))",
+    ].join("\n"), resolve(authoring, "../../scripts"), resolve(output, file.filename), JSON.stringify(points)]);
+    const [width, height, rgba] = JSON.parse(stdout);
+    assert.deepEqual([width, height], echoSize);
+    pixels.forEach((point, i) => assert.deepEqual(point.rgba, rgba[points.length - pixels.length + i]));
+    return points.map((point, index) => {
+      const target = expected(point);
+      const actual = rgba[index];
+      actual.forEach((value, channel) => {
+        assert.ok(Math.abs(value - target[channel]) <= tolerance[channel],
+          label + " at " + JSON.stringify(point) + ": " + actual + " expected " + target);
+      });
+      return { ...point, actual, expected: target };
+    });
+  }
+
   async function capture(label, current, expected, tolerance = [rgbTolerance, rgbTolerance, rgbTolerance, 0]) {
     const params = { ...stepParams(current), sample_sequence: current.sequence };
     const readback = await request("draft_webgpu_test_frame", params);
@@ -169,30 +203,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     const scene = await request("get_scene");
     assert.deepEqual(frameFrom(scene), current);
     const file = await png(label, encoded);
-    let comparisons = [];
-    if (expected) {
-      const points = [...echoPoints(), ...pixels.map(({ x, y }) => ({ x, y }))];
-      const { stdout } = await exec("python3", ["-B", "-c", [
-        "import json,sys",
-        "from pathlib import Path",
-        "sys.path.insert(0,sys.argv[1])",
-        "from test_engine_api import png_pixels",
-        "w,h,rgba=png_pixels(Path(sys.argv[2]).read_bytes(),include_alpha=True)",
-        "print(json.dumps([w,h,[rgba[p['y']*w+p['x']] for p in json.loads(sys.argv[3])]]))",
-      ].join("\n"), resolve(authoring, "../../scripts"), resolve(output, file.filename), JSON.stringify(points)]);
-      const [decodedWidth, decodedHeight, rgba] = JSON.parse(stdout);
-      assert.deepEqual([decodedWidth, decodedHeight], echoSize);
-      pixels.forEach((point, i) => assert.deepEqual(point.rgba, rgba[points.length - pixels.length + i]));
-      comparisons = points.map((point, index) => {
-        const target = expected(point);
-        const actual = rgba[index];
-        actual.forEach((value, channel) => {
-          assert.ok(Math.abs(value - target[channel]) <= tolerance[channel],
-            label + " at " + JSON.stringify(point) + ": " + actual + " expected " + target);
-        });
-        return { ...point, actual, expected: target };
-      });
-    }
+    const comparisons = expected ? await comparePixels(file, label, expected, tolerance, pixels) : [];
     const saved = { ...file, status: native, ...current, width, height, pixels, comparisons, tolerance };
     evidence.captures[label] = saved;
     return saved;
@@ -224,13 +235,40 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
       assert.equal(receipt.status, "rendered");
       const drawn = await request("get_request", { request_id: receipt.id });
       assert.deepEqual(receipt, drawn);
-      assert.equal(receipt.result.scene.draft_activation.source_digest, emitted.digest);
+      await verifyDirectOpenGl("library", emitted, receipt);
       const image = await settle("capture_preview", { minimum_revision: receipt.revision });
       assert.equal(image.status, "captured");
       assert.ok(image.frame >= receipt.frame);
       const { data_base64: encoded, ...result } = image.result;
       assert.equal(result.self_feedback?.frame, image.frame);
       evidence.library = { status: native, receipt, capture: { ...image, result, ...await png("library-opengl", encoded) } };
+      const name = "u_hydra_trail";
+      const slot = await h.map(editor, name, 0, "OpenGL trail", 0.15, 0.85);
+      for (const [amplitude, value] of [[0, 0.15], [1, 0.85]]) {
+        const prior = frameFrom(await request("get_scene"));
+        const { samplePort } = await editor.view();
+        let lastSent = 0;
+        const { next, observedValue, reflected } = await until(`OpenGL OSC amplitude ${amplitude}`, async () => {
+          const scene = await request("get_scene");
+          const { reflected } = await editor.view();
+          const next = frameFrom(scene);
+          const observedValue = Number(scene.layers[0].shader.uniforms[name]?.rendered_value);
+          // The OpenGL relay publishes reflected state without the WebGPU sample receipt.
+          if (next.sequence > prior.sequence && scene.draft_slots[slot] === amplitude &&
+              reflected.samples?.[slot] === amplitude && Math.abs(observedValue - Math.fround(value)) < 1e-6) {
+            return { next, observedValue, reflected };
+          }
+          if (Date.now() - lastSent >= 300) {
+            await h.sendSample(samplePort, slot, amplitude);
+            lastSent = Date.now();
+          }
+          return null;
+        });
+        assert.equal(next.activation.commit_id, receipt.result.scene.draft_activation.commit_id);
+        assert.equal(next.activation.source_digest, emitted.digest);
+        assert.ok(next.frame > prior.frame && next.feedback.step > prior.feedback.step);
+        evidence.draws[`opengl-osc-${amplitude}`] = { native: next, observedValue, editor: reflected };
+      }
       return;
     }
 
@@ -295,14 +333,14 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     native = await h.connectNative(host, editor, "opengl");
     assert.equal(view.drawnReceipt.status, "rendered");
     const initial = frameFrom(view.drawnReceipt.result.scene);
-    assert.equal(initial.activation.source_digest, emitted.digest);
+    await verifyDirectOpenGl(label, emitted, view.drawnReceipt);
     assert.equal(initial.feedback.step, 1);
     const trail = view.reflected.uniforms.find(row => row.name === "u_hydra_trail");
     assert.deepEqual(trail?.values.map(Math.fround), [Math.fround(0.55)]);
     evidence.oracle = { size: echoSize, fixedTime: echoTime };
     evidence.draws[label] = { receipt: view.drawnReceipt, editor: view.reflected };
     const control = resolve(dirname(native.socket), "qualify-opengl-history-step");
-    for (let step = 1; step <= 4; step++) {
+    async function heldOpenGl(name, step) {
       const temporary = control + ".tmp";
       await writeFile(temporary, `${step}\n`, { flag: "wx", mode: 0o600 });
       await rename(temporary, control);
@@ -317,13 +355,28 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
       const { width, height, self_feedback: feedback, data_base64: encoded } = image.result;
       assert.deepEqual([width, height], echoSize);
       assert.deepEqual([feedback.commit_id, feedback.frame, feedback.step], [initial.activation.commit_id, image.frame, step]);
-      const name = `${label}-step-${step}`;
       const history = await readFile(resolve(dirname(native.socket), `opengl-history-${step}.png`));
       const presentation = await png(`${name}-presented`, encoded);
-      evidence.captures[name] = { ...await png(name, history.toString("base64")), presentation,
-        status: native, feedback, frame: image.frame, width, height };
+      const file = await png(name, history.toString("base64"));
+      const expected = spatialFrame(step);
+      const comparisons = await comparePixels(file, name, point => spatialPixel(expected, point), Array(4).fill(spatialTolerance));
+      const result = { ...file, presentation, status: native, feedback, frame: image.frame, width, height, comparisons };
+      evidence.captures[name] = result;
+      return result;
     }
-    log("PASS Triode GLSL Feedback Echo fixed-clock captures on " + native.backend + " " + native.adapter);
+    let active;
+    for (let step = 1; step <= 4; step++) active = await heldOpenGl(`${label}-step-${step}`, step);
+    await editor.edit("let broken = ;\n");
+    const rejected = await run(editor, "failed");
+    assert.equal(rejected.drawnReceipt.id, view.drawnReceipt.id);
+    const retained = await heldOpenGl("opengl-invalid-retained", 4);
+    assert.equal(retained.sha256, active.sha256);
+    assert.equal(retained.presentation.sha256, active.presentation.sha256);
+    assert.ok(retained.frame > active.frame);
+    const next = await heldOpenGl("opengl-invalid-next", 5);
+    assert.ok(next.frame > retained.frame);
+    evidence.rejected.syntax = { run: rejected.run, retained, next };
+    log("PASS Triode GLSL Feedback Echo fixed-clock captures and rollback on " + native.backend + " " + native.adapter);
     return;
   }
 
