@@ -1,77 +1,80 @@
-# VOSC production-show rehearsal
+# VOSC examples rehearsal and backend recommendation
 
-**Pending as of 2 December 2026.** The VOSC checkouts, qualification records,
-and mission brief identify checked-in examples and generated fixtures. The
-production set, assets, cue sheet, and equipment requirements are still needed.
-Production coverage remains untested.
-
-**Recommendation.** Keep openFrameworks/OpenGL for V1/V2 scenes, imported
-models, legacy shaders and effects, live media, and the interactive inspector.
-Use Dawn for supported paired previews and V3 replay, including layered 2D,
-feedback, and bounded box instancing. Rehearse the actual set before choosing a
-port. A cue that already works on OpenGL identifies a dependency. A specific
-failure on the target rig or a measurable operator cost during that cue would
-justify investigating the smallest change that addresses it.
-
-Check live control when assigning cues. V3 single-shader replay accepts named
-OSC inputs. Layered replay uses fixed controls, with up to eight layers, a
-64 MB texture budget, and one feedback layer up to 800×600.
-[Single-shader controls](WebGPU-Replay.md#inputs-and-feedback) ·
-[Layered scene limits](WebGPU-layered-scenes.md)
+**Keep the current OpenGL/Dawn split.** The 2 December 2026 rehearsal used
+Camera, Buffer, Video, and Performance in that order, followed by the generated
+V3 replay fixture. The legacy examples exercised OpenGL model import, effects,
+shader buffers, video decoding, and the operator UI. Dawn rendered and reloaded
+its V3 fixture on the same build. The examples exposed two operator gaps in the
+OpenGL workflows. A Dawn port would leave those gaps to solve separately.
 
 ## Revision, build, and hardware
 
-GitHub `main` resolved to `cd06f6c8141d2528cffbc7eef2cc958d4e42047a` on
-2 December 2026. The rehearsal has no build or runtime capture yet. The
-starting machine was an arm64 MacBook Pro with Apple M3 Pro, macOS 27.2.1
-(26B131), and 5.4 GiB free before any build. Select the target machine once
-the show's inputs and equipment are known.
+- Source and verifier checkout matched `kasparsj/vosc` main at
+  `cd06f6c8141d2528cffbc7eef2cc958d4e42047a`, confirmed before the build and
+  after the run. [Source revision](https://github.com/kasparsj/vosc/commit/cd06f6c8141d2528cffbc7eef2cc958d4e42047a)
+- Apple M3 Pro MacBook Pro, macOS 27.2.1 (26B131), 7.7 GiB free before
+  building. Xcode 27.2 (27B52) built Debug arm64 with openFrameworks 0.12.1,
+  `VOSC_OPERATOR_UI=1`, and Dawn `e4775a0d00343d02d32daecd45e1eb683224214b`.
+  The build completed from 12:52:16 to 12:53:57 UTC.
+- Both lanes ran the staged executable with SHA-256
+  `82ef18c583f19f7bc572c41226368f5022ea9688c25265f579dbe2aea6d2e39d`.
+  OpenGL reported Apple M3 Pro, `4.1 Metal - 91.7`. Dawn reported Metal on
+  Apple M3 Pro with macOS build 26B131.
 
-The earlier M5 Mac qualification built `69f3bd0c96cb0fd2d1f2b20db0ca1ecb89f855fa`
-as an arm64 Debug renderer with openFrameworks 0.12.1, Dawn, and the operator UI.
-Both fixture lanes recorded binary SHA-256
-`a8f35eebdf25af190a77a596b77671be5ca09eacd9787a64e6501980464c9879`.
-The adapter reported Apple M3 Pro on Dawn/Metal and on OpenGL 4.1
-(`Metal - 91.7`). The Linux qualification used GTX 1080 for Dawn/Vulkan and
-Mesa llvmpipe for OpenGL. The Mac fixture evidence includes the Camera model,
-legacy post effects, generated video decoding, and two Performance cues with
-Overview visible. The Dawn fixtures cover V3 rendering, feedback, and reload.
-[M5 qualification](https://github.com/kasparsj/vosc/pull/25)
+## Cue results in run order
 
-Earlier runs also exercised paired backend switching, failed-switch rollback,
-and standalone replay. The typed emitter qualification at `fe38e87` exercised
-Feedback Echo separately on Mac OpenGL and Dawn/Metal.
-[Switching and replay](https://github.com/kasparsj/vosc/pull/24) ·
-[Typed emitter](https://github.com/kasparsj/vosc/pull/27)
+| Cue | Actual backend | Expected output and action | Observed output and operator result |
+| --- | --- | --- | --- |
+| 1. Camera model, contrast, FXAA, and camera move | OpenGL | Render the imported penguin and respond to OSC effect and position cues. | The camera move changed 76,798 of 76,800 captured pixels. Contrast matched its pixel check and clearing it restored the baseline. FXAA reduced distinct colors from 2,580 to 3 in this scene. Clearing it restored the baseline. |
+| 2. Buffer instance count | OpenGL | Load the legacy shader and position buffer, then reduce and restore the draw count. | With the position buffer frozen, 4,356 instances filled 9,542 sampled pixels. The first 64 instances fell outside the visible area. Restoring 4,356 recovered the exact previous capture. |
+| 3. Video seek and trigger | OpenGL | Play and seek through a generated red, green, and blue MJPEG MOV. | Each decoded color covered all 76,800 captured pixels. Missing and malformed input exited with code 1 and a clip diagnostic before scene-ready. |
+| 4. Camera Inspector | OpenGL | Open Inspector, identify Layer 0 geometry, view its wireframe, then return to output. | The desktop view identified `penguin.dae` and reported **Geometry preview unavailable**. Escape restored clean output. PNGs from engine frames 622, 2053, and 2475 were byte-identical before, during, and after inspection. |
+| 5. Performance cue 1 | OpenGL | Crossfade NoisySpirals into WaveClock over 10 seconds while Overview is visible. | The outgoing layer dropped to zero. WaveClock faded in to full opacity in 10.20 s. The desktop showed the orange WaveClock pattern behind Overview. No overlap appeared in 56 polls after sending the cue. |
+| 6. Performance cue 2 | OpenGL | Crossfade WaveClock into the legacy `pulse-rings.frag` output over 10 seconds. | The outgoing layer dropped to zero. The purple rings reached full opacity in 10.18 s with Overview still visible. No overlap appeared in 53 polls after sending the cue. |
+| 7. Standalone V3 replay | Dawn/Metal | Cold-start a V3 fixture, draw depth-tested boxes and layered feedback, reject bad changes, then accept a valid reload. | The desktop showed the red and blue boxes. Frame 1 pixel receipts confirmed the output, including the 4,356th box in the larger fixture. The layered fixture drew four layers, rejected three bad reloads while feedback advanced, and accepted the replacement in the same context at feedback step 1. Ten invalid startups exited with diagnostics. |
+| 8. Performance cue 1 diagnostic | OpenGL | Repeat cue 1 in a fresh renderer with an explicit outgoing ramp. | Changing the outgoing expression to `line(1,0,10)` produced overlap, with both alphas near 0.6/0.4 after 4.1 s. The incoming layer settled in 10.14 s. The checked-in companion was left intact. |
 
-## Cue-by-cue results
+Camera, Buffer, and Video use the committed verifier's engine PNGs and state
+readbacks. Camera Inspector and both stock Performance cues also have desktop
+window observations. The Dawn fixture uses pixel and reload receipts plus a
+visible box replay. The GL and Dawn segments started separate renderers. The
+rehearsal leaves physical capture, projection, a live cross-backend stage
+handoff, and production timing and reliability untested.
 
-Add one row per actual cue in show order once the cue sheet is available.
+## Backend decision
 
-| Cue in show order | Expected output and timing | Actual backend and adapter | Visible output and timing | Operator action and outcome | Engine evidence | Operator evidence | Reason to port |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Pending cue sheet | Awaiting set | Untested | Untested | Untested | Pending | Pending | Undetermined |
+- Keep openFrameworks/OpenGL for V1/V2, imported models, legacy shaders and
+  effects, shader-buffer scenes, media sources, and the operator UI. Camera's
+  wireframe preview limitation and Performance's missing overlap are concrete
+  operator costs in the existing workflows. The explicit outgoing ramp fixed
+  the overlap in the diagnostic replay. Qualify or clear Camera FXAA when
+  color fidelity matters in this scene.
+- Use Dawn for supported paired previews and V3 replay. This run exercised
+  standalone replay. V3 single-shader replay supports named OSC controls, while
+  layered replay uses fixed bindings and allows up to eight layers, a 64 MB
+  texture budget, and one feedback layer up to 800×600. Depth-tested boxes demonstrate its
+  bounded instancing path. Buffer's OSC-driven shader buffers and the live
+  Performance fades remain OpenGL workflows. [Single-shader controls](WebGPU-Replay.md#inputs-and-feedback) · [Layered scene limits](WebGPU-layered-scenes.md)
 
-Imported models, legacy shaders and post effects, show media and live capture,
-interactive inspector actions, and any Dawn cues are untested in the production
-set. Which workflows the set uses remains unknown.
+Revisit a port when a cue on the intended rig exposes a reproducible failure
+or operator cost that requires Dawn. This run supports keeping openFrameworks.
+Earlier coverage includes paired switching and recovery, Apple Metal and
+GTX 1080 Vulkan fixtures, and typed emitter comparisons. [Backend switching](https://github.com/kasparsj/vosc/pull/24) · [M5 qualification](https://github.com/kasparsj/vosc/pull/25) · [Typed emitter](https://github.com/kasparsj/vosc/pull/27)
 
-## Reproduce the qualification and run the set
+## Reproduce the rehearsal
 
-To reproduce the Mac fixture checks, run the following from a separate checkout
-of the historical M5 revision above, in a logged-in Apple M3 Pro desktop
-session with `ffmpeg` available. Set `of_sdk` and `addon_sdk` to the prepared
-openFrameworks and addon SDK directories. The build records its Xcode command
-in `commands.json`. [macOS SDK setup](../README.md#building-with-xcode-on-macos)
+Use a separate checkout of the recorded revision on an Apple M3 Pro desktop.
+Use Python 3.10 or later for the verifiers and have `ffmpeg` available. Set
+`of_sdk` and `addon_sdk` to the prepared SDK directories.
+[macOS SDK setup](../README.md#building-with-xcode-on-macos)
 
 ```bash
-scratch=$(mktemp -d /tmp/vosc-qualification.XXXXXX)
+scratch=$(mktemp -d /tmp/vosc-rehearsal.XXXXXX)
 bash scripts/fetch_webgpu_m1_dawn.sh "$scratch/dawn"
 python3 scripts/build_macos_profile.py --configuration Debug \
   --of-root "$of_sdk" --addon-sdk "$addon_sdk" --output "$scratch/mac-build" -- \
   VOSC_WEBGPU_M1=1 "VOSC_DAWN_SDK=$scratch/dawn" \
   VOSC_OPERATOR_UI=1 ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
-
 products="$scratch/mac-build/of-0.12.1/Debug/products"
 app="$scratch/voscDebug.app"
 ditto "$products/voscDebug.app" "$app"
@@ -83,31 +86,24 @@ shasum -a 256 "$renderer"
 python3 scripts/authoring/verify_webgpu_scene_coverage_gl.py \
   --binary "$renderer" --source-revision "$(git rev-parse HEAD)" \
   --output "$scratch/native-gl" --cwd "$scratch"
+```
+
+Run the desktop steps separately with `--scene examples/<name>/scene.vosc.json`
+and `--fps 30`. Use a free `VOSC_OSC_PORT` and a private `VOSC_CONTROL_SOCKET`
+under `$scratch`. Dismiss the welcome overlay if shown. In Camera use **Tab**,
+Layers → Layer 0 → Wireframe, and **Escape**, saving engine and window captures.
+In Performance use **O**, then send the two OSC cue pairs from the companion to
+the owned renderer in order, waiting for each to settle. Poll `get_scene` for
+both layer alphas throughout each cue. The rehearsal sent the companion's OSC
+messages directly and did the diagnostic in a fresh Performance process.
+[Performance cues](../examples/performance/scene.scd) · [Engine control API](Engine-api.md) · [Operator guide](Render-machine-ui.md)
+
+```bash
 python3 scripts/authoring/verify_webgpu_scene_coverage.py \
   --renderer "$renderer" --output "$scratch/native-metal" \
   --backend Metal --adapter 'Apple M3 Pro'
+"$renderer" --scene "$scratch/native-metal/geometry.vosc.json"
 ```
 
-The OpenGL verifier covers Camera, Buffer, and Video. For the desktop checks,
-launch Camera and then Performance separately with the staged renderer and
-`--scene examples/<name>/scene.vosc.json --fps 30`. Use a free OSC port set through
-`VOSC_OSC_PORT` and set `VOSC_CONTROL_SOCKET` to a private socket path under
-`$scratch` for engine capture. In Camera, press **O** to open Overview, then
-**Escape** to return to clean output. Capture the window and engine output at
-each step. In Performance, leave Overview open, attach the OSC sender to the
-port, and run the crossfades in order, waiting for each to settle. Capture the
-window, engine output, and layer state for each cue.
-[Performance cues](../examples/performance/scene.scd) ·
-[Engine capture](Engine-api.md) · [Operator guide](Render-machine-ui.md)
-
-For the show, confirm the renderer, scene, media and models, cue order and
-timing, OSC routes, and any capture, controller, audio, or display setup.
-Recheck `main` and free space, build from the exact selected revision in an
-isolated output directory, and record the build command, configuration, binary
-SHA-256, OS, and adapter. Start each scene through its normal project entry
-point. Run the cues in order and compare visible output and timing with the cue
-sheet. Record the renderer's reported backend, the operator result, and any
-missed timing or recovery action. Log engine readbacks and visible operator
-evidence in their respective columns.
-Publish cleared evidence or reproduction instructions here and summarize any
-private evidence here without exposing the underlying show material.
+Compare the emitted `evidence.json` files with the cue results. Keep the build's
+`commands.json`, renderer hash, and per-cue engine traces with the captures.
