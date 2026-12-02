@@ -1893,6 +1893,7 @@ void EngineControl::startTrial(const std::string& id) {
     auto& entry = receipts.at(id);
     const auto params = entry.request.value("params", Json::object());
     const size_t layerIndex = static_cast<size_t>(params["layer"].get<int>());
+    const double leaseSeconds = params.value("ttl_ms", 10000) / 1000.0;
     if (params.count("target")) {
         if (layerIndex != 0) throw Invalid("invalid_target", "feedback target supports exactly layer 0");
         auto active = std::make_unique<Trial>();
@@ -1900,7 +1901,7 @@ void EngineControl::startTrial(const std::string& id) {
         active->layer = layerIndex;
         active->budgetMilliseconds = params.value("gpu_budget_ms", 8.0);
         startFeedbackTrial(*active, params);
-        active->deadlineSeconds = monotonicSeconds() + 10.0;
+        active->deadlineSeconds = monotonicSeconds() + leaseSeconds;
         active->evaluationRevision = ++revision;
         active->firstFrame = frame + 1;
         active->context = performanceContext();
@@ -1955,7 +1956,7 @@ void EngineControl::startTrial(const std::string& id) {
     active->method = "trial_shader";
     active->layer = layerIndex;
     active->budgetMilliseconds = params.value("gpu_budget_ms", 8.0);
-    active->deadlineSeconds = monotonicSeconds() + params.value("ttl_ms", 10000) / 1000.0;
+    active->deadlineSeconds = monotonicSeconds() + leaseSeconds;
     active->evaluationRevision = revision;
     active->firstFrame = frame + 1;
     active->candidateProgram = shader.getShader().getProgram();
@@ -1968,8 +1969,8 @@ void EngineControl::startTrial(const std::string& id) {
 void EngineControl::startFeedbackTrial(Trial& active, const Json& params) {
     if (commands().replayActive() || pendingCount() != 1)
         throw Invalid("trial_busy", "pending controls and correlated replay must settle before a feedback trial");
-    if (!params.value("uniforms", Json::object()).empty() || params.value("ttl_ms", 10000) != 10000)
-        throw Invalid("trial_unsupported", "feedback trials require unchanged bindings and a ten-second lease");
+    if (!params.value("uniforms", Json::object()).empty())
+        throw Invalid("trial_unsupported", "feedback trials require unchanged bindings");
     const auto& layers = render().getLayers();
     if (layers.size() != 2 || !layers[0] || !layers[1] || render().getLayout() != Layout::STACK ||
         ofGetWidth() != 800 || ofGetHeight() != 600 || runtime().camera.isEnabled() ||

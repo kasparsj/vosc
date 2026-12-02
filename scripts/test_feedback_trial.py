@@ -270,8 +270,10 @@ async def preview_cancel(renderer, client, sender, fixture, out, evidence):
         evidence["verdicts"].update({"VAL-FT-01": "pass", "VAL-FT-03": "pass"})
 
 
-def numbered_start(renderer, fixture, source=CANDIDATE, budget=8.0, *, first_write_fault=False):
+def numbered_start(renderer, fixture, source=CANDIDATE, budget=8.0, *, first_write_fault=False, ttl_ms=None):
     request = {"id": uuid.uuid4().hex, "method": "trial_shader", "params": params(source, budget)}
+    if ttl_ms is not None:
+        request["params"]["ttl_ms"] = ttl_ms
     command = {"id": uuid.uuid4().hex, "operation": "feedback_trial_dispatch", "request": request,
                "feedback_updates": STEP, "stage": "update", "incomplete_next_destination": first_write_fault}
     existing = arm_recovery_hook(renderer, command)
@@ -417,16 +419,28 @@ def verify_recoverable(renderer, client, fixture, out, evidence):
     cases = evidence["recoverable"] = {}
     for label, code in (("first_write", "trial_feedback_update_failed"), ("low_budget", "trial_budget_exceeded"),
                         ("timer_loss", "trial_gpu_unavailable"), ("abandoned", "trial_expired")):
+        ttl_ms = 1000 if label == "abandoned" else None
+        if ttl_ms is not None:
+            hook(renderer, "feedback_configure", enabled=True, reset_events=True)
         arm_capture(renderer, "restored")
         receipt, _ = numbered_start(renderer, fixture, budget=.05 if label == "low_budget" else 8.,
-                                    first_write_fault=label == "first_write")
+                                    first_write_fault=label == "first_write", ttl_ms=ttl_ms)
         assert receipt["ok"], receipt
+        if ttl_ms is not None:
+            assert ttl_ms - 100 <= receipt["result"]["trial"]["lease_remaining_ms"] <= ttl_ms, receipt
+            trace = hook(renderer, "feedback_snapshot")["result"]
+            seeded = next(event for event in trace["events"] if event["event"] == "trial_seeded")
+            hook(renderer, "feedback_configure", enabled=False)
         if label == "timer_loss":
             arm_capture(renderer, "restored", timer_lost=True)
-        finished = err(terminal(client, receipt["id"], timeout=13), code)
+        finished = err(terminal(client, receipt["id"], timeout=4 if ttl_ms is not None else 13), code)
         restored, png = exact_capture(renderer, out, label)
         meta = finished["result"]["trial"]
         assert restored["frame"] == meta["rendered_frame"] and restored["updates"] == STEP + 1
+        if ttl_ms is not None:
+            assert restored["program"] == seeded["baseline_program"]
+            assert restored["source_fbo"] == seeded["baseline_destination_fbo"]
+            assert restored["destination_fbo"] == seeded["baseline_source_fbo"]
         restored["oracle"] = compare(png, recurrence(WHITE, STEP + 1), restored["alpha"])
         if label == "first_write":
             assert "candidate_draw_frame" not in meta and meta["rendered_frame"] == meta["first_frame"]

@@ -41,9 +41,10 @@ bounded and process-local, not an exactly-once guarantee.
 
 A renderer advertising `protected_feedback_shader_trials` accepts
 `trial_shader(target="default_feedback_texture", layer=0, source=...)` in the
-bounded 800×600 two-layer feedback scene. Keep the existing texture bindings
-and use the default ten-second lease. Configured OSC samples continue to update
-the scene while it evaluates. A preview queued during the trial carries the
+bounded 800×600 two-layer feedback scene. Keep the existing texture bindings.
+The lease defaults to ten seconds and accepts `ttl_ms` from 1000 to 30000.
+Configured OSC samples continue to update the scene while it evaluates.
+A preview queued during the trial carries the
 trial ID, evaluation revision, program and composed frame. Accept after
 `ready` to keep the candidate and its evolved history. The accepted draw
 releases the previous program and buffers. Cancelling or letting the lease expire
