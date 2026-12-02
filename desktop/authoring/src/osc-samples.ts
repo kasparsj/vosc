@@ -26,22 +26,23 @@ export function readSample(data: Buffer) {
 export class SampleRelay {
   private socket: Socket | null = null;
   private pending = false;
-  private lastDispatch = 0;
+  private lastDispatch = -Infinity;
   port: number | null = null;
 
-  constructor(private readonly deliver: (slot: string, value: number) => Promise<void>) {}
+  constructor(private readonly deliver: (slot: string, value: number, admittedAtMs: number) => Promise<void>) {}
 
   async start() {
     if (this.socket) return;
     const socket = createSocket("udp4");
     this.socket = socket;
     socket.on("message", (data, peer) => {
-      if (peer.address !== "127.0.0.1" || this.pending || Date.now() - this.lastDispatch < 32) return;
+      const admittedAtMs = performance.now();
+      if (peer.address !== "127.0.0.1" || this.pending || admittedAtMs - this.lastDispatch < 32) return;
       const sample = readSample(data);
       if (!sample) return;
       this.pending = true;
-      this.lastDispatch = Date.now();
-      void this.deliver(sample.slot, sample.value).finally(() => { this.pending = false; });
+      this.lastDispatch = admittedAtMs;
+      void this.deliver(sample.slot, sample.value, admittedAtMs).finally(() => { this.pending = false; });
     });
     socket.on("error", () => this.stop());
     await new Promise<void>((resolve, reject) => {

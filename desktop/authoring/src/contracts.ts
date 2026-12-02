@@ -110,6 +110,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   frame?: number;
   backend?: DraftBackend;
   inlinePreview?: boolean;
+  livePreview?: boolean;
   webgpuAuto?: boolean;
   webgpuTranslation?: boolean;
   hydraSelfFeedback?: boolean;
@@ -127,7 +128,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   needsRestore: boolean;
 }
 
-export interface PreviewSnapshot {
+export interface PreviewFrame {
   target: string;
   epoch: string;
   lease: string;
@@ -139,6 +140,26 @@ export interface PreviewSnapshot {
   height: number;
   format: "png";
   dataBase64: string;
+  credit: string;
+  nativeTiming: { admittedMs: number; drawMs: number; readbackMs: number; encodedMs: number };
+  hostTiming: { admittedMs: number; relayedMs: number };
+}
+
+export type PreviewCreditReply =
+  { status: "frame"; frame: PreviewFrame; receivedBytes: number } |
+  { status: "skipped" | "restore"; reason: string };
+
+export interface OscDrawTiming {
+  id: string;
+  slot: string;
+  sequence: number;
+  epoch: string;
+  lease: string;
+  revision: number;
+  backend: DraftBackend;
+  frame: number;
+  admittedAtMs: number;
+  receiptAtMs: number;
 }
 
 export type Binding =
@@ -300,6 +321,8 @@ export interface WorkspaceView {
   project: Omit<DraftProject, "source"> & { source: Omit<DraftSource, "base64"> } | null;
   previewReady: boolean;
   previewTicket: string | null;
+  previewAgeLimitMs: number;
+  previewRestoreRequired: boolean;
   drawnReceipt: DrawReceipt | null;
   samplePort: number | null;
   callback: { value: number; active: boolean; error: string | null } | null;
@@ -319,8 +342,10 @@ export interface AuthoringAPI {
   openLibrary(libraryId: string, generation: number): Promise<WorkspaceView>;
   previewLibrary(libraryId: string, generation: number): Promise<WorkspaceView>;
   reflect(): Promise<WorkspaceView>;
-  requestPreviewSnapshot(ticket: string): Promise<PreviewSnapshot | null>;
-  admitPreviewSnapshot(ticket: string, draw: number): Promise<boolean>;
+  requestPreviewFrame(ticket: string, credit: string): Promise<PreviewCreditReply>;
+  settlePreviewFrame(ticket: string, credit: string, draw: number | null): Promise<boolean>;
+  onPreviewWindowVisibility(listener: (visible: boolean) => void): () => void;
+  previewOscDiagnostics(): Promise<OscDrawTiming[]>;
   runDraft(mode?: RunMode): Promise<WorkspaceView>;
   approveRun(token: string): Promise<WorkspaceView>;
   cancelRun(token?: string, automaticOnly?: boolean): Promise<WorkspaceView>;

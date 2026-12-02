@@ -154,7 +154,7 @@ export function DraftPane({ workspace, onWorkspace, onControl }: {
     {!draft && <p className="empty">Controls appear when a validated source is previewed.</p>}
     {draft && !ready && <div className="form-strip">
       <p>{workspace?.notice ?? "Restore this draft to its paired host."}</p>
-      <button className="primary" disabled={busy || reflected?.inlinePreview !== true || workspace?.peer?.target !== draft.destination.target ||
+      <button className="primary" disabled={busy || reflected?.livePreview !== true || workspace?.peer?.target !== draft.destination.target ||
         workspace?.peer?.fingerprint !== draft.destination.fingerprint}
         onClick={() => onControl(() => api.restoreDraft())}>Restore preview</button>
     </div>}

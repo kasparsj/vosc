@@ -43,6 +43,7 @@ test("snapshot polls a matching accepted native frame and discards malformed or 
   const draft = new Draft(target, "/unused");
   const cold = await draft.execute(request("health"));
   const commitID = "snapshot-commit";
+  const credit = "3a394b34-566d-4c79-b7fe-ed573f4684e1";
   const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDNsAAAAASUVORK5CYII=";
   const body: NativeObject = {
     state: "frame", epoch: cold.epoch, lease, commit_id: commitID, backend: "opengl",
@@ -59,8 +60,16 @@ test("snapshot polls a matching accepted native frame and discards malformed or 
       async query(method: string, params: NativeObject) {
         methods.push(method);
         if (method === "get_scene") return { ...nativeScene(2, 8, 0), backend: "opengl" };
-        assert.equal(method, "draft_snapshot");
-        assert.deepEqual(params, { lease, commit_id: commitID, revision: 3 });
+        assert.ok(method === "draft_snapshot" || method === "draft_frame_next");
+        assert.deepEqual(params, { lease, commit_id: commitID, revision: 3,
+          ...(method === "draft_frame_next" ? { credit } : {}),
+        });
+        if (method === "draft_frame_next") return { state: "pending" };
+        return capture();
+      },
+      async waitLiveFrame(id: string) {
+        assert.equal(id, credit);
+        methods.push("sidecar");
         return capture();
       },
       async mutate(method: string, params: NativeObject, id: string) {
@@ -80,6 +89,7 @@ test("snapshot polls a matching accepted native frame and discards malformed or 
   const snapshot = (state: NativeObject, id = commitID) =>
     draft.captureFrame(request("frame.snapshot", state, { lease, commitID: id }));
   assert.equal(cold.inlinePreview, true);
+  assert.equal(cold.livePreview, true);
   await assert.rejects(snapshot(cold), { code: "stale_frame" });
   assert.deepEqual(methods, []);
   await draft.execute(request("run.prepare", cold, intent, "snapshot-prepare"));
@@ -95,6 +105,20 @@ test("snapshot polls a matching accepted native frame and discards malformed or 
   assert.equal(accepted.isCurrent(), true);
   assert.equal(captures, 2);
   assert.deepEqual(methods, ["get_scene", "draft_prepare", "draft_commit", "draft_snapshot", "draft_snapshot"]);
+  const live = (id = credit) => draft.captureFrame(request("frame.next", active, { lease, commitID, credit: id }));
+  const nativeTiming = { admittedMs: 200, drawMs: 209, readbackMs: 215, encodedMs: 222 };
+  capture = async () => ({ ...body, frame: 18, credit, native_timing: nativeTiming });
+  assert.deepEqual((await live()).frame, { ...accepted.frame, frame: 18, credit, nativeTiming });
+  assert.deepEqual(methods.slice(-2), ["draft_frame_next", "sidecar"]);
+  await assert.rejects(live("invalid-credit"), { code: "invalid_request" });
+  capture = async () => ({ ...body, frame: 18, credit: "retired-credit", native_timing: nativeTiming });
+  await assert.rejects(live(), { code: "stale_frame" });
+  capture = async () => ({ ...body, credit, native_timing: { ...nativeTiming, drawMs: 200 } });
+  await assert.rejects(live(), { code: "renderer_protocol" });
+  capture = async () => ({ ...body, credit, native_timing: { ...nativeTiming, encodedMs: NaN } });
+  await assert.rejects(live(), { code: "renderer_protocol" });
+  capture = async () => ({ state: "omitted", credit });
+  await assert.rejects(live(), { code: "frame_omitted" });
   capture = async () => ({ ...body, epoch: "retired-epoch" });
   await assert.rejects(snapshot(active), { code: "stale_frame" });
   capture = async () => ({ ...body, frame: 14 });
@@ -246,7 +270,10 @@ test("real v1 request fields correlate the original draw and recover a lost repl
     assert.deepEqual(bound.uniforms, [{ name: "gain", owner: "layer", type: "float", writable: true, values: [0.625] }]);
     const sampled = await draft.execute(request("sample", bound, { lease, sequence: 1, slot: slot.id, value: 0.75 }));
     assert.deepEqual(sampled.samples, { [slot.id]: 0.75 });
-    assert.equal(sampled.receipt, undefined);
+    const sampleReceipt = sampled.receipt as NativeObject;
+    assert.equal(sampleReceipt.id, "sample");
+    assert.equal(sampleReceipt.frame, 152);
+    assert.equal(sampleReceipt.revision, 8);
     assert.equal(sampled.revision, 8);
     await delay(20);
     await assert.rejects(draft.execute(request("callback.sample", { ...sampled, epoch: cold.epoch + "-stale" },

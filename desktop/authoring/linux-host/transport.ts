@@ -30,12 +30,18 @@ export interface WireRequest {
   revision?: number;
 }
 
+export type AfterReply = (release: () => void) => void;
+
+export function isPreviewFrameRequest(method: string) {
+  return method === "frame.snapshot" || method === "frame.next";
+}
+
 export interface TransportOptions {
   bind: string;
   bootstrapPort: number;
   rpcPort: number;
   stateDirectory: string;
-  dispatch?: (request: WireRequest, peer: string) => unknown;
+  dispatch?: (request: WireRequest, peer: string, afterReply: AfterReply) => unknown;
   onRevoke?: (fingerprint: string) => void | Promise<void>;
   onLost?: (error: Error) => void;
   pythonPath?: string;
@@ -96,7 +102,7 @@ function failure(id: string, error: unknown) {
   return { id, ok: false, error: { code: detail.code, message: detail.message, diagnostics: detail.diagnostics } };
 }
 
-async function serve(socket: Socket, dispatch: (request: WireRequest) => unknown) {
+async function serve(socket: Socket, dispatch: (request: WireRequest, afterReply: AfterReply) => unknown) {
   let deadline: NodeJS.Timeout | undefined;
   const armDeadline = () => {
     clearTimeout(deadline);
@@ -114,22 +120,28 @@ async function serve(socket: Socket, dispatch: (request: WireRequest) => unknown
         buffer = buffer.subarray(newline + 1);
         if (!object(value) || typeof value.id !== "string" || Buffer.byteLength(value.id) > 64) return;
         const id = value.id;
-        let response: string;
+        let release: (() => void) | undefined;
         try {
-          const request = parseRequest(value);
+          let response: string;
+          try {
+            const request = parseRequest(value);
+            armDeadline();
+            const result = await dispatch(request, done => { release = done; });
+            response = JSON.stringify({ id, ok: true, result });
+          } catch (error) {
+            response = JSON.stringify(failure(id, error));
+          }
+          if (socket.destroyed) return;
+          if (Buffer.byteLength(response) > FRAME_LIMIT) {
+            response = JSON.stringify(failure(id, new WireError("response_limit", "Host response exceeded its limit")));
+          }
+          await new Promise<void>((resolve, reject) => {
+            socket.write(response + "\n", error => error ? reject(error) : resolve());
+          });
           armDeadline();
-          response = JSON.stringify({ id, ok: true, result: await dispatch(request) });
-        } catch (error) {
-          response = JSON.stringify(failure(id, error));
+        } finally {
+          release?.();
         }
-        if (socket.destroyed) return;
-        if (Buffer.byteLength(response) > FRAME_LIMIT) {
-          response = JSON.stringify(failure(id, new WireError("response_limit", "Host response exceeded its limit")));
-        }
-        await new Promise<void>((resolve, reject) => {
-          socket.write(response + "\n", error => error ? reject(error) : resolve());
-        });
-        armDeadline();
         newline = buffer.indexOf(0x0a);
       }
       if (buffer.length > FRAME_LIMIT) return;
@@ -290,7 +302,7 @@ export async function startTransport(options: TransportOptions): Promise<Transpo
           const now = Date.now();
           return approved.has(peer) && now >= validFrom && now < validTo;
         };
-        void serve(socket, async request => {
+        void serve(socket, async (request, afterReply) => {
           if (!approvedNow()) {
             socket.destroy();
             return;
@@ -302,8 +314,8 @@ export async function startTransport(options: TransportOptions): Promise<Transpo
             throw new WireError("unsupported_method", "This draft operation is unavailable");
           }
           if (options.dispatch) {
-            const result = await options.dispatch(request, peer);
-            if (request.method === "frame.snapshot" && !approvedNow()) socket.destroy();
+            const result = await options.dispatch(request, peer, afterReply);
+            if (isPreviewFrameRequest(request.method) && !approvedNow()) socket.destroy();
             return result;
           }
           if (request.method === "health" || request.method === "reflect") {

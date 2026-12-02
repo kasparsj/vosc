@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { Draft } from "../draft";
 import { NativeRenderer } from "../native-renderer";
+import { previewFrameLimit } from "../transport";
 
 const rendererEpoch = "d5ee0aaa-5a50-4fdc-9dc9-e5d15fed7044";
 const fixture = `
@@ -15,7 +16,7 @@ const receipts = new Map();
 const calls = [];
 const operations = ["configure_layers", "publish_shader", "get_scene", "get_request",
   "draft_prepare", "draft_commit", "draft_cancel", "draft_fence",
-  "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform", "draft_snapshot"];
+  "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform", "draft_snapshot", "draft_frame_next"];
 const preview = process.argv.includes("--draft-preview");
 const socket = process.env.VOSC_CONTROL_SOCKET;
 if (process.env.DISPLAY === "ignore-sigterm") process.on("SIGTERM", () => {});
@@ -33,6 +34,7 @@ const server = net.createServer(connection => {
     switch (method) {
       case "get_capabilities":
         reply({ result: { version: 1, transport: "unix-ndjson", operations:
+          process.env.DISPLAY === "missing-live" ? operations.filter(operation => operation !== "draft_frame_next") :
           process.env.DISPLAY === "missing-snapshot" ? operations.filter(operation => operation !== "draft_snapshot") :
           process.env.DISPLAY === "missing-callback" ? operations.filter(operation => operation !== "draft_callback") : operations,
           ...(translatorOnly ? { features: { draft_wgsl: true, draft_webgpu_auto: true,
@@ -256,12 +258,48 @@ test("startup rejects incompatible capabilities and a confirmed cleanup permits 
     await assert.rejects(NativeRenderer.start({ installDirectory, validation: false, rendererEpoch }), { code: "renderer_capabilities" });
     process.env.DISPLAY = "missing-snapshot";
     await assert.rejects(NativeRenderer.start({ installDirectory, validation: false, rendererEpoch }), { code: "renderer_capabilities" });
+    process.env.DISPLAY = "missing-live";
+    await assert.rejects(NativeRenderer.start({ installDirectory, validation: false, rendererEpoch }), { code: "renderer_capabilities" });
     process.env.DISPLAY = ":retry";
     renderer = await NativeRenderer.start({ installDirectory, validation: false, rendererEpoch });
     assert.equal((await renderer.query("describe")).preview, true);
   } finally {
     if (priorDisplay === undefined) delete process.env.DISPLAY;
     else process.env.DISPLAY = priorDisplay;
+    await renderer?.stop();
+    await rm(installDirectory, { recursive: true, force: true });
+  }
+});
+
+test("live frame reads only bounded regular files after atomic publication", async () => {
+  const installDirectory = await installation();
+  let renderer: NativeRenderer | undefined;
+  try {
+    renderer = await NativeRenderer.start({ installDirectory, validation: false, rendererEpoch });
+    const root = String((await renderer.query("describe")).root);
+    const credit = "3a394b34-566d-4c79-b7fe-ed573f4684e1";
+    const path = join(root, "preview-" + credit + ".json");
+    const staging = join(root, "preview-staging");
+    const receipt = { state: "omitted", credit };
+    const reader = renderer.waitLiveFrame(credit, performance.now() + 500, () => true);
+    await writeFile(staging, JSON.stringify(receipt), { mode: 0o600 });
+    await rename(staging, path);
+    assert.deepEqual(await reader, receipt);
+    await assert.rejects(stat(path), { code: "ENOENT" });
+
+    await writeFile(path, " ".repeat(previewFrameLimit + 1), { mode: 0o600 });
+    await assert.rejects(renderer.waitLiveFrame(credit, performance.now() + 500, () => true), { code: "frame_omitted" });
+    await assert.rejects(stat(path), { code: "ENOENT" });
+
+    await writeFile(staging, JSON.stringify(receipt), { mode: 0o600 });
+    await symlink(staging, path);
+    await assert.rejects(renderer.waitLiveFrame(credit, performance.now() + 500, () => true), { code: "renderer_protocol" });
+    assert.equal(await readFile(staging, "utf8"), JSON.stringify(receipt));
+    await unlink(path);
+
+    await assert.rejects(renderer.waitLiveFrame(credit, performance.now() + 10, () => true), { code: "renderer_timeout" });
+    await assert.rejects(renderer.waitLiveFrame(credit, performance.now() + 500, () => false), { code: "stale_frame" });
+  } finally {
     await renderer?.stop();
     await rm(installDirectory, { recursive: true, force: true });
   }

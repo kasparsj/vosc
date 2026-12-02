@@ -83,6 +83,13 @@ public:
     std::vector<uint8_t> readbackFixedFrame() const;
 #endif
     std::vector<uint8_t> readbackAcceptedFrame() const;
+    struct ReadbackPixels {
+        uint32_t width, height;
+        std::vector<uint8_t> rgba;
+    };
+    void submitLiveReadback();
+    std::optional<ReadbackPixels> pollLiveReadback();
+    bool retireLiveReadback();
     bool pollPreparation();
     void cancelPreparation();
     void setPreparedControls(const std::vector<ControlLane>& controls);

@@ -3,7 +3,7 @@ import { createPrivateKey, randomUUID, timingSafeEqual, X509Certificate } from "
 import { mkdir, readFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { join } from "node:path";
-import { connect, type PeerCertificate } from "node:tls";
+import { connect, type PeerCertificate, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
 import { safeStorage } from "electron";
 import { hash, HostError, writeAtomically } from "./local-state";
@@ -13,6 +13,8 @@ import type { DiscoveredPeer, Discovery, Endpoint, PairingRequest, Peer, PeerCan
 const PROTOCOL_VERSION = 1;
 const RPC_DEADLINE = 12_000;
 const MAX_FRAME = 1024 * 1024;
+const MAX_PREVIEW_FRAME = 240 * 1024;
+const PREVIEW_TIMEOUT_MS = 1250;
 const DRAW_WRITES = new Set(["run.commit", "slot.configure", "uniform.set"]);
 const PEM = /-----BEGIN (?:EC )?PRIVATE KEY-----[\s\S]+?-----END (?:EC )?PRIVATE KEY-----/;
 const CERT = /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/;
@@ -34,10 +36,12 @@ interface PinnedPeer extends Peer {
   rpcPort: number;
 }
 type DraftVersion = { epoch: string; revision: number };
+type ReplyObservation = { bytes?: number };
 export interface HostSession {
   readonly peer: Peer;
   isSelected(): boolean;
-  rpc(method: string, params: Record<string, unknown>, state?: DraftVersion, id?: string): Promise<unknown>;
+  rpc(method: string, params: Record<string, unknown>, state?: DraftVersion, id?: string,
+      observation?: ReplyObservation): Promise<unknown>;
   recover(method: "run.fence" | "receipt.get" | "reflect", params: Record<string, unknown>,
           state?: DraftVersion, id?: string): Promise<unknown>;
 }
@@ -121,21 +125,37 @@ function leafAt(address: Endpoint): Promise<Buffer> {
   });
 }
 
+function connectPinned(address: Endpoint, leaf: Buffer, identity?: ClientIdentity) {
+  return connect({
+    ...address,
+    ca: new X509Certificate(leaf).toString(),
+    rejectUnauthorized: true,
+    minVersion: "TLSv1.3",
+    // The independently verified leaf is the trust anchor, even when it is not a CA.
+    allowPartialTrustChain: true,
+    checkServerIdentity: (_host, peer) => exactLeaf(peer, leaf) ? undefined :
+      new HostError("certificate_changed", "The host no longer presents the verified certificate."),
+    ...identity,
+  });
+}
+
+function assertPinned(socket: TLSSocket, leaf: Buffer) {
+  if (!socket.authorized || !exactLeaf(socket.getPeerCertificate(), leaf)) {
+    throw new HostError("certificate_changed", "The host certificate changed. Pair again.");
+  }
+}
+
+function parseReply(chunks: Buffer[], requestId: string): Reply {
+  const reply = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Reply;
+  if (reply?.id !== requestId || typeof reply.ok !== "boolean" ||
+      (!reply.ok && (typeof reply.error?.code !== "string" || typeof reply.error?.message !== "string"))) throw new TypeError();
+  return reply;
+}
+
 function pinnedRequest(address: Endpoint, leaf: Buffer, request: Envelope,
                        identity?: ClientIdentity, assertSelected?: () => void): Promise<Reply> {
   return new Promise((resolve, reject) => {
-    const socket = connect({
-      ...address,
-      ca: new X509Certificate(leaf).toString(),
-      rejectUnauthorized: true,
-      minVersion: "TLSv1.3",
-      // Treat the independently verified leaf as the trust anchor, even
-      // when it is deliberately not a certificate authority.
-      allowPartialTrustChain: true,
-      checkServerIdentity: (_host, peer) => exactLeaf(peer, leaf) ? undefined :
-        new HostError("certificate_changed", "The host no longer presents the verified certificate."),
-      ...identity,
-    });
+    const socket = connectPinned(address, leaf, identity);
     const chunks: Buffer[] = [];
     let received = 0;
     let written = false;
@@ -149,15 +169,11 @@ function pinnedRequest(address: Endpoint, leaf: Buffer, request: Envelope,
       else if (result) resolve(result);
     }
     const uncertainty = () => written ? request.id : undefined;
-    const timer = setTimeout(() => finish(new HostError("host_timeout", "The request timed out.", uncertainty())),
-      RPC_DEADLINE);
+    const timer = setTimeout(() => finish(new HostError("host_timeout", "The request timed out.", uncertainty())), RPC_DEADLINE);
     socket.on("error", error => finish(transportError(error, uncertainty())));
     socket.once("close", () => finish(new HostError("host_closed", "The host closed the connection.", uncertainty())));
     socket.once("secureConnect", () => {
-      if (!socket.authorized || !exactLeaf(socket.getPeerCertificate(), leaf)) {
-        return finish(new HostError("certificate_changed", "The host certificate changed. Pair again."));
-      }
-      try { assertSelected?.(); }
+      try { assertPinned(socket, leaf); assertSelected?.(); }
       catch (error) { return finish(error as Error); }
       written = true;
       socket.write(JSON.stringify(request) + "\n");
@@ -172,17 +188,116 @@ function pinnedRequest(address: Endpoint, leaf: Buffer, request: Envelope,
       chunks.push(part);
       if (newline < 0) return;
       try {
-        const reply = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Reply;
-        if (reply?.id !== request.id || typeof reply.ok !== "boolean") throw new TypeError();
-        if (!reply.ok && (typeof reply.error?.code !== "string" || typeof reply.error?.message !== "string")) {
-          throw new TypeError();
-        }
-        finish(undefined, reply);
+        finish(undefined, parseReply(chunks, request.id));
       } catch {
         finish(new HostError("invalid_host_reply", "The host returned an unreadable reply.", uncertainty()));
       }
     });
   });
+}
+
+type LiveRequest = {
+  envelope: Envelope;
+  observation?: ReplyObservation;
+  chunks: Buffer[];
+  bytes: number;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (reply: Reply) => void;
+  reject: (error: Error) => void;
+};
+
+class LiveFrameConnection {
+  private socket: TLSSocket | null = null;
+  private ready = false;
+  private pending: LiveRequest | null = null;
+
+  constructor(readonly peer: PinnedPeer, private readonly identity: ClientIdentity,
+              private readonly assertSelected: () => void) {}
+
+  request(envelope: Envelope, observation?: ReplyObservation): Promise<Reply> {
+    this.assertSelected();
+    if (this.pending) return Promise.reject(new HostError("busy", "A live preview credit is already in flight."));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.close(new HostError("frame_deadline", "The preview frame timed out.")),
+        PREVIEW_TIMEOUT_MS);
+      this.pending = { envelope, observation, chunks: [], bytes: 0, timer, resolve, reject };
+      try {
+        if (this.socket?.destroyed || this.socket?.readableEnded || !this.socket?.writable) {
+          this.socket?.destroy();
+          this.open();
+        } else if (this.ready) {
+          this.socket.write(JSON.stringify(envelope) + "\n");
+        }
+      } catch (error) {
+        this.close(error as Error);
+      }
+    });
+  }
+
+  close(error: Error = new HostError("host_changed", "The selected render host changed.")): void {
+    const socket = this.socket;
+    this.socket = null;
+    this.ready = false;
+    socket?.destroy();
+    if (this.pending) {
+      const pending = this.pending;
+      this.pending = null;
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+  }
+
+  private open() {
+    const { endpoint, rpcPort, leaf } = this.peer;
+    const socket = connectPinned({ host: endpoint.host, port: rpcPort }, leaf, this.identity);
+    this.socket = socket;
+    this.ready = false;
+    socket.setNoDelay(true);
+    socket.once("secureConnect", () => {
+      if (this.socket !== socket || !this.pending) return;
+      try {
+        assertPinned(socket, leaf);
+        this.assertSelected();
+        this.ready = true;
+        socket.write(JSON.stringify(this.pending.envelope) + "\n");
+      } catch (error) { this.close(error as Error); }
+    });
+    socket.on("error", error => { if (this.socket === socket) this.close(transportError(error)); });
+    socket.once("close", () => {
+      if (this.socket === socket) this.close(new HostError("host_closed", "The render host closed the preview connection."));
+    });
+    socket.on("data", (chunk: Buffer) => {
+      if (this.socket === socket) this.receive(chunk);
+    });
+  }
+
+  private receive(chunk: Buffer) {
+    const pending = this.pending;
+    const newline = chunk.indexOf(10);
+    if (!pending || newline >= 0 && newline !== chunk.length - 1) {
+      this.close(new HostError("invalid_host_reply", "Unexpected record on the preview connection."));
+      return;
+    }
+    pending.bytes += chunk.length;
+    if (pending.bytes > MAX_PREVIEW_FRAME) {
+      this.close(new HostError("host_reply_limit", "Host preview reply exceeded the size limit."));
+      return;
+    }
+    pending.chunks.push(newline < 0 ? chunk : chunk.subarray(0, newline));
+    if (newline < 0) return;
+    let reply: Reply;
+    try { reply = parseReply(pending.chunks, pending.envelope.id); }
+    catch {
+      this.close(new HostError("invalid_host_reply", "The host returned an unreadable preview reply."));
+      return;
+    }
+    try { this.assertSelected(); }
+    catch (error) { this.close(error as Error); return; }
+    if (pending.observation) pending.observation.bytes = pending.bytes;
+    this.pending = null;
+    clearTimeout(pending.timer);
+    pending.resolve(reply);
+  }
 }
 
 export class HostClient {
@@ -193,6 +308,7 @@ export class HostClient {
   private verified?: PinnedPeer;
   private pending?: PairingRequest;
   private connected?: PinnedPeer;
+  private liveFrames?: LiveFrameConnection;
 
   constructor(private readonly data: string, private readonly browseExecutable: string) {}
 
@@ -307,6 +423,12 @@ export class HostClient {
 
   disconnect() {
     this.connected = undefined;
+    this.closePreviewFrames();
+  }
+
+  closePreviewFrames() {
+    this.liveFrames?.close();
+    this.liveFrames = undefined;
   }
 
   session(): HostSession {
@@ -321,7 +443,7 @@ export class HostClient {
         throw new HostError("invalid_request", "Only lease fencing and readback can reach a previous host.");
       }
       return this.request(pinned, pinned.rpcPort, method, params, state, await this.identity(), id);
-    }, rpc: async (method, params, state, id) => {
+    }, rpc: async (method, params, state, id, observation) => {
       assertSelected();
       const identity = await this.identity();
       assertSelected();
@@ -329,7 +451,7 @@ export class HostClient {
         return this.request(pinned, pinned.rpcPort, method, params, state, identity, id, assertSelected);
       }
       try {
-        return await this.request(pinned, pinned.rpcPort, method, params, state, identity, id, assertSelected);
+        return await this.request(pinned, pinned.rpcPort, method, params, state, identity, id, assertSelected, observation);
       } finally {
         assertSelected();
       }
@@ -376,6 +498,7 @@ export class HostClient {
     const entry = { target: peer.target, endpoint: peer.endpoint, fingerprint: peer.fingerprint };
     await writeAtomically(join(this.data, "paired-hosts.json"), JSON.stringify([...known.slice(-63), entry]) + "\n");
     assertSelected();
+    this.closePreviewFrames();
     this.connected = peer;
   }
 
@@ -385,15 +508,30 @@ export class HostClient {
 
   private async request(peer: PinnedPeer, port: number, method: string, params: Record<string, unknown>,
                         state?: DraftVersion, identity?: ClientIdentity,
-                        id: string = randomUUID(), assertSelected?: () => void) {
-    const response = await pinnedRequest({ host: peer.endpoint.host, port }, peer.leaf, {
+                        id: string = randomUUID(), assertSelected?: () => void, observation?: ReplyObservation) {
+    const envelope: Envelope = {
       id, method, params, version: PROTOCOL_VERSION, target: peer.target,
       epoch: state?.epoch, revision: state?.revision,
-    }, identity, assertSelected);
+    };
+    const response = method === "frame.next"
+      ? await this.requestLiveFrame(peer, envelope, identity, assertSelected, observation)
+      : await pinnedRequest({ host: peer.endpoint.host, port }, peer.leaf, envelope, identity, assertSelected);
     if (!response.ok) {
       throw reportedError(response.error, DRAW_WRITES.has(method) && response.error.code === "renderer_uncertain" ? id : undefined);
     }
     return response.result;
+  }
+
+  private requestLiveFrame(peer: PinnedPeer, envelope: Envelope, identity?: ClientIdentity,
+                           assertSelected?: () => void, observation?: ReplyObservation) {
+    if (!identity || !assertSelected || this.connected !== peer) {
+      throw new HostError("host_changed", "The selected render host changed.");
+    }
+    if (this.liveFrames?.peer !== peer) {
+      this.liveFrames?.close();
+      this.liveFrames = new LiveFrameConnection(peer, identity, assertSelected);
+    }
+    return this.liveFrames.request(envelope, observation);
   }
 
   private async trustedHosts(): Promise<Peer[]> {

@@ -5,7 +5,7 @@ import type { AuthoringAPI, Discovery, DocumentEdit, FileCommand, GeneratedSourc
 import { DraftPane } from "./draft-pane";
 import { HostPane, message } from "./host-pane";
 import { ImportPane } from "./import-pane";
-import { PreviewPanel, usePreviewSnapshot } from "./preview-panel";
+import { PreviewPanel, useLivePreview } from "./preview-panel";
 import { SourceEditor, type SourceLocation } from "./source-editor";
 
 declare global {
@@ -114,13 +114,13 @@ function App() {
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const connected = Boolean(workspace?.peer && workspace.reflected);
-  const inlinePreview = workspace?.reflected?.inlinePreview === true;
-  const needsHostUpgrade = connected && !inlinePreview;
+  const livePreview = workspace?.reflected?.livePreview === true;
+  const needsHostUpgrade = connected && !livePreview;
   const run = workspace?.run;
   const peer = workspace?.peer;
   const peerMatches = !draft?.destination || (draft.destination.target === peer?.target &&
     draft.destination.fingerprint === peer?.fingerprint);
-  const executionScope = connected && inlinePreview && peerMatches && draft
+  const executionScope = connected && livePreview && peerMatches && draft
     ? `${generation}:${peer?.target}:${peer?.fingerprint}:${workspace.reflected?.epoch}` : null;
   const currentScope = useRef(executionScope);
   currentScope.current = executionScope;
@@ -135,7 +135,7 @@ function App() {
   const modalRef = useRef(modal);
   modalRef.current = modal;
   const canRun = Boolean(draft && executionScope && !busy && !modal && run &&
-    run.phase !== "uncertain" && run.phase !== "reconciling" && (run.phase !== "restore_required" ||
+    run.phase !== "uncertain" && run.phase !== "reconciling" && ((!workspace.previewRestoreRequired && run.phase !== "restore_required") ||
       workspace?.project?.destination.target !== peer?.target ||
       workspace?.project?.destination.fingerprint !== peer?.fingerprint));
   const accepted = draft?.acceptedArtifact;
@@ -145,15 +145,14 @@ function App() {
   const compact = size === "compact";
   const libraryVisible = size === "wide" || libraryOpen;
   const selectedLibraryItem = library.find(item => item.id === libraryItem);
-  const preview = usePreviewSnapshot(api, workspace);
-  const captureWaiting = preview.waiting || Boolean(draft && awaitingNative && !preview.image);
-  const previewStatus = needsHostUpgrade ? "Update required" : preview.image && !workspace?.previewReady ? "Frozen" :
-    captureWaiting ? "Waiting for draw" :
-    preview.image ? (preview.unavailable ? "Previous still" : "Still") :
-    preview.unavailable ? "Preview unavailable" : !connected && accepted ? "Offline" : "Ready";
-  const previewText = needsHostUpgrade ? "Update the Render Host to enable inline preview." :
-    captureWaiting ? "The Render Host is preparing the draft." :
-    preview.unavailable ? "Run again to request a new snapshot." :
+  const preview = useLivePreview(api, workspace, !compact || tab === "Preview", async () => adopt(await api.workspace()));
+  const captureWaiting = preview.waiting || Boolean(draft && awaitingNative && !preview.image && !preview.restore);
+  const previewStatus = needsHostUpgrade ? "Update required" : preview.live ? "Live" :
+    preview.image ? "Frozen" : captureWaiting ? "Waiting for draw" :
+    preview.restore || (!connected && accepted) ? "Offline" : "Ready";
+  const previewText = needsHostUpgrade ? "Update the Render Host to enable live preview." :
+    captureWaiting ? "Waiting for the accepted native draw." :
+    preview.restore ? "Reconnect to the draft’s Render Host and restore the preview." :
     !draft ? "Open or create a draft." :
     !connected ? "Connect to a Render Host." :
     !peerMatches ? "Select this Render Host as the draft destination." :
@@ -514,7 +513,7 @@ function App() {
         </li>)}
       </ul>
       {!library.length && <p className="muted">No validated sources</p>}
-      {selectedLibraryItem && !selectedLibraryItem.example && <button className="quiet" type="button" disabled={!inlinePreview || busy}
+      {selectedLibraryItem && !selectedLibraryItem.example && <button className="quiet" type="button" disabled={!livePreview || busy}
         title={selectedLibraryItem.path} onClick={() => void command(async () =>
           navigate(await api.previewLibrary(selectedLibraryItem.id, generation), generation))}>
         Preview validated source

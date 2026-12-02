@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <numbers>
 #include <stdexcept>
 #include <string_view>
@@ -257,6 +258,60 @@ wgpu::ShaderModule shaderModule(wgpu::Device device, std::string_view code) {
     return device.CreateShaderModule(&descriptor);
 }
 
+struct FrameReadback {
+    uint32_t width, height, stride;
+    wgpu::TextureFormat format;
+    wgpu::Buffer buffer;
+    wgpu::Future future{};
+    std::shared_ptr<bool> mapped;
+};
+
+FrameReadback submitFrameReadback(wgpu::Device device, wgpu::Queue queue, wgpu::Texture image,
+                                  wgpu::TextureFormat format, uint32_t width, uint32_t height,
+                                  wgpu::Buffer buffer = {}) {
+    if (!image || !width || !height || uint64_t(width) * height > 1024 * 1024)
+        throw std::runtime_error("A bounded accepted WebGPU frame is required");
+    const uint32_t stride = (width * 4 + bytesPerRow - 1) & ~(bytesPerRow - 1);
+    wgpu::BufferDescriptor descriptor;
+    descriptor.size = static_cast<uint64_t>(stride) * height;
+    descriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
+    if (!buffer) buffer = device.CreateBuffer(&descriptor);
+    auto encoder = device.CreateCommandEncoder();
+    wgpu::TexelCopyTextureInfo from;
+    from.texture = image;
+    wgpu::TexelCopyBufferInfo to;
+    to.buffer = buffer;
+    to.layout.bytesPerRow = stride;
+    const wgpu::Extent3D size{width, height, 1};
+    encoder.CopyTextureToBuffer(&from, &to, &size);
+    auto commands = encoder.Finish();
+    queue.Submit(1, &commands);
+    auto mapped = std::make_shared<bool>(false);
+    auto map = buffer.MapAsync(wgpu::MapMode::Read, 0, descriptor.size, waitOnly,
+        [mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { *mapped = status == wgpu::MapAsyncStatus::Success; });
+    return {width, height, stride, format, std::move(buffer), map, std::move(mapped)};
+}
+
+M1Preview::ReadbackPixels takeFrameReadback(const FrameReadback& readback) {
+    if (!*readback.mapped) throw std::runtime_error("Could not map the WebGPU frame");
+    const uint32_t rowBytes = readback.width * 4;
+    std::vector<uint8_t> rgba(static_cast<size_t>(rowBytes) * readback.height);
+    const auto* mapped = static_cast<const uint8_t*>(readback.buffer.GetConstMappedRange());
+    if (!mapped) {
+        readback.buffer.Unmap();
+        throw std::runtime_error("Could not read the mapped WebGPU frame");
+    }
+    if (rowBytes == readback.stride) std::memcpy(rgba.data(), mapped, rgba.size());
+    else for (uint32_t y = 0; y < readback.height; ++y)
+        std::memcpy(rgba.data() + static_cast<size_t>(rowBytes) * y,
+                    mapped + static_cast<size_t>(readback.stride) * y, rowBytes);
+    readback.buffer.Unmap();
+    if (readback.format == wgpu::TextureFormat::BGRA8Unorm)
+        for (size_t offset = 0; offset < rgba.size(); offset += 4)
+            std::swap(rgba[offset], rgba[offset + 2]);
+    return {readback.width, readback.height, std::move(rgba)};
+}
+
 } // namespace
 
 struct M1Preview::State {
@@ -277,6 +332,9 @@ struct M1Preview::State {
     wgpu::Texture candidateImage;
     wgpu::Queue queue;
     wgpu::Buffer uniformBuffer;
+    // At most one idle or submitted live buffer belongs to this fixed-size target.
+    wgpu::Buffer idleLiveBuffer;
+    std::optional<FrameReadback> liveReadback;
     struct Bindings {
         wgpu::BindGroup group;
         wgpu::BindGroup nextGroup;
@@ -1279,7 +1337,28 @@ void M1Preview::rePresent() {
     }
 }
 
-M1Preview::~M1Preview() = default;
+M1Preview::~M1Preview() {
+    try {
+        retireLiveReadback();
+    } catch (const std::exception&) {
+        // Shutdown cannot retain a stalled device. Cancel its remaining work
+        // and callbacks explicitly instead of treating a map cancellation as a drain.
+        state->device.Destroy();
+    }
+}
+
+bool M1Preview::retireLiveReadback() {
+    auto& gpu = *state;
+    if (!gpu.liveReadback) return false;
+    const auto deadline = Clock::now() + frameTimeout;
+    // Cancellation of MapAsync does not imply completion of the queued copy.
+    if (!gpu.deviceLost()) gpu.gpuDone(deadline, "WebGPU live readback retirement");
+    auto& pending = *gpu.liveReadback;
+    pending.buffer.Destroy();
+    wait(gpu.instance, pending.future, deadline, "WebGPU readback cancellation");
+    gpu.liveReadback.reset();
+    return true;
+}
 
 void M1Preview::State::gpuDone(Clock::time_point deadline, const char* operation) {
     auto completed = std::make_shared<bool>(false);
@@ -1470,28 +1549,9 @@ std::vector<uint8_t> M1Preview::readbackAcceptedFrame() const {
 std::vector<uint8_t> M1Preview::readbackFrame(std::chrono::milliseconds timeout,
                                             [[maybe_unused]] bool allowTestGate) const {
     const auto& gpu = *state;
-    if (!gpu.image || gpu.indeterminate || gpu.deviceLost() || !width || !height ||
-        uint64_t(width) * height > 1024 * 1024)
+    if (gpu.indeterminate || gpu.deviceLost())
         throw std::runtime_error("A bounded accepted WebGPU frame is required");
-    const uint32_t rowBytes = width * 4;
-    const uint32_t stride = (rowBytes + bytesPerRow - 1) & ~(bytesPerRow - 1);
-    wgpu::BufferDescriptor bufferDescriptor;
-    bufferDescriptor.size = static_cast<uint64_t>(stride) * height;
-    bufferDescriptor.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead;
-    auto buffer = gpu.device.CreateBuffer(&bufferDescriptor);
-    auto encoder = gpu.device.CreateCommandEncoder();
-    wgpu::TexelCopyTextureInfo from;
-    from.texture = gpu.image;
-    wgpu::TexelCopyBufferInfo to;
-    to.buffer = buffer;
-    to.layout.bytesPerRow = stride;
-    const wgpu::Extent3D size{width, height, 1};
-    encoder.CopyTextureToBuffer(&from, &to, &size);
-    auto commands = encoder.Finish();
-    gpu.queue.Submit(1, &commands);
-    auto mapped = std::make_shared<bool>(false);
-    auto map = buffer.MapAsync(wgpu::MapMode::Read, 0, bufferDescriptor.size, waitOnly,
-        [mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { *mapped = status == wgpu::MapAsyncStatus::Success; });
+    const auto readback = submitFrameReadback(gpu.device, gpu.queue, gpu.image, gpu.format, width, height);
     const auto deadline = Clock::now() + timeout;
 #ifdef VOSC_RECOVERY_TESTING
     // The test can delay observation of a real submitted texture copy and map.
@@ -1510,29 +1570,49 @@ std::vector<uint8_t> M1Preview::readbackFrame(std::chrono::milliseconds timeout,
 #endif
     try {
         if (Clock::now() >= deadline) throw std::runtime_error("WebGPU frame capture timed out");
-        wait(gpu.instance, map, deadline, "WebGPU frame capture");
+        wait(gpu.instance, readback.future, deadline, "WebGPU frame capture");
     } catch (...) {
-        buffer.Destroy();
+        readback.buffer.Destroy();
 #ifdef VOSC_RECOVERY_TESTING
         if (!gate.empty()) std::ofstream(gate / "cancelled").put('\n');
 #endif
         throw;
     }
-    if (!*mapped) throw std::runtime_error("Could not map the WebGPU frame");
-    std::vector<uint8_t> rgba(static_cast<size_t>(rowBytes) * height);
-    for (uint32_t y = 0; y < height; ++y) {
-        if (buffer.ReadMappedRange(static_cast<size_t>(stride) * y, rgba.data() + static_cast<size_t>(rowBytes) * y,
-                                   rowBytes) != wgpu::Status::Success)
-            throw std::runtime_error("Could not read a WebGPU frame row");
-    }
-    buffer.Unmap();
+    auto pixels = takeFrameReadback(readback);
 #ifdef VOSC_RECOVERY_TESTING
     if (!gate.empty()) std::ofstream(gate / "drained").put('\n');
 #endif
-    if (gpu.format == wgpu::TextureFormat::BGRA8Unorm)
-        for (size_t offset = 0; offset < rgba.size(); offset += 4)
-            std::swap(rgba[offset], rgba[offset + 2]);
-    return rgba;
+    return std::move(pixels.rgba);
+}
+
+void M1Preview::submitLiveReadback() {
+    auto& gpu = *state;
+    if (gpu.liveReadback || gpu.indeterminate || gpu.deviceLost())
+        throw std::runtime_error("WebGPU live readback is unavailable");
+    gpu.liveReadback = submitFrameReadback(gpu.device, gpu.queue, gpu.image, gpu.format, width, height,
+                                          std::exchange(gpu.idleLiveBuffer, nullptr));
+}
+
+std::optional<M1Preview::ReadbackPixels> M1Preview::pollLiveReadback() {
+    auto& gpu = *state;
+    if (!gpu.liveReadback) return {};
+    const auto status = gpu.instance.WaitAny(gpu.liveReadback->future, 0);
+    if (status == wgpu::WaitStatus::TimedOut) return {};
+    try {
+        if (status != wgpu::WaitStatus::Success) throw std::runtime_error("WebGPU live readback failed");
+        auto pixels = takeFrameReadback(*gpu.liveReadback);
+        gpu.idleLiveBuffer = std::move(gpu.liveReadback->buffer);
+        gpu.liveReadback.reset();
+        return pixels;
+    } catch (...) {
+        try {
+            retireLiveReadback();
+        } catch (...) {
+            gpu.device.Destroy();
+            gpu.liveReadback.reset();
+        }
+        throw;
+    }
 }
 
 bool M1Preview::shouldClose() const { return glfwWindowShouldClose(state->window.get()); }

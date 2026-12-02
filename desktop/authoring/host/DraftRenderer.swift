@@ -116,7 +116,7 @@ final class DraftRenderer {
             }
             if !validation {
                 guard ["draft_prepare", "draft_commit", "draft_cancel", "draft_fence", "draft_sample", "draft_callback",
-                       "draft_configure_slot", "draft_bind_uniform", "draft_snapshot"].allSatisfy(operations.contains) else {
+                       "draft_configure_slot", "draft_bind_uniform", "draft_snapshot", "draft_frame_next"].allSatisfy(operations.contains) else {
                     throw WireError("renderer_capabilities", "Install the matching VOSC renderer to run drafts with inline preview")
                 }
             }
@@ -165,6 +165,78 @@ final class DraftRenderer {
             throw WireError("renderer_protocol", "Native renderer did not return a query result")
         }
         return data
+    }
+
+    func waitLiveFrame(_ credit: String, until: UInt64, isCurrent: () -> Bool) throws -> WireObject {
+        let path = root.appendingPathComponent("preview-\(credit).json").path
+        let directory = open(root.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else {
+            throw WireError("renderer_transport", "Could not observe the private live frame directory")
+        }
+        defer { close(directory) }
+        let watcher = kqueue()
+        guard watcher >= 0 else {
+            throw WireError("renderer_transport", "Could not create the private live frame observer")
+        }
+        defer { close(watcher) }
+        var registration = kevent(ident: UInt(directory), filter: Int16(EVFILT_VNODE),
+                                  flags: UInt16(EV_ADD | EV_CLEAR), fflags: UInt32(NOTE_WRITE), data: 0, udata: nil)
+        guard kevent(watcher, &registration, 1, nil, 0, nil) == 0 else {
+            throw WireError("renderer_transport", "Could not watch for private live frame publication")
+        }
+        while DispatchTime.now().uptimeNanoseconds < until {
+            guard isCurrent() else {
+                throw WireError("stale_frame", "The accepted draw changed during capture")
+            }
+            let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            if descriptor < 0 {
+                if errno == ENOENT {
+                    // The atomic rename wakes this frame relay. Periodically recheck ownership even without a publication.
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    guard now < until else { break }
+                    var timeout = timespec(tv_sec: 0, tv_nsec: Int(min(until - now, 20_000_000)))
+                    var event = Darwin.kevent()
+                    let count = kevent(watcher, nil, 0, &event, 1, &timeout)
+                    if (count < 0 && errno != EINTR) || (count > 0 && event.flags & UInt16(EV_ERROR) != 0) {
+                        throw WireError("renderer_transport", "The private live frame observer failed")
+                    }
+                    continue
+                }
+                if errno == EINTR { continue }
+                throw WireError("renderer_protocol", "Could not open the private live frame")
+            }
+            defer {
+                close(descriptor)
+                _ = unlink(path)
+            }
+            var information = stat()
+            guard fstat(descriptor, &information) == 0,
+                  (information.st_mode & S_IFMT) == S_IFREG, information.st_uid == getuid(),
+                  information.st_size > 0 else {
+                throw WireError("renderer_protocol", "The private live frame is not an owned regular file")
+            }
+            guard information.st_size <= previewFrameLimit else {
+                throw WireError("frame_omitted", "The private live frame exceeds its size limit")
+            }
+            var bytes = Data(count: Int(information.st_size) + 1)
+            let count = try bytes.withUnsafeMutableBytes { buffer -> Int in
+                var offset = 0
+                while offset < buffer.count {
+                    let size = read(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                    if size < 0, errno == EINTR { continue }
+                    guard size >= 0 else { throw WireError("renderer_transport", "Could not read the private live frame") }
+                    if size == 0 { break }
+                    offset += size
+                }
+                return offset
+            }
+            guard count == information.st_size,
+                  let value = try? JSONSerialization.jsonObject(with: Data(bytes.prefix(count))) as? WireObject else {
+                throw WireError("renderer_protocol", "The private live frame is unreadable")
+            }
+            return value
+        }
+        throw WireError("renderer_timeout", "Native frame did not complete before the request deadline")
     }
 
     func mutate(_ method: String, _ params: WireObject, id: String = UUID().uuidString,

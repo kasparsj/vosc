@@ -247,7 +247,7 @@ final class Draft {
     }
 
     func snapshotSource(_ request: Request) throws -> DraftFrameSource {
-        try request.require(["lease", "commitID"])
+        try request.require(request.method == "frame.next" ? ["lease", "commitID", "credit"] : ["lease", "commitID"])
         return try fenceLock.withLock {
             guard request.epoch == fenceEpoch else {
                 throw WireError("stale_epoch", "Renderer process changed before the frame request")
@@ -852,7 +852,7 @@ final class Draft {
         if webgpu {
             let samples = scene["draft_slots"] as? WireObject
             guard let slot = sample.slot, wireInt(scene["rendered_revision"]) == sample.revision,
-                  wireNumber(samples?[slot]) == Double(Float(sample.amplitude)) else {
+                  let observed = wireNumber(samples?[slot]), Float(observed) == Float(sample.amplitude) else {
                 throw WireError("sample_unobserved", "The native WebGPU draw did not confirm the OSC sample")
             }
         }
@@ -865,7 +865,7 @@ final class Draft {
             feedbackSampleSequence = sample.sequence
         }
         activeFeedback = feedback
-        return snapshot(scene, receipt: callback || webgpu ? receipt : nil, feedback: feedback)
+        return snapshot(scene, receipt: receipt, feedback: feedback)
     }
 
     private func withRenderer(start: Bool = false, _ operation: (DraftRenderer) throws -> WireObject) throws -> WireObject {
@@ -942,7 +942,7 @@ final class Draft {
     private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
         let directHydra = renderer.map { $0.supportsDraftWgsl && $0.supportsDraftHydraTslWgsl } ?? true
         var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
-                                  "revision": revision, "uniforms": uniforms(scene), "inlinePreview": true,
+                                  "revision": revision, "uniforms": uniforms(scene), "inlinePreview": true, "livePreview": true,
                                   "webgpuAuto": renderer?.supportsDraftWebgpuAuto ?? true,
                                   "webgpuTranslation": renderer?.supportsDraftWebgpuTranslation ?? true,
                                   "hydraSelfFeedback": renderer?.supportsDraftHydraSelfFeedback ?? true,

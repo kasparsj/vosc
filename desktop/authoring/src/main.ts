@@ -59,6 +59,10 @@ function trusted(event: IpcMainInvokeEvent | IpcMainEvent) {
   }
 }
 
+function previewWindowVisible() {
+  return Boolean(window?.isVisible() && !window.isMinimized());
+}
+
 type Method = (...args: unknown[]) => unknown;
 function handle(channel: string, action: Method) {
   ipcMain.handle(channel, (event, ...args: unknown[]) => {
@@ -221,8 +225,11 @@ function installDraftHandlers() {
   handle("host:disconnect", () => workspace.disconnect());
   handle("draft:workspace", () => workspace.view());
   handle("draft:reflect", () => workspace.reflect());
-  handle("draft:preview-snapshot", (ticket) => workspace.requestPreviewSnapshot(ticket));
-  handle("draft:preview-admit", (ticket, draw) => workspace.admitPreviewSnapshot(ticket, draw));
+  handle("draft:preview-frame", (ticket, credit) => previewWindowVisible() ?
+    workspace.requestPreviewFrame(ticket, credit) : { status: "skipped", reason: "hidden" });
+  handle("draft:preview-settle", (ticket, credit, draw) =>
+    workspace.settlePreviewFrame(ticket, credit, previewWindowVisible() ? draw : null));
+  handle("draft:preview-osc-timings", () => workspace.previewOscDiagnostics());
   handle("draft:run", (mode) => workspace.run(mode));
   handle("draft:approve-run", (token) => workspace.approveRun(token));
   handle("draft:cancel-run", (token, automaticOnly) => workspace.cancelRun(token, automaticOnly === true));
@@ -337,6 +344,11 @@ function createWindow() {
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-frame-navigate", (event) => event.preventDefault());
   window.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  const reportVisibility = () => window?.webContents.send("draft:preview-visible", previewWindowVisible());
+  window.on("show", reportVisibility);
+  window.on("hide", reportVisibility);
+  window.on("minimize", reportVisibility);
+  window.on("restore", reportVisibility);
   window.once("ready-to-show", () => window?.show());
   window.on("close", (event) => {
     if (allowClose) return;
@@ -354,6 +366,7 @@ function createWindow() {
   });
   window.once("closed", () => {
     allowClose = false;
+    host.closePreviewFrames();
     workspace.clear();
     importer.cancel();
     workspace.stopSamples();

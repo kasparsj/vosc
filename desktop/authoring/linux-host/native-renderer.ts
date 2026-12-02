@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, copyFile, lstat, mkdir, mkdtemp, open, rm } from "node:fs/promises";
+import { access, copyFile, lstat, mkdir, mkdtemp, open, rm, unlink, type FileHandle } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { TextDecoder } from "node:util";
-import { WireError } from "./transport";
+import { previewFrameLimit, WireError } from "./transport";
 
 export type NativeObject = Record<string, unknown>;
 
@@ -181,7 +181,7 @@ export class NativeRenderer {
       const required = ["configure_layers", "publish_shader", "get_scene", "get_request"];
       if (!options.validation) required.push(
         "draft_prepare", "draft_commit", "draft_cancel", "draft_fence",
-        "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform", "draft_snapshot",
+        "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform", "draft_snapshot", "draft_frame_next",
       );
       const operations = capabilities.operations;
       if (capabilities.version !== 1 || capabilities.transport !== "unix-ndjson" ||
@@ -243,6 +243,51 @@ export class NativeRenderer {
       throw new WireError("renderer_protocol", "Native renderer did not return a query result");
     }
     return response.result;
+  }
+
+  async waitLiveFrame(credit: string, until: number, isCurrent: () => boolean): Promise<NativeObject> {
+    const path = join(this.root, `preview-${credit}.json`);
+    while (performance.now() < until) {
+      if (!isCurrent()) throw new WireError("stale_frame", "The accepted draw changed during capture");
+      let file: FileHandle;
+      try {
+        file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") {
+          await delay(2);
+          continue;
+        }
+        if (code === "EINTR") continue;
+        throw new WireError("renderer_protocol", "Could not open the private live frame");
+      }
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.size < 1) {
+          throw new WireError("renderer_protocol", "The private live frame is not an owned regular file");
+        }
+        if (stat.size > previewFrameLimit) {
+          throw new WireError("frame_omitted", "The private live frame exceeds its size limit");
+        }
+        const bytes = Buffer.alloc(stat.size + 1);
+        let length = 0;
+        while (length < bytes.length) {
+          const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
+          if (bytesRead === 0) break;
+          length += bytesRead;
+        }
+        let record: unknown;
+        if (length === stat.size) {
+          try { record = JSON.parse(utf8.decode(bytes.subarray(0, length))); } catch { /* Invalid record */ }
+        }
+        if (!object(record)) throw new WireError("renderer_protocol", "The private live frame is unreadable");
+        return record;
+      } finally {
+        await file.close();
+        await unlink(path).catch(() => {});
+      }
+    }
+    throw new WireError("renderer_timeout", "Native frame did not complete before the request deadline");
   }
 
   async mutate(method: string, params: NativeObject, id: string = randomUUID(), expecting = "rendered") {

@@ -233,3 +233,34 @@ test("snapshot checks the full serialized frame ceiling, revocation, and native 
   await assert.rejects(capturing, { code: "stale_frame" });
   await assert.rejects(service.dispatch(request, peer), { code: "stale_lease" });
 });
+
+test("live and still share the frame slot through socket reply completion", async () => {
+  const capture = deferred<ReturnType<typeof still>>();
+  const live = wire("frame.next", "live", { lease, commitID: "commit", credit: replacement });
+  const snapshot = wire("frame.snapshot", "still", { lease, commitID: "commit" });
+  const { service, calls, ask } = fixture({
+    async captureFrame(request) {
+      return request.method === "frame.next" ? capture.promise : still();
+    },
+  });
+  await service.dispatch(wire("run.prepare", "prepare", { lease }), peer);
+  await assert.rejects(service.dispatch(live, other), { code: "stale_lease" });
+  let release: (() => void) | undefined;
+  const reading = service.dispatch(live, peer, complete => { release = complete; });
+  await assert.rejects(service.dispatch(snapshot, peer), { code: "busy" });
+  const native = { ...still(), frame: { ...still().frame, credit: replacement,
+    nativeTiming: { admittedMs: 100, drawMs: 105, readbackMs: 110, encodedMs: 115 } } };
+  capture.resolve(native);
+  const frame = await reading;
+  const timing = frame.hostTiming as { admittedMs: number; relayedMs: number };
+  assert.equal(frame.credit, replacement);
+  assert.deepEqual(frame.nativeTiming, native.frame.nativeTiming);
+  assert.ok(timing.admittedMs <= timing.relayedMs);
+  assert.ok(release);
+  await assert.rejects(service.dispatch(snapshot, peer), { code: "busy" });
+  assert.deepEqual(await service.dispatch(wire("sample", "sample", { lease }), peer), { id: "sample" });
+  release();
+  assert.deepEqual(await service.dispatch(snapshot, peer), still().frame);
+  assert.equal((await ask(live.id)).state, "unknown");
+  assert.deepEqual(calls.map(request => request.method), ["run.prepare", "sample"]);
+});

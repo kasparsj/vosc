@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { X509Certificate } from "node:crypto";
+import { randomUUID, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type AddressInfo } from "node:net";
@@ -132,7 +132,7 @@ test("paired TLS snapshot checks lease ownership, revocation, and the complete f
   try {
     host = await startTransport({
       bind: "127.0.0.1", bootstrapPort: 0, rpcPort: 0, stateDirectory: join(root, "profile"),
-      dispatch: (request, peer) => service.dispatch(request, peer),
+      dispatch: (request, peer, afterReply) => service.dispatch(request, peer, afterReply),
       onRevoke: peer => service.revoke(peer),
     });
     const { bootstrapPort, rpcPort, target } = host;
@@ -144,7 +144,12 @@ test("paired TLS snapshot checks lease ownership, revocation, and the complete f
     let commands = 0;
     service = new DraftService(target, {
       async execute() { commands++; return {}; },
-      async captureFrame() { captures++; return { frame, isCurrent: () => true }; },
+      async captureFrame(request) {
+        captures++;
+        const live = request.method === "frame.next" ? { credit: String(request.params.credit),
+          nativeTiming: { admittedMs: 10, drawMs: 12, readbackMs: 13, encodedMs: 16 } } : {};
+        return { frame: { ...frame, ...live }, isCurrent: () => true };
+      },
       async fence() { return {}; },
       async revoke() {},
       async recoverMutation() { return undefined; },
@@ -182,15 +187,36 @@ test("paired TLS snapshot checks lease ownership, revocation, and the complete f
     admitted.on("data", bytes => { wireBytes += bytes.length; });
     assert.equal((await replies(admitted, [snapshot], 1))[0].ok, true);
     assert.equal(wireBytes, previewFrameLimit);
+    const credit = "81a76c64-94da-49dc-9d0c-0969375838ab";
+    const live = envelope("frame.next", { id: "live", target, epoch, revision: 3, params: { ...params, credit } });
+    const sendLive = async () => (await replies(connection(rpcPort, owner.credentials), [live], 1))[0];
+    assert.equal((await sendLive()).error.code, "frame_omitted", "The shared limit includes live timing fields");
     frame.dataBase64 += "A";
     assert.equal((await replies(connection(rpcPort, owner.credentials), [snapshot], 1))[0].error.code, "frame_omitted");
+    frame.dataBase64 = "AAAA";
+    const liveResult = (await sendLive()).result;
+    assert.equal(liveResult.credit, credit);
+    assert.ok(liveResult.hostTiming.relayedMs >= liveResult.hostTiming.admittedMs);
+    const kept = connection(rpcPort, owner.credentials);
+    try {
+      for (let index = 0; index < 3; index++) {
+        const nextCredit = randomUUID();
+        const next = envelope("frame.next", { id: "stream-" + index, target, epoch, revision: 3,
+          params: { ...params, credit: nextCredit } });
+        const [response] = await replies(kept, [next], 1, true);
+        assert.equal(response.result.credit, nextCredit);
+        assert.equal(kept.getProtocol(), "TLSv1.3");
+      }
+    } finally {
+      kept.destroy();
+    }
     const health = envelope("health", { id: "health", target });
     assert.equal((await replies(connection(rpcPort, owner.credentials), [health], 1))[0].ok, true);
 
     await host.revoke(ownerFingerprint);
     assert.deepEqual(await replies(connection(rpcPort, owner.credentials), [snapshot], 1), []);
-    assert.equal(captures, 2);
-    t.diagnostic(`Full framed boundary: ${wireBytes} bytes delivered, ${wireBytes + 1} bytes omitted; ${captures} acquisitions total`);
+    assert.equal(captures, 7);
+    t.diagnostic(`Full framed boundary: ${wireBytes} bytes delivered, ${wireBytes + 1} bytes omitted; live timing counted`);
   } finally {
     await host?.close();
     rmSync(root, { recursive: true, force: true });

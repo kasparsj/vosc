@@ -19,7 +19,7 @@ public:
     LocalControlServer(LocalControlServer&&) = delete;
     LocalControlServer& operator=(LocalControlServer&&) = delete;
 
-    bool start(const std::string& absolutePath);
+    bool start(const std::string& absolutePath, bool draftFrameReplies = false);
     void update(const Handler& handler, double nowSeconds);
     void stop();
 

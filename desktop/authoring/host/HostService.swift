@@ -24,7 +24,7 @@ struct HostView {
 final class HostService {
     private let queue = DispatchQueue(label: "com.vosc.render-host.network")
     private let draftQueue = DispatchQueue(label: "com.vosc.render-host.draft")
-    private let snapshotQueue = DispatchQueue(label: "com.vosc.render-host.snapshot", qos: .userInitiated)
+    private let frameQueue = DispatchQueue(label: "com.vosc.render-host.frame", qos: .userInitiated)
     private let preferences = UserDefaults.standard
     private let target: String
     private let draft: Draft
@@ -289,11 +289,11 @@ final class HostService {
                 throw WireError("wrong_target", "The selected service identity does not match this render host")
             }
             let key = fingerprint + ":" + request.id
-            if request.method == "frame.snapshot" {
+            if request.method == "frame.snapshot" || request.method == "frame.next" {
                 guard recordedReceipt(key) == nil, pendingRequests[key] == nil, uncertainRequest?.key != key else {
                     throw WireError("id_conflict", "Request ID has different content")
                 }
-                try sendSnapshot(session, request, fingerprint: fingerprint)
+                try sendFrame(session, request, fingerprint: fingerprint)
                 return
             }
             if request.method == "receipt.get" {
@@ -437,7 +437,7 @@ final class HostService {
         }
     }
 
-    private func sendSnapshot(_ session: WireSession, _ request: Request, fingerprint: String) throws {
+    private func sendFrame(_ session: WireSession, _ request: Request, fingerprint: String) throws {
         let ownsLease = {
             self.leaseOwner == fingerprint && self.previewLease != nil &&
                 self.previewLease == request.params["lease"] as? String && self.revokedPreviewLease == nil
@@ -446,17 +446,31 @@ final class HostService {
             throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
         }
         guard !frameInFlight, !writingDraw, fencesInFlight == 0, uncertainRequest == nil else {
-            throw WireError("busy", "The draft is settling or a snapshot is already in flight")
+            throw WireError("busy", "The draft is settling or a frame is already in flight")
         }
         let source = try draft.snapshotSource(request)
+        let credit: String?
+        if request.method == "frame.next" {
+            guard let value = request.params["credit"] as? String, UUID(uuidString: value) != nil else {
+                throw WireError("invalid_request", "A live frame credit must be a UUID")
+            }
+            credit = value
+        } else {
+            credit = nil
+        }
+        let admitted = DispatchTime.now().uptimeNanoseconds
         frameInFlight = true
-        snapshotQueue.async { [self] in
+        frameQueue.async { [self] in
             let outcome = Result {
-                let frame = try source.capture { draft.ownsSnapshot(source) }
+                var frame = try source.capture(credit: credit, admitted: admitted) { draft.ownsSnapshot(source) }
+                if credit != nil {
+                    frame["hostTiming"] = ["admittedMs": Double(admitted) / 1_000_000,
+                                           "relayedMs": Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000]
+                }
                 let encoded = try JSONSerialization.data(withJSONObject: success(request, frame),
                                                          options: [.withoutEscapingSlashes])
                 guard encoded.count + 1 <= previewFrameLimit else {
-                    throw WireError("frame_omitted", "The snapshot exceeds the paired record limit")
+                    throw WireError("frame_omitted", "The frame exceeds the paired record limit")
                 }
                 return encoded
             }

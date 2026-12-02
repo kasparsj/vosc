@@ -1,5 +1,5 @@
 import type { Draft } from "./draft";
-import { previewFrameLimit, requireFields, WireError, type WireRequest } from "./transport";
+import { isPreviewFrameRequest, previewFrameLimit, requireFields, WireError, type AfterReply, type WireRequest } from "./transport";
 
 type Row = Record<string, unknown>;
 type DraftState = Pick<Draft, "execute" | "captureFrame" | "fence" | "revoke" | "recoverMutation" |
@@ -113,17 +113,17 @@ export class DraftService {
     });
   }
 
-  async dispatch(request: WireRequest, peer: string): Promise<Row> {
+  async dispatch(request: WireRequest, peer: string, afterReply?: AfterReply): Promise<Row> {
     if (request.target !== this.target) {
       throw new WireError("wrong_target", "The selected service identity does not match this render host");
     }
     if (request.method === "receipt.get") return this.receipt(request, peer);
     const key = peer + ":" + request.id;
-    if (request.method === "frame.snapshot") {
+    if (isPreviewFrameRequest(request.method)) {
       if (this.recorded(key) || this.inFlight.has(key) || this.uncertain?.key === key) {
         throw new WireError("id_conflict", "Request ID has different content");
       }
-      return this.snapshot(request, peer);
+      return this.capture(request, peer, afterReply);
     }
 
     const bytes = stableJSON(request);
@@ -199,28 +199,36 @@ export class DraftService {
     return result(outcome);
   }
 
-  private async snapshot(request: WireRequest, peer: string): Promise<Row> {
+  private async capture(request: WireRequest, peer: string, afterReply?: AfterReply): Promise<Row> {
     const lease = this.lease;
     if (lease?.peer !== peer || lease.id !== request.params.lease || this.revokedLease === lease) {
       throw new WireError("stale_lease", "This paired controller does not own the requested preview lease");
     }
     if (this.frameInFlight || this.normal?.draw || this.fences || this.uncertain) {
-      throw new WireError("busy", "The draft is settling or a snapshot is already in flight");
+      throw new WireError("busy", "The draft is settling or a frame is already in flight");
     }
     const epoch = this.epoch;
+    const admittedMs = performance.now();
+    let writing = false;
     this.frameInFlight = true;
     try {
-      const { frame, isCurrent } = await this.draft.captureFrame(request);
+      const { frame, isCurrent } = await this.draft.captureFrame(request, admittedMs);
       if (this.lease !== lease || this.revokedLease === lease || this.epoch !== epoch ||
           this.normal?.draw || this.fences || this.uncertain || !isCurrent()) {
         throw new WireError("stale_frame", "The accepted draw changed during capture");
       }
-      if (Buffer.byteLength(JSON.stringify({ id: request.id, ok: true, result: frame })) + 1 > previewFrameLimit) {
-        throw new WireError("frame_omitted", "The snapshot exceeds the paired record limit");
+      const result = request.method === "frame.next" ?
+        { ...frame, hostTiming: { admittedMs, relayedMs: performance.now() } } : frame;
+      if (Buffer.byteLength(JSON.stringify({ id: request.id, ok: true, result })) + 1 > previewFrameLimit) {
+        throw new WireError("frame_omitted", "The frame exceeds the paired record limit");
       }
-      return frame;
+      if (afterReply) {
+        afterReply(() => { this.frameInFlight = false; });
+        writing = true;
+      }
+      return result;
     } finally {
-      this.frameInFlight = false;
+      if (!writing) this.frameInFlight = false;
     }
   }
 

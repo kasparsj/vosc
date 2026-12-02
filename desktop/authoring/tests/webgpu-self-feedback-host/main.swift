@@ -30,15 +30,19 @@ final class DraftRenderer {
     var supportsDraftHydraSelfFeedback: Bool { Self.fixture.supportsFeedback }
     var supportsDraftHydraTslWgsl: Bool { Self.fixture.supportsDirectHydra }
 
-    init(validation: Bool) throws {
+    init(validation: Bool, epoch: String? = nil) throws {
         precondition(!validation)
         Self.fixture.startCount += 1
     }
     func stop() { process.isRunning = false }
 
-    func query(_ method: String) throws -> WireObject {
+    func query(_ method: String, _ params: WireObject = [:], until: UInt64? = nil) throws -> WireObject {
         precondition(method == "get_scene")
         return Self.fixture.scene
+    }
+
+    func waitLiveFrame(_ credit: String, until: UInt64, isCurrent: () -> Bool) throws -> WireObject {
+        preconditionFailure("This test fixture exercises feedback mutation receipts")
     }
 
     func mutate(_ method: String, _ params: WireObject, id: String = UUID().uuidString,
@@ -140,7 +144,9 @@ private final class FeedbackRenderer {
             result = ["lease": params["lease"]!, "self_feedback": drawn]
             if sample {
                 sequence = wireInt(params["sequence"])!
-                next["draft_slots"] = ["input": wireNumber(params["value"])!]
+                let drawn = Double(Float(wireNumber(params["value"])!))
+                let decoded = try JSONSerialization.jsonObject(with: Data(String(drawn).utf8), options: [.fragmentsAllowed])
+                next["draft_slots"] = ["input": decoded]
                 result["sequence"] = sequence
             } else {
                 let component = (params["components"] as! [WireObject])[0]
@@ -405,13 +411,14 @@ private func verify(translated: Bool) throws {
     native.edit = nil
     native.dropReply = true
     var beforeRecoveries = native.recoveries
-    let sampled = try execute("sample", accepted, ["lease": lease, "sequence": 9, "slot": "input", "value": 0.5], id: "lost-sample")
+    let sampled = try execute("sample", accepted, ["lease": lease, "sequence": 9, "slot": "input", "value": 0.03], id: "lost-sample")
     check(wireInt(native.scene["draft_sample_sequence"]) == 9, "Sample must publish before reply drops")
     check(native.recoveries - beforeRecoveries == 1, "Sample must recover the exact receipt")
     let recoveredSample = try draft.recoverMutation("lost-sample")
     check((recoveredSample?["receipt"] as? WireObject)?["id"] as? String == "lost-sample", "Sample receipt ID")
     check(native.mutations.filter { $0 == "lost-sample" }.count == 1, "Recovering a sample must not replay it")
-    check((sampled["samples"] as? WireObject)?["input"] as? Double == 0.5, "Sample should update reflected slot")
+    let observedSample = wireNumber((sampled["samples"] as? WireObject)?["input"])
+    check(observedSample.map(Float.init) == Float(0.03), "Sample should update the native Float slot")
     let fixed: WireObject = ["name": "gain", "component": 0, "mode": "fixed", "value": 0.75]
     let mapped: WireObject = ["name": "gain", "component": 0, "mode": "range", "slot": "input", "low": 0, "high": 1]
     let badControl: [Edit] = [

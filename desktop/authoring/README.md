@@ -1,6 +1,6 @@
 # VOSC Editor
 
-The controller imports and edits fragment shader drafts. After a successful Run, its Preview pane displays a still from the paired private native renderer. The controller can stage and inspect sources without a host connection.
+The controller imports and edits fragment shader drafts. After a successful Run, its Preview pane displays live frames from the paired private native renderer. The controller can stage and inspect sources without a host connection.
 
 See the [Editor backlog](BACKLOG.md) for current follow-ups and the [M1–M5 archive](archive/roadmap-m1-m5.md) for the original mockup audit and qualification reports.
 
@@ -53,13 +53,13 @@ Authorized Shadertoy imports use the API key in the local login Keychain under s
 
 ## Run and recover a native preview
 
-Open or create a draft, connect to its paired Render Host, and choose **Run** (⌘Return). Preview waits for the accepted native draw and then shows a still with its backend and revision. Drag the divider or use its arrow keys to resize the pane. In a compact window, use the **Code** and **Preview** tabs. A Render Host that lacks inline preview support needs an update before it can Run or Restore. Offline editing and Save remain available.
+Open or create a draft, connect to its paired Render Host, and choose **Run** (⌘Return). Preview waits for the accepted native draw, then displays live output with its backend and revision. Drag the divider or use its arrow keys to resize the pane. In a compact window, use the **Code** and **Preview** tabs. Hiding Preview suspends frame delivery while the native renderer keeps drawing. A Render Host that lacks live preview support needs an update before it can Run or Restore. Offline editing and Save remain available.
 
 After a compile or link failure, use **Problems** to inspect the native log. **Jump to line** selects the reported line. If the working text has changed, it opens the attempted source. The previous confirmed shader and controls keep drawing while an edit is being prepared or a mapping change is under review.
 
 Unchanged writable uniforms retain compatible fixed values and OSC mappings. When a mapping would change, review the candidate's fallback before applying it. Retained mappings can be staged against a compatible target for a later Run or discarded. Auto-run starts off. Enable it after the first successful manual Run and use **Pause auto-run** to stop scheduled attempts.
 
-**Restore preview** uses the accepted snapshot on its original paired host. If you connect to a different host, **Use this host** selects a destination. A separate Run sends the working source to it.
+If the connection drops, Preview freezes the last image. Reconnect to its original paired host and choose **Restore preview** to render the accepted draft again. If you connect to a different host, **Use this host** selects a destination. A separate Run sends the working source to it.
 
 ## Run a single-pass JavaScript patch
 
