@@ -59,7 +59,7 @@ set. Which workflows the set uses remains unknown.
 ## Reproduce the qualification and run the set
 
 To reproduce the Mac fixture checks, run the following from a separate checkout
-of the historical M5 revision above, in a logged-in Apple Silicon desktop
+of the historical M5 revision above, in a logged-in Apple M3 Pro desktop
 session with `ffmpeg` available. Set `of_sdk` and `addon_sdk` to the prepared
 openFrameworks and addon SDK directories. The build records its Xcode command
 in `commands.json`. [macOS SDK setup](../README.md#building-with-xcode-on-macos)
@@ -90,13 +90,13 @@ python3 scripts/authoring/verify_webgpu_scene_coverage.py \
 
 The OpenGL verifier covers Camera, Buffer, and Video. For the desktop checks,
 launch Camera and then Performance separately with the staged renderer and
-`--scene examples/<name>/scene.vosc.json`. Use a free OSC port set through
+`--scene examples/<name>/scene.vosc.json --fps 30`. Use a free OSC port set through
 `VOSC_OSC_PORT` and set `VOSC_CONTROL_SOCKET` to a private socket path under
 `$scratch` for engine capture. In Camera, press **O** to open Overview, then
 **Escape** to return to clean output. Capture the window and engine output at
 each step. In Performance, leave Overview open, attach the OSC sender to the
-port, and run the crossfades in order, waiting for each to settle. Capture the window,
-engine output, and layer state for each cue.
+port, and run the crossfades in order, waiting for each to settle. Capture the
+window, engine output, and layer state for each cue.
 [Performance cues](../examples/performance/scene.scd) ·
 [Engine capture](Engine-api.md) · [Operator guide](Render-machine-ui.md)
 
