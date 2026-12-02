@@ -88,6 +88,9 @@ public:
         uint32_t width, height;
         std::vector<uint8_t> rgba;
     };
+#ifdef VOSC_RECOVERY_TESTING
+    void configureLiveReadbackFault(bool rejectCopy, bool delayRetirement);
+#endif
     void submitLiveReadback();
     std::optional<ReadbackPixels> pollLiveReadback();
     bool retireLiveReadback();

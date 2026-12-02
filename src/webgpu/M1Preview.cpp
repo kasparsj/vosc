@@ -334,7 +334,18 @@ struct M1Preview::State {
     wgpu::Buffer uniformBuffer;
     // At most one idle or submitted live buffer belongs to this fixed-size target.
     wgpu::Buffer idleLiveBuffer;
-    std::optional<FrameReadback> liveReadback;
+    struct LiveReadback {
+        FrameReadback transfer;
+        bool quarantined = false;
+        wgpu::Future queueDrain{};
+        std::shared_ptr<bool> queueDrained;
+    };
+    std::optional<LiveReadback> liveReadback;
+    bool drainLiveReadback(Clock::time_point deadline);
+#ifdef VOSC_RECOVERY_TESTING
+    bool rejectLiveCopy = false;
+    bool delayLiveRetirement = false;
+#endif
     struct Bindings {
         wgpu::BindGroup group;
         wgpu::BindGroup nextGroup;
@@ -1375,13 +1386,44 @@ M1Preview::~M1Preview() {
 bool M1Preview::retireLiveReadback() {
     auto& gpu = *state;
     if (!gpu.liveReadback) return false;
-    const auto deadline = Clock::now() + frameTimeout;
-    // Cancellation of MapAsync does not imply completion of the queued copy.
-    if (!gpu.deviceLost()) gpu.gpuDone(deadline, "WebGPU live readback retirement");
-    auto& pending = *gpu.liveReadback;
-    pending.buffer.Destroy();
-    wait(gpu.instance, pending.future, deadline, "WebGPU readback cancellation");
-    gpu.liveReadback.reset();
+    gpu.liveReadback->quarantined = true;
+    if (!gpu.drainLiveReadback(Clock::now() + frameTimeout))
+        throw std::runtime_error("WebGPU live readback retirement did not complete");
+    return true;
+}
+
+bool M1Preview::State::drainLiveReadback(Clock::time_point deadline) {
+    auto& pending = *liveReadback;
+    auto completed = [&](wgpu::Future future) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
+        return instance.WaitAny(future, std::max<int64_t>(0, remaining)) == wgpu::WaitStatus::Success;
+    };
+    // Keep the failed slot until work referring to its buffer has ended. A map
+    // failure or cancellation can arrive before the queued texture copy ends.
+    if (!deviceLost()) {
+        if (!pending.queueDrained) {
+            auto queueDrained = std::make_shared<bool>(false);
+            pending.queueDrain = queue.OnSubmittedWorkDone(waitOnly,
+                [queueDrained](wgpu::QueueWorkDoneStatus status, wgpu::StringView) {
+                    *queueDrained = status == wgpu::QueueWorkDoneStatus::Success;
+                });
+            pending.queueDrained = std::move(queueDrained);
+        }
+#ifdef VOSC_RECOVERY_TESTING
+        if (delayLiveRetirement) return false;
+#endif
+        if (!completed(pending.queueDrain)) return false;
+        if (!*pending.queueDrained) {
+            pending.queueDrained.reset();
+            return false;
+        }
+    }
+    if (pending.transfer.buffer) {
+        pending.transfer.buffer.Destroy();
+        pending.transfer.buffer = nullptr;
+    }
+    if (!completed(pending.transfer.future)) return false;
+    liveReadback.reset();
     return true;
 }
 
@@ -1626,30 +1668,44 @@ std::vector<uint8_t> M1Preview::readbackFrame(std::chrono::milliseconds timeout,
 
 void M1Preview::submitLiveReadback() {
     auto& gpu = *state;
+    if (gpu.liveReadback && gpu.liveReadback->quarantined)
+        gpu.drainLiveReadback(Clock::now());
     if (gpu.liveReadback || gpu.indeterminate || gpu.deviceLost())
         throw std::runtime_error("WebGPU live readback is unavailable");
-    gpu.liveReadback = submitFrameReadback(gpu.device, gpu.queue, gpu.image, gpu.format, width, height,
-                                          std::exchange(gpu.idleLiveBuffer, nullptr));
+    gpu.liveReadback.emplace(State::LiveReadback{
+        submitFrameReadback(gpu.device, gpu.queue, gpu.image, gpu.format, width, height,
+                            std::exchange(gpu.idleLiveBuffer, nullptr)), false, {}, {}});
 }
+
+#ifdef VOSC_RECOVERY_TESTING
+void M1Preview::configureLiveReadbackFault(bool rejectCopy, bool delayRetirement) {
+    state->rejectLiveCopy = rejectCopy;
+    state->delayLiveRetirement = delayRetirement;
+}
+#endif
 
 std::optional<M1Preview::ReadbackPixels> M1Preview::pollLiveReadback() {
     auto& gpu = *state;
     if (!gpu.liveReadback) return {};
-    const auto status = gpu.instance.WaitAny(gpu.liveReadback->future, 0);
+    auto& pending = *gpu.liveReadback;
+    if (pending.quarantined) {
+        if (!gpu.drainLiveReadback(Clock::now())) return {};
+        throw std::runtime_error("WebGPU live readback was discarded");
+    }
+    const auto status = gpu.instance.WaitAny(pending.transfer.future, 0);
     if (status == wgpu::WaitStatus::TimedOut) return {};
     try {
+#ifdef VOSC_RECOVERY_TESTING
+        if (std::exchange(gpu.rejectLiveCopy, false))
+            throw std::runtime_error("Injected WebGPU live readback failure");
+#endif
         if (status != wgpu::WaitStatus::Success) throw std::runtime_error("WebGPU live readback failed");
-        auto pixels = takeFrameReadback(*gpu.liveReadback);
-        gpu.idleLiveBuffer = std::move(gpu.liveReadback->buffer);
+        auto pixels = takeFrameReadback(pending.transfer);
+        gpu.idleLiveBuffer = std::move(pending.transfer.buffer);
         gpu.liveReadback.reset();
         return pixels;
     } catch (...) {
-        try {
-            retireLiveReadback();
-        } catch (...) {
-            gpu.device.Destroy();
-            gpu.liveReadback.reset();
-        }
+        pending.quarantined = true;
         throw;
     }
 }

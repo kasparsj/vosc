@@ -39,12 +39,16 @@ final class DraftRenderer {
     func stop() { process.isRunning = false }
 
     func query(_ method: String, _ params: WireObject = [:], until: UInt64? = nil) throws -> WireObject {
+        if let frameQuery = Self.fixture.frameQuery, method != "get_scene" {
+            return try frameQuery(method, params, until)
+        }
         precondition(method == "get_scene")
         return Self.fixture.scene
     }
 
     func waitLiveFrame(_ credit: String, until: UInt64, isCurrent: () -> Bool) throws -> WireObject {
-        preconditionFailure("This test fixture exercises feedback mutation receipts")
+        guard let liveRead = Self.fixture.liveRead else { preconditionFailure("Missing live read fixture") }
+        return try liveRead(credit, until)
     }
 
     func mutate(_ method: String, _ params: WireObject, id: String = UUID().uuidString,
@@ -89,6 +93,8 @@ private final class FeedbackRenderer {
     var startCount = 0
     var prepareBackend: String? = "webgpu"
     var prepareParams: WireObject = [:]
+    var frameQuery: ((String, WireObject, UInt64?) throws -> WireObject)?
+    var liveRead: ((String, UInt64) throws -> WireObject)?
     private var translationIdentity: WireObject = [:]
     var edit: Edit?
     var dropReply = false
@@ -517,5 +523,46 @@ private func verify(translated: Bool) throws {
     print("PASS Swift \(translated ? "translated Hydra" : "native WGSL") feedback host: \(malformed.count) malformed commit variants, \(badControl.count * 2) rejected control receipts, recovered Run, control and sample, pending sample fence, and lease sequence continuity")
 }
 
+private func verifyDeliveryTimeout() throws {
+    let fixture = FeedbackRenderer()
+    DraftRenderer.fixture = fixture
+    let child = try DraftRenderer(validation: false)
+    let source = DraftFrameSource(child: child, target: "test", epoch: "epoch", lease: lease,
+                                  commitID: "preview", revision: 3, backend: "opengl", firstDraw: 7)
+    let credit = "3a394b34-566d-4c79-b7fe-ed573f4684e1"
+    let admitted: UInt64 = 10
+    let params: WireObject = ["lease": lease, "commit_id": "preview", "revision": 3, "credit": credit]
+    let cases: [(String, String, String)] = [
+        ("delivery_failed", credit, "frame_delivery_failed"),
+        ("delivery_failed", "retired-credit", "stale_frame"),
+        ("pending", credit, "renderer_timeout"),
+        ("unknown_method", credit, "renderer_timeout"),
+        ("renderer_timeout", credit, "renderer_timeout"),
+        ("frame_unavailable", credit, "frame_unavailable"),
+    ]
+    fixture.liveRead = { readCredit, deadline in
+        check(readCredit == credit && deadline == admitted + 500_000_000, "Live sidecar deadline or credit changed")
+        throw WireError("renderer_timeout", "Missing sidecar")
+    }
+    for (state, reportedCredit, expected) in cases {
+        var probes = 0
+        fixture.frameQuery = { method, actual, deadline in
+            check(NSDictionary(dictionary: actual).isEqual(to: params), "Native query must keep the exact live fence")
+            if method == "draft_frame_next" { return ["state": "pending"] }
+            check(method == "draft_frame_status", "Unexpected live frame recovery query")
+            check(deadline == admitted + 550_000_000, "Status probe exceeded its fixed deadline")
+            probes += 1
+            if ["delivery_failed", "pending"].contains(state) { return ["state": state, "credit": reportedCredit] }
+            throw WireError(state, "Native status failure")
+        }
+        try rejects("status \(state)", code: expected) {
+            try source.capture(credit: credit, admitted: admitted, isCurrent: { true })
+        }
+        check(probes == 1, "A missing live frame must issue at most one status probe")
+    }
+    print("PASS Swift Host live-frame status preserves exact fences and reports delivery failure separately from timeouts")
+}
+
 try verify(translated: false)
 try verify(translated: true)
+try verifyDeliveryTimeout()

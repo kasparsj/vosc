@@ -33,7 +33,27 @@ final class DraftFrameSource {
             guard admission["state"] as? String == "pending" else {
                 throw WireError("renderer_protocol", "Native renderer did not admit the live frame credit")
             }
-            let row = try child.waitLiveFrame(credit, until: deadline, isCurrent: isCurrent)
+            let row: WireObject
+            do {
+                row = try child.waitLiveFrame(credit, until: deadline, isCurrent: isCurrent)
+            } catch let timeout as WireError where timeout.code == "renderer_timeout" {
+                try requireCurrent(isCurrent)
+                let status: WireObject
+                do {
+                    status = try child.query("draft_frame_status", params, until: deadline + 50_000_000)
+                } catch let error as WireError where error.code == "unknown_method" || error.code == "renderer_timeout" {
+                    // Older renderers have no status query. A silent probe cannot establish delivery failure.
+                    throw timeout
+                }
+                try requireCurrent(isCurrent)
+                guard status["credit"] as? String == credit else {
+                    throw WireError("stale_frame", "Native frame status belongs to a different credit")
+                }
+                if status["state"] as? String == "delivery_failed" {
+                    throw WireError("frame_delivery_failed", "The renderer could not deliver this preview frame")
+                }
+                throw timeout
+            }
             try requireCurrent(isCurrent)
             guard row["credit"] as? String == credit else {
                 throw WireError("stale_frame", "Native frame reply belongs to a different credit")

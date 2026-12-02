@@ -1015,6 +1015,11 @@ Json EngineControl::dispatch(const Json& request) {
         response["result"] = requestDraftCredit(params);
         return response;
     }
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_frame_status") {
+        auto response = reply(id, "ok");
+        response["result"] = draftCreditStatus(params);
+        return response;
+    }
     if (draftPreview && !draftRendererEpoch.empty() && method == "draft_frame_timing") {
         auto response = reply(id, "ok");
         response["result"] = draftTiming(params);
@@ -2545,6 +2550,7 @@ Json EngineControl::capabilities() const {
         if (!draftRendererEpoch.empty()) {
             result["operations"].push_back("draft_snapshot");
             result["operations"].push_back("draft_frame_next");
+            result["operations"].push_back("draft_frame_status");
             result["operations"].push_back("draft_frame_timing");
         }
     }
@@ -2862,7 +2868,7 @@ Json publishCreditRecord(const std::filesystem::path& path, const Json& result) 
         if (!error) return {{"state", frame ? "frame" : "omitted"}};
     }
     std::filesystem::remove(pending, error);
-    return {{"state", "omitted"}};
+    return {{"state", "delivery_failed"}};
 }
 
 bool encodeLivePng(ofPixels& pixels, ofBuffer& output) {
@@ -2954,11 +2960,32 @@ Json EngineControl::requestDraftCredit(const Json& params) {
     return {{"state", "pending"}};
 }
 
+Json EngineControl::draftCreditStatus(const Json& params) const {
+    keys(params, {"lease", "commit_id", "revision", "credit"});
+    draftFrameFence(params);
+    const auto credit = text(params.at("credit"), 36, "credit");
+    if (!validCredit(credit)) throw Invalid("invalid_params", "A bounded frame credit is required");
+    if (!draftCredit || draftCredit->credit != credit || draftCredit->obsolete ||
+        draftCredit->expiresAt <= monotonicSeconds() || !matchesDraftSnapshot(*draftCredit))
+        throw Invalid("stale_frame", "The frame credit is no longer active");
+    return {{"state", draftCredit->outcome}, {"credit", credit}};
+}
+
 void EngineControl::clearDraftCredit() {
     if (!draftCredit) return;
     std::error_code error;
     std::filesystem::remove(creditFile(liveFrameDirectory, draftCredit->credit), error);
     draftCredit.reset();
+}
+
+void EngineControl::finishDraftCredit(std::string outcome) {
+    if (draftFrameTiming) {
+        if (outcome == "frame") ++draftFrameTiming->encoded;
+        else if (outcome == "omitted") ++draftFrameTiming->omitted;
+        else ++draftFrameTiming->deliveryFailed;
+    }
+    draftCredit->outcome = std::move(outcome);
+    draftCredit->stage = DraftLiveCredit::Stage::ready;
 }
 
 void EngineControl::omitDraftCredit() {
@@ -2969,8 +2996,7 @@ void EngineControl::omitDraftCredit() {
             [path = std::move(path), result = omittedCredit(credit.credit)] { return publishCreditRecord(path, result); });
         credit.stage = DraftLiveCredit::Stage::encoding;
     } catch (const std::exception&) {
-        if (draftFrameTiming) ++draftFrameTiming->omitted;
-        credit.stage = DraftLiveCredit::Stage::ready;
+        finishDraftCredit("delivery_failed");
     }
 }
 
@@ -2987,6 +3013,7 @@ Json EngineControl::draftTiming(const Json& params) const {
     }
     return {{"draws", std::move(draws)}, {"count", timing.count}, {"credits", timing.credits},
             {"scheduled", timing.scheduled}, {"encoded", timing.encoded}, {"omitted", timing.omitted},
+            {"delivery_failed", timing.deliveryFailed},
             {"discarded", timing.discarded}, {"occupied", bool(draftCredit)}, {"capacity", 1}};
 }
 
@@ -3115,6 +3142,13 @@ void EngineControl::startDraftCreditDraw(uint64_t draw, bool webGpu) {
 #ifdef VOSC_WEBGPU_M1
         if (webGpu) {
             credit.context = m1Preview->contextId;
+#ifdef VOSC_RECOVERY_TESTING
+            const auto directory = std::filesystem::path(liveFrameDirectory);
+            std::error_code error;
+            const auto reject = std::filesystem::remove(directory / "reject-live-copy", error);
+            const auto delay = std::filesystem::exists(directory / "delay-live-retirement", error);
+            m1Preview->configureLiveReadbackFault(reject, delay);
+#endif
             m1Preview->submitLiveReadback();
             credit.stage = Stage::dawnReadback;
 #ifdef VOSC_RECOVERY_TESTING
@@ -3158,11 +3192,7 @@ void EngineControl::pollDraftCredit() {
                 clearDraftCredit();
                 return;
             }
-            if (draftFrameTiming) {
-                if (result["state"] == "frame") ++draftFrameTiming->encoded;
-                else ++draftFrameTiming->omitted;
-            }
-            credit.stage = Stage::ready;
+            finishDraftCredit(result.at("state").get<std::string>());
             return;
         }
         const bool gl = credit.stage == Stage::glReadback;
@@ -3237,6 +3267,7 @@ void EngineControl::pollDraftCredit() {
             {"native_timing", {{"admittedMs", credit.admittedAt * 1000}, {"drawMs", credit.drawnAt * 1000},
                 {"readbackMs", monotonicSeconds() * 1000}}}};
         auto path = creditFile(liveFrameDirectory, credit.credit);
+        credit.stage = Stage::encoding;
         liveFrameEncoder = std::async(std::launch::async,
             [path = std::move(path), bytes = std::move(bytes), width, height, gl,
              result = std::move(metadata)]() mutable -> Json {
@@ -3253,9 +3284,9 @@ void EngineControl::pollDraftCredit() {
                 result["native_timing"]["encodedMs"] = monotonicSeconds() * 1000;
                 return publishCreditRecord(path, result);
             });
-        credit.stage = Stage::encoding;
     } catch (const std::exception&) {
-        omitDraftCredit();
+        if (credit.stage == Stage::encoding) finishDraftCredit("delivery_failed");
+        else omitDraftCredit();
     }
 }
 

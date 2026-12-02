@@ -329,11 +329,31 @@ export class Draft {
     let row: Row | undefined;
     if (live) {
       if (!uuid(credit)) throw new WireError("invalid_request", "A live frame credit must be a UUID");
-      const admission = await child.query("draft_frame_next", { ...params, credit }, deadline);
+      const requestParams = { ...params, credit };
+      const admission = await child.query("draft_frame_next", requestParams, deadline);
       if (admission.state !== "pending") {
         throw new WireError("renderer_protocol", "Native renderer did not admit the live frame credit");
       }
-      row = await child.waitLiveFrame(credit, deadline, current);
+      try {
+        row = await child.waitLiveFrame(credit, deadline, current);
+      } catch (timeout) {
+        if (!(timeout instanceof WireError) || timeout.code !== "renderer_timeout") throw timeout;
+        if (!current()) throw new WireError("stale_frame", "The accepted draw changed during capture");
+        let status: Row;
+        try {
+          status = await child.query("draft_frame_status", requestParams, deadline + 50);
+        } catch (error) {
+          // Older renderers have no status query. A silent probe cannot establish delivery failure.
+          if (error instanceof WireError && (error.code === "unknown_method" || error.code === "renderer_timeout")) throw timeout;
+          throw error;
+        }
+        if (!current()) throw new WireError("stale_frame", "The accepted draw changed during capture");
+        if (status.credit !== credit) throw new WireError("stale_frame", "Native frame status belongs to a different credit");
+        if (status.state === "delivery_failed") {
+          throw new WireError("frame_delivery_failed", "The renderer could not deliver this preview frame");
+        }
+        throw timeout;
+      }
       if (row.credit !== credit) throw new WireError("stale_frame", "Native frame reply belongs to a different credit");
     } else {
       while (performance.now() < deadline && current()) {

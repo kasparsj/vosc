@@ -51,20 +51,29 @@ test("snapshot polls a matching accepted native frame and discards malformed or 
   };
   let captures = 0;
   let capture = async () => ++captures === 1 ? { state: "pending" } : body;
+  let liveDeadline = 0;
+  let frameStatus = async (): Promise<NativeObject> => ({ state: "delivery_failed", credit });
   const methods: string[] = [];
   t.mock.method(NativeRenderer, "start", async options => {
     assert.equal(options.rendererEpoch, cold.epoch);
     return {
       running: true,
       stop: async () => {},
-      async query(method: string, params: NativeObject) {
+      async query(method: string, params: NativeObject, until: number) {
         methods.push(method);
         if (method === "get_scene") return { ...nativeScene(2, 8, 0), backend: "opengl" };
-        assert.ok(method === "draft_snapshot" || method === "draft_frame_next");
+        assert.ok(["draft_snapshot", "draft_frame_next", "draft_frame_status"].includes(method));
         assert.deepEqual(params, { lease, commit_id: commitID, revision: 3,
-          ...(method === "draft_frame_next" ? { credit } : {}),
+          ...(method === "draft_snapshot" ? {} : { credit }),
         });
-        if (method === "draft_frame_next") return { state: "pending" };
+        if (method === "draft_frame_next") {
+          liveDeadline = until;
+          return { state: "pending" };
+        }
+        if (method === "draft_frame_status") {
+          assert.equal(until, liveDeadline + 50, "One probe may use only the fixed deadline extension");
+          return frameStatus();
+        }
         return capture();
       },
       async waitLiveFrame(id: string) {
@@ -119,6 +128,22 @@ test("snapshot polls a matching accepted native frame and discards malformed or 
   await assert.rejects(live(), { code: "renderer_protocol" });
   capture = async () => ({ state: "omitted", credit });
   await assert.rejects(live(), { code: "frame_omitted" });
+  capture = async () => { throw new WireError("renderer_timeout", "Missing sidecar"); };
+  await assert.rejects(live(), { code: "frame_delivery_failed" });
+  assert.deepEqual(methods.slice(-3), ["draft_frame_next", "sidecar", "draft_frame_status"]);
+  frameStatus = async () => ({ state: "delivery_failed", credit: "retired-credit" });
+  await assert.rejects(live(), { code: "stale_frame" });
+  frameStatus = async () => ({ state: "pending", credit });
+  await assert.rejects(live(), { code: "renderer_timeout", message: "Missing sidecar" });
+  for (const code of ["unknown_method", "renderer_timeout", "frame_unavailable"]) {
+    frameStatus = async () => { throw new WireError(code, "Native status failure"); };
+    const expected = code === "frame_unavailable" ?
+      { code, message: "Native status failure" } : { code: "renderer_timeout", message: "Missing sidecar" };
+    await assert.rejects(live(), expected);
+  }
+  capture = async () => { throw new WireError("renderer_protocol", "Malformed sidecar"); };
+  await assert.rejects(live(), { code: "renderer_protocol" });
+  assert.deepEqual(methods.slice(-2), ["draft_frame_next", "sidecar"]);
   capture = async () => ({ ...body, epoch: "retired-epoch" });
   await assert.rejects(snapshot(active), { code: "stale_frame" });
   capture = async () => ({ ...body, frame: 14 });
