@@ -36,12 +36,12 @@
 
 // Crossfade to the second layer in ten seconds.
 (
-~visuals.send('/layer/alpha', 0, "line(0,10)");
+~visuals.send('/layer/alpha', 0, "line(1,0,10)");
 ~visuals.send('/layer/alpha', 1, "line(1,10)");
 )
 
 // Crossfade to the third layer once the second cue has settled.
 (
-~visuals.send('/layer/alpha', 1, "line(0,10)");
+~visuals.send('/layer/alpha', 1, "line(1,0,10)");
 ~visuals.send('/layer/alpha', 2, "line(1,10)");
 )
