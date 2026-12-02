@@ -28,11 +28,11 @@ OpenGL workflows. A Dawn port would leave those gaps to solve separately.
 | 1. Camera model, contrast, FXAA, and camera move | OpenGL | Render the imported penguin and respond to OSC effect and position cues. | The camera move changed 76,798 of 76,800 captured pixels. Contrast matched its pixel check and clearing it restored the baseline. FXAA reduced distinct colors from 2,580 to 3 in this scene. Clearing it restored the baseline. |
 | 2. Buffer instance count | OpenGL | Load the legacy shader and position buffer, then reduce and restore the draw count. | With the position buffer frozen, 4,356 instances filled 9,542 sampled pixels. The first 64 instances fell outside the visible area. Restoring 4,356 recovered the exact previous capture. |
 | 3. Video seek and trigger | OpenGL | Play and seek through a generated red, green, and blue MJPEG MOV. | Each decoded color covered all 76,800 captured pixels. Missing and malformed input exited with code 1 and a clip diagnostic before scene-ready. |
-| 4. Camera Inspector | OpenGL | Open Inspector, identify Layer 0 geometry, view its wireframe, then return to output. | The desktop view identified `penguin.dae` and reported **Geometry preview unavailable**. Escape restored clean output. PNGs from engine frames 622, 2053, and 2475 were byte-identical before, during, and after inspection. |
-| 5. Performance cue 1 | OpenGL | Crossfade NoisySpirals into WaveClock over 10 seconds while Overview is visible. | The outgoing layer dropped to zero. WaveClock faded in to full opacity in 10.20 s. The desktop showed the orange WaveClock pattern behind Overview. No overlap appeared in 56 polls after sending the cue. |
-| 6. Performance cue 2 | OpenGL | Crossfade WaveClock into the legacy `pulse-rings.frag` output over 10 seconds. | The outgoing layer dropped to zero. The purple rings reached full opacity in 10.18 s with Overview still visible. No overlap appeared in 53 polls after sending the cue. |
+| 4. Camera Inspector | OpenGL | Open Inspector, identify Layer 0 geometry, view its wireframe, then return to output. | The desktop view identified `penguin.dae` and reported **Geometry preview unavailable**. Escape restored clean output. Engine PNGs taken before, during, and after inspection were byte-identical. The scene-state polls after capture reported frames 622, 2053, and 2475. |
+| 5. Performance cue 1 | OpenGL | Crossfade NoisySpirals into WaveClock over 10 seconds while Overview is visible. | The outgoing layer dropped to zero. The first poll at full WaveClock opacity came 10.20 s after the cue. The desktop showed the orange WaveClock pattern behind Overview. No overlap appeared in 56 polls. |
+| 6. Performance cue 2 | OpenGL | Crossfade WaveClock into the legacy `pulse-rings.frag` output over 10 seconds. | The outgoing layer dropped to zero. The first poll at full opacity came after 10.18 s, and the purple rings were visible behind Overview. No overlap appeared in 53 polls. |
 | 7. Standalone V3 replay | Dawn/Metal | Cold-start a V3 fixture, draw depth-tested boxes and layered feedback, reject bad changes, then accept a valid reload. | The desktop showed the red and blue boxes. Frame 1 pixel receipts confirmed the output, including the 4,356th box in the larger fixture. The layered fixture drew four layers, rejected three bad reloads while feedback advanced, and accepted the replacement in the same context at feedback step 1. Ten invalid startups exited with diagnostics. |
-| 8. Performance cue 1 diagnostic | OpenGL | Repeat cue 1 in a fresh renderer with an explicit outgoing ramp. | Changing the outgoing expression to `line(1,0,10)` produced overlap, with both alphas near 0.6/0.4 after 4.1 s. The incoming layer settled in 10.14 s. The checked-in companion was left intact. |
+| 8. Performance cue 1 diagnostic | OpenGL | Repeat cue 1 in a fresh renderer with an explicit outgoing ramp. | Changing the outgoing expression to `line(1,0,10)` produced overlap, with alphas near 0.6/0.4 after 4.1 s. The first poll at full incoming opacity came after 10.14 s. |
 
 Camera, Buffer, and Video use the committed verifier's engine PNGs and state
 readbacks. Camera Inspector and both stock Performance cues also have desktop
@@ -52,8 +52,8 @@ handoff, and production timing and reliability untested.
 - Use Dawn for supported paired previews and V3 replay. This run exercised
   standalone replay. V3 single-shader replay supports named OSC controls, while
   layered replay uses fixed bindings and allows up to eight layers, a 64 MB
-  texture budget, and one feedback layer up to 800×600. Depth-tested boxes demonstrate its
-  bounded instancing path. Buffer's OSC-driven shader buffers and the live
+  texture budget, and one feedback layer up to 800×600. Depth-tested boxes
+  demonstrate bounded instancing. Buffer's OSC-driven shader buffers and the live
   Performance fades remain OpenGL workflows. [Single-shader controls](WebGPU-Replay.md#inputs-and-feedback) · [Layered scene limits](WebGPU-layered-scenes.md)
 
 Revisit a port when a cue on the intended rig exposes a reproducible failure
