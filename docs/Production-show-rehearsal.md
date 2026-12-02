@@ -7,6 +7,11 @@ shader buffers, video decoding, and the operator UI. Dawn rendered and reloaded
 its V3 fixture on the same build. The examples exposed two operator gaps in the
 OpenGL workflows. A Dawn port would leave those gaps to solve separately.
 
+After the rehearsal, VOSC #29 fixed both stock Performance crossfades. The
+cue results below record the behavior observed during the rehearsal.
+[Crossfade fix and verification](https://github.com/kasparsj/vosc/pull/29) ·
+[Native WebGPU roadmap closeout](archive/WebGPU-roadmap.md)
+
 ## Revision, build, and hardware
 
 - Source and verifier checkout matched `kasparsj/vosc` main at

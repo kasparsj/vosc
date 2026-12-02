@@ -58,6 +58,7 @@ profile excludes the operator UI and its shortcuts.
 - migration map: [Command migration](Command-migration.md)
 - runtime ownership/flow: [Architecture](Architecture.md)
 - graphics backend options and migration assessment: [GPU backend research](GPU-backend-research.md)
+- WebGPU playback: [Standalone V3 replay](WebGPU-Replay.md) and [layered V3 scenes](WebGPU-layered-scenes.md)
 - local authoring control: [Engine API](Engine-api.md)
 
 ## Core transport commands
