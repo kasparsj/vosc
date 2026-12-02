@@ -258,4 +258,6 @@ legacy/prebuilt-library reuse.
   approvals are different evidence categories and should not be substituted for
   one another.
 
-See the [native WebGPU roadmap](WebGPU-roadmap.md) for implementation gates and hardware evidence.
+See the [native WebGPU roadmap closeout](archive/WebGPU-roadmap.md) for the
+renderer decision and qualification evidence. For current instructions, see
+[standalone V3 replay](WebGPU-Replay.md) and [layered V3 scenes](WebGPU-layered-scenes.md).

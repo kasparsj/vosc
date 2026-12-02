@@ -1,11 +1,98 @@
-# Native WebGPU roadmap
+# Native WebGPU roadmap closeout
+
+Archive basis is VOSC main at `b77d81f17711a1bd55aa929d20685fcde3a21023`.
+The native WebGPU roadmap is complete within the supported scope below.
+For current instructions, see
+[paired preview and recovery](../../desktop/authoring/README.md#run-and-recover-a-native-preview),
+[standalone V3 replay](../WebGPU-Replay.md), and
+[layered V3 scenes](../WebGPU-layered-scenes.md).
+
+## M1–M5 disposition
+
+| Milestone | Delivered scope and evidence |
+| --- | --- |
+| M1 · Native feasibility | Pinned Dawn in `vosc`, native WGSL preview, and an engineering prototype of same-process backend handoff and recovery. [M1 hardware report](../WebGPU-M1.md) |
+| M2 · Editor languages and direct Triode output | Supported GLSL, WGSL, and Hydra paired previews, including direct Triode GLSL for OpenGL and direct WGSL for Dawn. Feedback Echo exercised the bounded single-output path. [M2a](../WebGPU-M2a.md) · [M2b](../WebGPU-M2b.md) · [VOSC #24](https://github.com/kasparsj/vosc/pull/24) |
+| M3 · Switching and replay | Transactional OpenGL ↔ Dawn switching in the same process and socket, compatible controls retained, rollback after a failed edit or switch, and cold V3 replay of the accepted WGSL with the Editor closed. [VOSC #24 final review](https://github.com/kasparsj/vosc/pull/24#issuecomment-7307347808) |
+| M4 · Layered 2D and feedback | Mixed GLSL, WGSL, Hydra, and image layers on one Dawn device, with transforms, blending, bounded feedback, and retained output and history after a rejected reload. [VOSC #24 merge and qualification](https://github.com/kasparsj/vosc/pull/24) |
+| M5 · Broader scene coverage | Bounded V3 depth-tested instancing up to 4,356 boxes, transactional reload, and wall-clock frame-interval telemetry. Stock Camera, Buffer, Video, and Performance scenes served as OpenGL controls alongside the Dawn fixture. [VOSC #25](https://github.com/kasparsj/vosc/pull/25) · [Final review](https://github.com/kasparsj/vosc/pull/25#issuecomment-7307583934) |
+
+The published Dawn qualification used Apple M3 Pro Metal and NVIDIA GTX 1080
+Vulkan. The published Ubuntu OpenGL control lane used Mesa llvmpipe.
+[Paired preview qualification](https://github.com/kasparsj/vosc/pull/24) ·
+[Scene qualification](https://github.com/kasparsj/vosc/pull/25)
+
+## Renderer decision and live-use evidence
+
+Keep openFrameworks/OpenGL for V1/V2, imported models, live media, legacy
+shaders and effects, and the operator UI. Use Dawn for supported paired previews
+and V3 replay. No additional port is scheduled. VOSC #28 merged the example
+rehearsal and backend recommendation at `5159def86f0708876f18b8f8071ca13aee96fd30`,
+superseding the merge-owner action described in Matron #247. VOSC #29
+subsequently fixed both stock Performance crossfades. The rehearsal records the
+earlier behavior. [Rehearsal](../Production-show-rehearsal.md) ·
+[VOSC #28 merge](https://github.com/kasparsj/vosc/commit/5159def86f0708876f18b8f8071ca13aee96fd30) ·
+[VOSC #28 final review](https://github.com/kasparsj/vosc/pull/28#issuecomment-7346407313) ·
+[Crossfade fix and verification](https://github.com/kasparsj/vosc/pull/29)
+
+Matron #244 concerns intended-rig live use. Physical capture, projection, live
+stage handoff, production timing, and reliability remain untested. Matron
+references identify the scope discussed. Tracker status was not verified.
+
+## Compiler follow-up · Matron #174
+
+Triode #11 merged at `8586b6ab6fdcc44a0a8331124db3e962d7286961`. VOSC #27
+merged that pin at `cd06f6c`. At exact VOSC PR head `fe38e87`, staging and an
+offline rebuild produced bundle SHA-256
+`208f03e6fdd302e3c593be15a5d1ce8121b3784baa3b45ef541e195484efbf59`.
+All 12 hosted checks passed. Native macOS OpenGL and Dawn/Metal each reproduced
+the held Feedback Echo frames against the PR base and exercised OSC and
+rollback. The published Ubuntu OpenGL/Vulkan replay used earlier VOSC head
+`c3fb029` and bundle
+`b484a9cab9771af158da8f0ba7d9cd644fb523dc001986cf091f7451ed5f4953`.
+[Checked-in pin](../../desktop/authoring/triode-compiler-pin.json) ·
+[Triode #11](https://github.com/kasparsj/triode/pull/11) ·
+[VOSC #27 verification](https://github.com/kasparsj/vosc/pull/27) ·
+[Earlier Ubuntu candidate review](https://github.com/kasparsj/vosc/pull/27#issuecomment-7323975643)
+
+If #174 requires exact final-pin Linux evidence, rebuild and stage the final
+Triode pin and verify the full bundle digest. Run held Feedback Echo at 640×480
+and 0.25 s with `--echo-direct-held` on a Dawn/Vulkan recovery build with
+translation tools absent, and `--echo-opengl-held` on an OpenGL-only recovery
+build, each with its matching Render Host. Check held feedback pixel parity,
+OSC endpoints, and rollback to the accepted preview. Record the VOSC and
+Triode revisions, compiler and shader digests, host and renderer binary hashes,
+and actual adapters with the results. This is a separate compiler follow-up.
+The documentation archive can proceed on the published evidence.
+[Held replay verifier](../../desktop/authoring/tests/verify-webgpu-m2b2.mjs)
+
+## Remaining scope
+
+- **Editable generated WGSL.** The Editor currently inspects generated GLSL and
+  exports the exact accepted WGSL for replay. Editing the generated WGSL
+  remains follow-up work.
+- **Protected WebGPU shader trials.** Qualify GPU timing and rollback in the
+  protected trial workflow before advertising support.
+  [Protected shader trials](../Shader-trials.md)
+- **External release packaging and Triode redistribution.** The pinned bundle
+  remains scoped to private qualification pending a distribution decision.
+  [Editor backlog](../../desktop/authoring/BACKLOG.md#deferred-qualification-and-release-decisions)
+- **Feedback Relay.** The two-output Library example and its standalone replay
+  use the OpenGL path.
+  [Feedback Relay instructions](../../desktop/authoring/README.md#run-two-output-feedback)
+
+## Historical implementation plan
+
+The material below preserves the original design rationale, historical compiler
+pin, and proposed exit checks. Use the closeout and linked operating guides for
+current behavior.
 
 The implementation baseline is VOSC `5e1dd49fc8c7ff7aa5cc8629299f029fa43287b1`.
-The [GPU backend research](GPU-backend-research.md) records why VOSC adopted Dawn.
-Use [M1](WebGPU-M1.md), [M2a](WebGPU-M2a.md), and [M2b](WebGPU-M2b.md) for
+The [GPU backend research](../GPU-backend-research.md) records why VOSC adopted Dawn.
+Use [M1](../WebGPU-M1.md), [M2a](../WebGPU-M2a.md), and [M2b](../WebGPU-M2b.md) for
 previous hardware qualifications and their exact scope.
 
-## Current baseline and next work
+### Current baseline and next work
 
 Native Dawn previews, paired WGSL, eligible translated GLSL and Hydra, and
 single-output feedback already work in their documented profiles. M2b exercised
@@ -32,7 +119,7 @@ preview paths usable at each checkpoint. The broader scene qualification uses th
 Performance scenes and a focused V3 scene. See the [milestone 5 plan](#milestone-5-scene-coverage). The existing private compiler
 packaging disposition still applies.
 
-## Goal
+### Goal
 
 Add Dawn as a second backend inside the existing `vosc` executable. The Editor
 keeps its current Render Host pairing and **Run** workflow. VOSC selects one
@@ -44,7 +131,7 @@ layered 2D scenes, and feedback. Existing OpenGL scenes remain available during
 the migration. Replacing openFrameworks is a later decision based on the show
 workflows and platform features that still need it.
 
-## Editor workflow
+### Editor workflow
 
 1. Pair with the usual Render Host. Create or open a GLSL, WGSL, or Hydra draft
    and press **Run**. The host starts the usual private `vosc` child if needed.
@@ -65,16 +152,16 @@ workflows and platform features that still need it.
    packages the accepted artifact and its backend requirement for
    `vosc --scene`. Exported Hydra drafts run with the Editor closed.
 
-[Current Editor workflow](../desktop/authoring/README.md#run-and-recover-a-native-preview)
-· [Draft run implementation](../desktop/authoring/src/workspace.ts)
-· [Native draft transaction](../src/control/EngineControl.cpp)
+[Current Editor workflow](../../desktop/authoring/README.md#run-and-recover-a-native-preview)
+· [Draft run implementation](../../desktop/authoring/src/workspace.ts)
+· [Native draft transaction](../../src/control/EngineControl.cpp)
 
 Keep the existing generated GLSL inspection and open-as-new action. Offer
 editable generated WGSL once the Editor can validate and identify the exact
 TSL-emitted WGSL artifact. Keep editable GLSL conversion and mapping-copy
 proposals visible for separate qualification.
 
-## Automatic backend selection
+### Automatic backend selection
 
 | Input | Proposed choice |
 | --- | --- |
@@ -96,9 +183,9 @@ WGSL, GLSL, and Hydra scene can run on Dawn once all its shaders compile to
 WGSL. Layer-by-layer OpenGL and WebGPU compositing would require texture
 transfer and synchronization across the APIs and is outside this roadmap.
 
-## Implementation seams
+### Implementation seams
 
-### Dawn integration
+#### Dawn integration
 
 Build a VOSC-owned WebGPU renderer against Dawn's C++ API and link it into
 the existing `vosc` executable. Pin the Dawn revision and use a CMake build
@@ -123,7 +210,7 @@ library on macOS and Linux.
 · [PR window factory](https://github.com/openframeworks/openFrameworks/blob/5c65ce5d1cd0872e537d4ddaabd1bfc771227ffe/libs/openFrameworks/app/ofMainLoop.cpp#L50)
 · [Apothecary Dawn recipe](https://github.com/openframeworks/apothecary/blob/59a67c20cc48b01f72a161a192850123cd0117db/apothecary/formulas/dawn/dawn.sh#L109)
 
-### Application and renderer lifetime
+#### Application and renderer lifetime
 
 `main.cpp` currently creates an OpenGL window before entering the
 openFrameworks loop. A WebGPU-enabled draft session needs to start the local
@@ -146,10 +233,10 @@ live and let **Restore preview** recreate it from the accepted artifact.
 Prototype window and event-loop ownership early on macOS and Linux. Qualify
 packaged startup, GPU selection, resize, and shutdown on both targets.
 
-[VOSC startup](../src/main.cpp) · [Socket transport](../src/control/LocalControlServer.hpp)
+[VOSC startup](../../src/main.cpp) · [Socket transport](../../src/control/LocalControlServer.hpp)
 · [GLFW context settings](https://www.glfw.org/docs/latest/window_guide.html#window_hints_ctx)
 
-### Shader interface
+#### Shader interface
 
 | Editor source | Compilation path on Dawn |
 | --- | --- |
@@ -186,13 +273,13 @@ locations when a mapping is unavailable. Validate the pipeline on the host
 before accepting it. Use asynchronous pipeline creation and the existing
 bounded request model.
 
-[Hydra emitter](../desktop/authoring/src/hydra-compiler.ts)
+[Hydra emitter](../../desktop/authoring/src/hydra-compiler.ts)
 · [glslang](https://github.com/KhronosGroup/glslang)
 · [Dawn and Tint](https://dawn.googlesource.com/dawn/+/refs/heads/main/README.md)
 · [WGSL resource interface](https://www.w3.org/TR/WGSL/#resource-interface)
 · [WebGPU pipeline creation](https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync)
 
-### Control and file compatibility
+#### Control and file compatibility
 
 - Extend the Editor and both host protocols with WGSL source and backend
   capabilities. Preserve existing GLSL requests and the prepare, commit,
@@ -211,12 +298,12 @@ bounded request model.
   backend-owned resources from scene data. Define feedback reset and history
   preservation when that feature enters scope.
 
-[Draft format and exporter](../desktop/authoring/src/draft-project.ts)
-· [Native scene V2](Native-scene-v2.md)
-· [Layered WebGPU scenes](WebGPU-layered-scenes.md)
-· [Engine control and frame receipts](Engine-api.md#binding-protocol-rules-and-limits)
+[Draft format and exporter](../../desktop/authoring/src/draft-project.ts)
+· [Native scene V2](../Native-scene-v2.md)
+· [Layered WebGPU scenes](../WebGPU-layered-scenes.md)
+· [Engine control and frame receipts](../Engine-api.md#binding-protocol-rules-and-limits)
 
-## Milestones and exit checks
+### Milestones and exit checks
 
 | Milestone | Work | Exit evidence |
 | --- | --- | --- |
@@ -226,7 +313,7 @@ bounded request model.
 | 4. Layered 2D and feedback | Add image uploads, transforms, blending, and the bounded RGBA8 ping-pong path. | Composite all three languages on one WebGPU device. Compare orientation, alpha, and blend output. Verify previous-frame reads, initial clear, static and continuous updates, retention after failure, and reset on fresh replay. Reject an incompatible mixed scene before replacing the active scene. |
 | 5. Broader scene coverage | Establish the show corpus and required feature order for 3D, instancing, effects, media, overlay, and telemetry. | Qualify the selected features against those shows and target hardware. Use the results for a separate decision on openFrameworks. |
 
-### Milestone 5 scene coverage
+#### Milestone 5 scene coverage
 
 Start with depth-tested geometry and instancing, followed by effects, media,
 the operator overlay, and telemetry. This order establishes what can render
@@ -251,10 +338,10 @@ legacy shaders and post effects, live video and camera decoding, and the
 interactive inspector still use the OpenGL renderer. Keep that evidence for
 the separate openFrameworks decision.
 
-### Validation setup
+#### Validation setup
 
-- Use the existing [Hydra fixture](../desktop/authoring/tests/fixtures/hydra/animated.js)
-  and [pixel oracle](../desktop/authoring/tests/fixtures/hydra/oracle.py).
+- Use the existing [Hydra fixture](../../desktop/authoring/tests/fixtures/hydra/animated.js)
+  and [pixel oracle](../../desktop/authoring/tests/fixtures/hydra/oracle.py).
   Add equivalent GLSL and WGSL fixtures and compare captures at the same
   time, resolution, and control values. Include asymmetric output to catch
   flips. Tie captures to the reported backend and drawn revision.
@@ -264,21 +351,21 @@ the separate openFrameworks decision.
   spatial fixture at 640×480 and 0.25 seconds. Compare the resulting RGBA8
   feedback textures. The OpenGL run also saves its composed capture, which
   includes the existing alpha blend used for presentation.
-- Extend the [host transport](../scripts/authoring/verify_host_transport.py)
-  and [export and replay](../scripts/authoring/verify_26_round_trip.py)
+- Extend the [host transport](../../scripts/authoring/verify_host_transport.py)
+  and [export and replay](../../scripts/authoring/verify_26_round_trip.py)
   checks. Run the Editor and Linux host suites for mappings, draft files,
   and late replies. Use real paired, packaged hosts on both platforms to
   verify native output and window behavior. Replay the export with live OSC
   input and compare the resulting frames. Mock receipts establish protocol
   behavior. GPU captures establish rendering behavior.
-- Use the [native scene tests](../scripts/test_native_scene_cli.py) and
-  [examples](../examples/README.md) as the OpenGL baseline. Use the
-  [feedback tests](../scripts/test_feedback_composition.py) and
-  [feedback contract](Feedback-composition-contract.md) for the ping-pong
+- Use the [native scene tests](../../scripts/test_native_scene_cli.py) and
+  [examples](../../examples/README.md) as the OpenGL baseline. Use the
+  [feedback tests](../../scripts/test_feedback_composition.py) and
+  [feedback contract](../Feedback-composition-contract.md) for the ping-pong
   port. Compare output for the specific features WebGPU claims to support.
   Exercise a running OpenGL show during a private WebGPU preview.
 
-## Scope and open decisions
+### Scope and open decisions
 
 The first implementation target is one supported full-screen fragment draft
 on Apple Silicon macOS and x86-64 Ubuntu. Qualify Intel Macs and Linux ARM64
