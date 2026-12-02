@@ -85,6 +85,16 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     return emitted;
   }
 
+  async function verifyDirectOpenGl(label, emitted, receipt) {
+    const saved = await save(editor, resolve(output, `${label}-accepted.vosc-draft`));
+    const artifact = saved.accepted;
+    assert.equal(artifact.hydra.version, 3, "Expected direct Triode GLSL provenance");
+    assert.deepEqual(artifact.rendering, { backend: "opengl" });
+    assert.equal(artifact.hydra.generatedDigest, emitted.digest);
+    assert.equal(hash(Buffer.from(artifact.project.source.base64, "base64")), emitted.digest);
+    assert.equal(receipt.result.scene.draft_activation.source_digest, emitted.digest);
+  }
+
   async function accepted(label, view, digest, first = true, direct = false) {
     const receipt = view.drawnReceipt;
     assert.equal(receipt.status, "rendered");
@@ -225,7 +235,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
       assert.equal(receipt.status, "rendered");
       const drawn = await request("get_request", { request_id: receipt.id });
       assert.deepEqual(receipt, drawn);
-      assert.equal(receipt.result.scene.draft_activation.source_digest, emitted.digest);
+      await verifyDirectOpenGl("library", emitted, receipt);
       const image = await settle("capture_preview", { minimum_revision: receipt.revision });
       assert.equal(image.status, "captured");
       assert.ok(image.frame >= receipt.frame);
@@ -323,7 +333,7 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     native = await h.connectNative(host, editor, "opengl");
     assert.equal(view.drawnReceipt.status, "rendered");
     const initial = frameFrom(view.drawnReceipt.result.scene);
-    assert.equal(initial.activation.source_digest, emitted.digest);
+    await verifyDirectOpenGl(label, emitted, view.drawnReceipt);
     assert.equal(initial.feedback.step, 1);
     const trail = view.reflected.uniforms.find(row => row.name === "u_hydra_trail");
     assert.deepEqual(trail?.values.map(Math.fround), [Math.fround(0.55)]);
