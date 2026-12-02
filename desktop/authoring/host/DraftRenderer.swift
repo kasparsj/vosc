@@ -1,6 +1,7 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import Security
 
 private let sourceLimit = 128 * 1024
 private let vertexAssets = [
@@ -33,6 +34,7 @@ struct Fragment {
 
 final class DraftRenderer {
     let process: Process
+    let editorPublication: Bool
     private(set) var supportsDraftWgsl = false
     private(set) var supportsDraftWebgpuAuto = false
     private(set) var supportsDraftWebgpuTranslation = false
@@ -44,10 +46,12 @@ final class DraftRenderer {
     private let logPath: URL
     private let log: FileHandle
 
-    init(validation: Bool, epoch: String? = nil) throws {
-        guard validation || epoch != nil else {
+    init(validation: Bool, epoch: String? = nil, editorPublication: Bool = false) throws {
+        let draftPreview = !validation
+        guard !draftPreview || epoch != nil else {
             throw WireError("renderer_startup", "Private preview requires a renderer epoch")
         }
+        self.editorPublication = editorPublication
         let bundle = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("vosc.app")
         let binary = bundle.appendingPathComponent("Contents/MacOS/vosc")
         let stock = bundle.appendingPathComponent("Contents/Resources/data", isDirectory: true)
@@ -55,6 +59,7 @@ final class DraftRenderer {
         guard manager.isExecutableFile(atPath: binary.path) else {
             throw WireError("renderer_missing", "Install vosc.app beside VOSC Render Host.app before enabling previews")
         }
+        if editorPublication { try Self.verifyEditorRenderer(bundle, executable: binary) }
         let root = URL(fileURLWithPath: "/tmp/vosc-draft-\(UUID().uuidString.lowercased())", isDirectory: true)
         let data = root.appendingPathComponent("data", isDirectory: true)
         try manager.createDirectory(at: root, withIntermediateDirectories: false,
@@ -80,12 +85,14 @@ final class DraftRenderer {
             throw error
         }
         process.executableURL = binary
-        process.arguments = ["--draft-data-root", data.path, "--size", validation ? "160x120" : "640x480", "--fps", "30"]
-        if !validation { process.arguments?.append(contentsOf: ["--draft-preview"]) }
+        process.arguments = ["--draft-data-root", data.path, "--size",
+                             draftPreview || editorPublication ? "640x480" : "160x120", "--fps", "30"]
+        if draftPreview { process.arguments?.append("--draft-preview") }
+        if editorPublication { process.arguments?.append("--draft-editor-target") }
         process.currentDirectoryURL = root
         let inherited = ProcessInfo.processInfo.environment
         var env = inherited.filter { !$0.key.hasPrefix("VOSC_") }
-        if !validation { env["VOSC_DRAFT_RENDERER_EPOCH"] = epoch }
+        if draftPreview { env["VOSC_DRAFT_RENDERER_EPOCH"] = epoch }
         if !validation, let testTime = inherited["VOSC_DRAFT_WEBGPU_TEST_TIME"] {
             env["VOSC_DRAFT_WEBGPU_TEST_TIME"] = testTime
             env["VOSC_DRAFT_WEBGPU_TEST_HOLD"] = inherited["VOSC_DRAFT_WEBGPU_TEST_HOLD"]
@@ -121,6 +128,11 @@ final class DraftRenderer {
                 }
             }
             let features = capabilities["features"] as? WireObject
+            let editorTarget = features?["draft_editor_target"] as? NSNumber
+            let hasEditorTarget = editorTarget.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            guard editorPublication == hasEditorTarget else {
+                throw WireError("renderer_capabilities", "Install the matching signed vosc.app beside VOSC Render Host.app for This Mac preview")
+            }
             if let wgsl = features?["draft_wgsl"] as? NSNumber {
                 supportsDraftWgsl = CFGetTypeID(wgsl) == CFBooleanGetTypeID() && wgsl.boolValue
             }
@@ -147,6 +159,36 @@ final class DraftRenderer {
     }
 
     deinit { stop() }
+
+    private static func verifyEditorRenderer(_ bundleURL: URL, executable: URL) throws {
+        let flags = SecCSFlags()
+        let identifier = "cc.openFrameworks.vosc"
+        var host: SecCode?
+        var hostStatic: SecStaticCode?
+        var renderer: SecStaticCode?
+        var requirement: SecRequirement?
+        let source = "anchor apple generic and identifier \"\(identifier)\""
+        let validation = SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures))
+        func team(_ code: SecStaticCode) -> String? {
+            var info: CFDictionary?
+            let signing = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation))
+            guard SecCodeCopySigningInformation(code, signing, &info) == errSecSuccess else { return nil }
+            return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
+        }
+        guard let bundle = Bundle(url: bundleURL), bundle.bundleIdentifier == identifier,
+              bundle.executableURL?.standardizedFileURL == executable.standardizedFileURL,
+              SecCodeCopySelf(flags, &host) == errSecSuccess, let host = host,
+              SecCodeCopyStaticCode(host, flags, &hostStatic) == errSecSuccess, let hostStatic = hostStatic,
+              let hostTeam = team(hostStatic), !hostTeam.isEmpty,
+              SecStaticCodeCreateWithPath(bundleURL as CFURL, flags, &renderer) == errSecSuccess,
+              let renderer = renderer,
+              SecRequirementCreateWithString(source as CFString, flags, &requirement) == errSecSuccess,
+              let requirement = requirement,
+              SecStaticCodeCheckValidity(renderer, validation, requirement) == errSecSuccess,
+              team(renderer) == hostTeam else {
+            throw WireError("renderer_identity", "Install the matching signed vosc.app beside VOSC Render Host.app for This Mac preview")
+        }
+    }
 
     func stop() {
         if process.isRunning {

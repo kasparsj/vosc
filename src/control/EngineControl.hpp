@@ -39,8 +39,8 @@ public:
     void noteExternalSample() { ++externalEpoch; }
     void noteControlAdmission() { ++configurationEpoch; }
     void beforeLegacyControl(bool inputSample);
-    void enableDraftPreview() { draftPreview = true; }
-    void enableDraftValidation() { draftValidation = true; }
+    void enableDraftPreview(bool editorTarget = false) { draftPreview = true; draftEditorTarget = editorTarget; }
+    void enableDraftValidation(bool editorTarget = false) { draftValidation = true; draftEditorTarget = editorTarget; }
     void interruptTrial();
     bool canBeginSceneReplay() const { return !trial && pendingCount() == 0 && queued.empty() && captures.empty(); }
     uint64_t configurationSerial() const { return revision ^ (configurationEpoch << 32); }
@@ -215,6 +215,8 @@ private:
         std::vector<std::string> expectedBindings;
     };
     bool draftPreview = false;
+    bool draftEditorTarget = false;
+    bool draftEditorGlLost = false;
     bool draftValidation = false;
     std::unique_ptr<DraftCandidate> draftCandidate;
     DraftDraw draftDraw;

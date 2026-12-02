@@ -384,6 +384,7 @@ struct M1Preview::State {
     std::unique_ptr<Composition> candidateComposition;
     std::unique_ptr<Composition> activeComposition;
     bool indeterminate = false;
+    bool closed = false;
     uint64_t feedbackStep = 0;
     wgpu::ShaderModule vertex;
     Preparation phase = Preparation::idle;
@@ -434,6 +435,8 @@ struct M1Preview::State {
                                      const Composition* composition = nullptr);
     void gpuDone(Clock::time_point deadline, const char* operation);
     bool deviceLost() const;
+    void markClosed();
+    void readExtent(uint32_t& width, uint32_t& height) const;
     wgpu::Texture acquireSurface();
     void copyToSurface(wgpu::CommandEncoder encoder, const wgpu::Texture& target, const wgpu::Texture& drawable);
     void publishFrame(const wgpu::Texture& target, Publication publication, Clock::time_point deadline,
@@ -446,6 +449,13 @@ M1Preview::M1Preview(GLFWwindow* outgoing) : M1Preview(std::make_unique<State>(c
 M1Preview::M1Preview(int width, int height, const std::string& title)
     : M1Preview(std::make_unique<State>(createWindow(width, height, title))) {}
 
+M1Preview::M1Preview(uint32_t width, uint32_t height)
+    : M1Preview(std::make_unique<State>(Window{nullptr, glfwDestroyWindow})) {
+    if (width < 2 || height < 2) throw std::invalid_argument("Invalid WebGPU Editor target extent");
+    this->width = width;
+    this->height = height;
+}
+
 M1Preview::M1Preview(std::unique_ptr<State> previewState) : state(std::move(previewState)) {
     auto& gpu = *state;
     const auto timedWait = wgpu::InstanceFeatureName::TimedWaitAny;
@@ -454,8 +464,10 @@ M1Preview::M1Preview(std::unique_ptr<State> previewState) : state(std::move(prev
     instanceDescriptor.requiredFeatures = &timedWait;
     gpu.instance = wgpu::CreateInstance(&instanceDescriptor);
     if (!gpu.instance) throw std::runtime_error("Could not create the Dawn instance");
-    gpu.surface = createSurface(gpu.instance, gpu.window.get());
-    if (!gpu.surface) throw std::runtime_error("Could not create the WebGPU preview surface");
+    if (gpu.window) {
+        gpu.surface = createSurface(gpu.instance, gpu.window.get());
+        if (!gpu.surface) throw std::runtime_error("Could not create the WebGPU preview surface");
+    }
 #ifdef __APPLE__
     gpu.nativeBackend = wgpu::BackendType::Metal;
 #else
@@ -540,9 +552,9 @@ bool M1Preview::prepareLayers(std::vector<Layer> layers, std::optional<float> fi
     auto& gpu = *state;
     if (gpu.indeterminate) throw std::runtime_error("WebGPU preview state was lost");
     if (gpu.phase != State::Preparation::idle) return false;
-    int backingWidth, backingHeight;
-    glfwGetFramebufferSize(gpu.window.get(), &backingWidth, &backingHeight);
-    validateLayers(layers, std::max(backingWidth, 0), std::max(backingHeight, 0));
+    auto backingWidth = width, backingHeight = height;
+    gpu.readExtent(backingWidth, backingHeight);
+    validateLayers(layers, backingWidth, backingHeight);
     if (fixedTime && !std::isfinite(*fixedTime)) throw std::invalid_argument("Invalid WebGPU composition time");
     gpu.layerSources = std::move(layers);
     gpu.candidateTime = fixedTime;
@@ -674,29 +686,36 @@ void M1Preview::State::clearCandidate() noexcept {
     phase = Preparation::idle;
 }
 
-void M1Preview::State::configure(uint32_t& width, uint32_t& height) {
-    queue = device.GetQueue();
-    wgpu::SurfaceCapabilities capabilities;
-    if (surface.GetCapabilities(adapter, &capabilities) != wgpu::Status::Success ||
-        !(capabilities.usages & wgpu::TextureUsage::CopyDst))
-        throw std::runtime_error("WebGPU preview surface cannot receive the staged image");
-    format = wgpu::TextureFormat::Undefined;
-    for (size_t i = 0; i < capabilities.formatCount; ++i) {
-        const auto supported = capabilities.formats[i];
-        if (supported == wgpu::TextureFormat::BGRA8Unorm || supported == wgpu::TextureFormat::RGBA8Unorm) {
-            format = supported;
-            break;
-        }
-    }
-    if (format == wgpu::TextureFormat::Undefined)
-        throw std::runtime_error("WebGPU preview surface has no linear 8-bit RGBA format");
-
+void M1Preview::State::readExtent(uint32_t& width, uint32_t& height) const {
+    if (!window) return;
     int backingWidth, backingHeight;
     glfwGetFramebufferSize(window.get(), &backingWidth, &backingHeight);
-    if (backingWidth < 2 || backingHeight < 2)
-        throw std::runtime_error("WebGPU preview window has no usable framebuffer");
-    width = static_cast<uint32_t>(backingWidth);
-    height = static_cast<uint32_t>(backingHeight);
+    width = static_cast<uint32_t>(std::max(backingWidth, 0));
+    height = static_cast<uint32_t>(std::max(backingHeight, 0));
+}
+
+void M1Preview::State::configure(uint32_t& width, uint32_t& height) {
+    queue = device.GetQueue();
+    readExtent(width, height);
+    if (width < 2 || height < 2) throw std::runtime_error("WebGPU preview has no usable extent");
+
+    format = wgpu::TextureFormat::RGBA8Unorm;
+    if (surface) {
+        wgpu::SurfaceCapabilities capabilities;
+        if (surface.GetCapabilities(adapter, &capabilities) != wgpu::Status::Success ||
+            !(capabilities.usages & wgpu::TextureUsage::CopyDst))
+            throw std::runtime_error("WebGPU preview surface cannot receive the staged image");
+        format = wgpu::TextureFormat::Undefined;
+        for (size_t i = 0; i < capabilities.formatCount; ++i) {
+            const auto supported = capabilities.formats[i];
+            if (supported == wgpu::TextureFormat::BGRA8Unorm || supported == wgpu::TextureFormat::RGBA8Unorm) {
+                format = supported;
+                break;
+            }
+        }
+        if (format == wgpu::TextureFormat::Undefined)
+            throw std::runtime_error("WebGPU preview surface has no linear 8-bit RGBA format");
+    }
 
     wgpu::BufferDescriptor bufferDescriptor;
     bufferDescriptor.size = rendererUniformBytes;
@@ -706,6 +725,7 @@ void M1Preview::State::configure(uint32_t& width, uint32_t& height) {
     frameBindings = makeBindings({});
     vertex = shaderModule(device, vertexSource);
 
+    if (!surface) return;
     wgpu::SurfaceConfiguration configuration;
     configuration.device = device;
     configuration.format = format;
@@ -821,6 +841,11 @@ void M1Preview::State::compile(uint32_t width, uint32_t height) {
         errors.check(instance, Clock::now() + frameTimeout, "WebGPU feedback resource setup");
     } else {
         candidateBindings = candidateControls.empty() ? frameBindings : makeBindings(candidateControls);
+        if (!surface) {
+            ErrorScopes errors(device);
+            candidateInput = makeImage(width, height, false);
+            errors.check(instance, Clock::now() + frameTimeout, "WebGPU offscreen backing image");
+        }
     }
     candidateBindings.fixedTime = candidateTime;
     candidateControls.clear();
@@ -1151,7 +1176,7 @@ std::array<M1Preview::Pixel, 4> M1Preview::State::renderAndRead(
     ErrorScopes errors(device);
     if (!target) target = makeImage(width, height, false);
     if (values) writeControls(bindings, *values);
-    // Read four pixels from the same GPU image that the surface will present.
+    // Sample the same GPU image that the candidate would publish.
     std::array<Pixel, 4> samples{{{width / 4, height / 4, {}}, {3 * width / 4, height / 4, {}},
                                   {width / 4, 3 * height / 4, {}}, {3 * width / 4, 3 * height / 4, {}}}};
     wgpu::BufferDescriptor readbackDescriptor;
@@ -1202,7 +1227,7 @@ M1Preview::Frame M1Preview::stagePrepared() {
     const float time = composition && composition->fixedTime ? *composition->fixedTime : gpu.frameTime(gpu.candidateBindings);
     const auto samples = gpu.renderAndRead(composition ? wgpu::RenderPipeline{} : gpu.compiled->handle,
         gpu.candidateBindings, gpu.candidateImage, width, height, time, deadline,
-        composition ? wgpu::Texture{} : gpu.candidateInput, nullptr, composition);
+        gpu.candidateFeedback ? gpu.candidateInput : wgpu::Texture{}, nullptr, composition);
     const auto step = composition ? State::nextLayerStep(*composition) : (gpu.candidateFeedback ? 1u : 0u);
     gpu.record({PublicationOwner::candidate, 0, step}, PublicationEvent::render_complete);
     return gpu.candidateFrame.emplace(Frame{samples, time});
@@ -1225,16 +1250,16 @@ void M1Preview::publishPrepared(bool rejectFrame, bool rejectLate, bool failAfte
 #ifdef __APPLE__
     // Cocoa needs a visible window for its first drawable. Keep the old
     // window visible until presentation succeeds.
-    if (!frames) glfwShowWindow(gpu.window.get());
+    if (!frames && gpu.window) glfwShowWindow(gpu.window.get());
 #endif
     try {
         gpu.publishFrame(gpu.candidateImage, publication, Clock::now() + frameTimeout, rejectLate, failAfterPresent);
     } catch (...) {
-        if (!frames) glfwHideWindow(gpu.window.get());
+        if (!frames && gpu.window) glfwHideWindow(gpu.window.get());
         throw;
     }
 #ifndef __APPLE__
-    if (!frames) glfwShowWindow(gpu.window.get());
+    if (!frames && gpu.window) glfwShowWindow(gpu.window.get());
 #endif
     gpu.activeComposition = std::move(gpu.candidateComposition);
     if (gpu.activeComposition) {
@@ -1246,7 +1271,7 @@ void M1Preview::publishPrepared(bool rejectFrame, bool rejectLate, bool failAfte
     gpu.activeBindings = std::move(gpu.candidateBindings);
     gpu.image = std::move(gpu.candidateImage);
     gpu.nextImage = std::move(gpu.candidateInput);
-    if (gpu.nextImage && !gpu.activeComposition) std::swap(gpu.activeBindings.group, gpu.activeBindings.nextGroup);
+    if (gpu.candidateFeedback && !gpu.activeComposition) std::swap(gpu.activeBindings.group, gpu.activeBindings.nextGroup);
     gpu.feedbackStep = publication.outputStep;
     pixels = gpu.candidateFrame->pixels;
     presentedTime = gpu.candidateFrame->time;
@@ -1301,7 +1326,7 @@ void M1Preview::discardStagedControls() {
     if (!gpu.stagedControls) return;
     gpu.stagedControls.reset();
     gpu.controlFrame.reset();
-    if (!gpu.feedbackStep) gpu.nextImage = nullptr;
+    if (!gpu.feedbackStep && gpu.surface) gpu.nextImage = nullptr;
     if (gpu.indeterminate || deviceLost() || gpu.activeBindings.controls.empty()) return;
     try {
         ErrorScopes errors(gpu.device);
@@ -1310,7 +1335,7 @@ void M1Preview::discardStagedControls() {
         errors.check(gpu.instance, deadline, "WebGPU retained controls validation");
         gpu.gpuDone(deadline, "WebGPU retained controls write");
     } catch (...) {
-        glfwSetWindowShouldClose(gpu.window.get(), GLFW_TRUE);
+        gpu.markClosed();
         throw;
     }
 }
@@ -1332,7 +1357,7 @@ void M1Preview::rePresent() {
         gpu.publishFrame(gpu.image, publication, Clock::now() + frameTimeout);
         gpu.record(publication, PublicationEvent::restored);
     } catch (...) {
-        glfwSetWindowShouldClose(gpu.window.get(), GLFW_TRUE);
+        gpu.markClosed();
         throw;
     }
 }
@@ -1411,38 +1436,52 @@ void M1Preview::State::publishFrame(const wgpu::Texture& target, Publication pub
                                     Clock::time_point deadline, bool rejectLate, bool failAfterPresent,
                                     std::optional<float> renderTime) {
     if (indeterminate || deviceLost()) throw std::runtime_error("WebGPU preview state was lost");
-    ErrorScopes copyErrors(device);
-    const auto drawable = acquireSurface();
+    ErrorScopes submissionErrors(device);
+    const auto drawable = surface ? acquireSurface() : wgpu::Texture{};
     uint64_t acquisition = 0;
 #ifdef VOSC_RECOVERY_TESTING
-    if (surfaceAcquisition != drawable.Get()) {
-        surfaceAcquisition = drawable.Get();
-        ++acquisitionSequence;
+    if (drawable) {
+        if (surfaceAcquisition != drawable.Get()) {
+            surfaceAcquisition = drawable.Get();
+            ++acquisitionSequence;
+        }
+        acquisition = acquisitionSequence;
     }
-    acquisition = acquisitionSequence;
 #endif
-    auto encoder = device.CreateCommandEncoder();
-    if (renderTime) {
-        if (activeComposition) renderLayers(encoder, *activeComposition, target, *renderTime);
-        else render(encoder, pipeline, activeBindings, target, *renderTime);
+    if (drawable || renderTime) {
+        auto encoder = device.CreateCommandEncoder();
+        if (renderTime) {
+            if (activeComposition) renderLayers(encoder, *activeComposition, target, *renderTime);
+            else render(encoder, pipeline, activeBindings, target, *renderTime);
+        }
+        if (drawable) copyToSurface(encoder, target, drawable);
+        const auto commands = encoder.Finish();
+        queue.Submit(1, &commands);
     }
-    copyToSurface(encoder, target, drawable);
-    const auto commands = encoder.Finish();
-    queue.Submit(1, &commands);
-    copyErrors.check(instance, deadline, "WebGPU surface copy validation");
-    gpuDone(deadline, "WebGPU surface copy");
+    submissionErrors.check(instance, deadline, drawable ? "WebGPU surface copy validation" : "WebGPU offscreen validation");
+    gpuDone(deadline, drawable ? "WebGPU surface copy" : "WebGPU offscreen completion");
     if (renderTime) record(publication, PublicationEvent::render_complete);
-    record(publication, PublicationEvent::surface_copy_complete, acquisition);
+    if (drawable) record(publication, PublicationEvent::surface_copy_complete, acquisition);
 #ifdef VOSC_RECOVERY_TESTING
     if (rejectLate) {
         record(publication, PublicationEvent::injected_late, acquisition);
-        throw std::runtime_error("Injected WebGPU failure after surface copy");
+        throw std::runtime_error(drawable ? "Injected WebGPU failure after surface copy" : "Injected WebGPU failure after offscreen completion");
     }
 #else
     (void)rejectLate;
     (void)failAfterPresent;
 #endif
     if (deviceLost()) throw std::runtime_error("WebGPU device was lost before presentation");
+    if (!surface) {
+#ifdef VOSC_RECOVERY_TESTING
+        if (failAfterPresent) {
+            device.Destroy();
+            throw std::runtime_error("Injected WebGPU device loss before offscreen publication");
+        }
+#endif
+        record(publication, PublicationEvent::offscreen_complete);
+        return;
+    }
 
     // Dawn may return Success after consuming a swapchain error. Observe
     // scopes and loss before accepting the completed image and its history.
@@ -1489,8 +1528,8 @@ void M1Preview::draw() {
     gpu.instance.ProcessEvents();
     auto* composition = gpu.activeComposition.get();
     const float time = composition && composition->fixedTime ? *composition->fixedTime : gpu.frameTime(gpu.activeBindings);
-    if (composition || gpu.feedbackStep) {
-        const auto step = composition ? State::nextLayerStep(*composition) : gpu.feedbackStep + 1;
+    if (composition || gpu.feedbackStep || !gpu.surface) {
+        const auto step = composition ? State::nextLayerStep(*composition) : (gpu.feedbackStep ? gpu.feedbackStep + 1 : 0);
         const State::Publication publication{PublicationOwner::next, gpu.feedbackStep, step};
         try {
             gpu.publishFrame(gpu.nextImage, publication, Clock::now() + frameTimeout, false, false, time);
@@ -1615,7 +1654,14 @@ std::optional<M1Preview::ReadbackPixels> M1Preview::pollLiveReadback() {
     }
 }
 
-bool M1Preview::shouldClose() const { return glfwWindowShouldClose(state->window.get()); }
+void M1Preview::State::markClosed() {
+    closed = true;
+    if (window) glfwSetWindowShouldClose(window.get(), GLFW_TRUE);
+}
+
+bool M1Preview::shouldClose() const {
+    return state->closed || (state->window && glfwWindowShouldClose(state->window.get()));
+}
 
 bool M1Preview::hasDevice() const { return static_cast<bool>(state->device); }
 
@@ -1626,7 +1672,7 @@ bool M1Preview::State::deviceLost() const {
 bool M1Preview::deviceLost() const { return state->deviceLost(); }
 
 bool M1Preview::visible() const {
-    return glfwGetWindowAttrib(state->window.get(), GLFW_VISIBLE) == GLFW_TRUE;
+    return state->window && glfwGetWindowAttrib(state->window.get(), GLFW_VISIBLE) == GLFW_TRUE;
 }
 
 } // namespace webgpu

@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from "electron";
 import type { AuthoringAPI, FileCommand } from "./contracts";
 
 const api: AuthoringAPI = {
+  platform: process.platform,
   stageFile: () => ipcRenderer.invoke("import:file"),
   stagePaste: (source) => ipcRenderer.invoke("import:paste", source),
   stageGitHubFile: (url) => ipcRenderer.invoke("import:github-file", url),

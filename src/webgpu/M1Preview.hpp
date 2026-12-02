@@ -29,6 +29,7 @@ public:
     explicit M1Preview(GLFWwindow* outgoing);
     M1Preview(GLFWwindow* outgoing, const std::string& fragment);
     M1Preview(int width, int height, const std::string& title);
+    M1Preview(uint32_t width, uint32_t height);
     using ControlLane = std::array<float, 4>;
 
     bool prepare(const std::string& fragment, std::string entryPoint = "fs_main",
@@ -64,7 +65,7 @@ public:
     bool prepareLayers(std::vector<Layer> layers, std::optional<float> fixedTime = {});
     enum class PublicationOwner { candidate, retained, next };
     enum class PublicationEvent {
-        render_complete, surface_copy_complete, injected_early, injected_late,
+        render_complete, surface_copy_complete, offscreen_complete, injected_early, injected_late,
         present_enter, present_accepted, present_indeterminate, accepted, restored
     };
 #ifdef VOSC_RECOVERY_TESTING

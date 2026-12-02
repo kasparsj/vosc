@@ -39,6 +39,7 @@ export interface SourceView {
 }
 
 export interface AuthoringAPI {
+  readonly platform: string;
   stageFile(): Promise<StageReport | null>;
   stagePaste(source: string): Promise<StageReport>;
   stageGitHubFile(url: string): Promise<StageReport>;
@@ -111,6 +112,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   backend?: DraftBackend;
   inlinePreview?: boolean;
   livePreview?: boolean;
+  editorPublication?: boolean;
   webgpuAuto?: boolean;
   webgpuTranslation?: boolean;
   hydraSelfFeedback?: boolean;

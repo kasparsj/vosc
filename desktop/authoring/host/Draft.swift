@@ -197,19 +197,22 @@ final class Draft {
         onReset?()
     }
 
-    func execute(_ request: Request) throws -> WireObject {
+    func execute(_ request: Request, editorPublication: Bool = false) throws -> WireObject {
         if let renderer = renderer, !renderer.process.isRunning { reset() }
         switch request.method {
         case "health", "reflect":
             try request.require([])
-            return try state()
+            let otherRoute = renderer.map { $0.editorPublication != editorPublication } == true
+            var result = try otherRoute ? stateFields(renderer: nil, needsRestore: true) : state()
+            if editorPublication { result["editorPublication"] = true }
+            return result
         case "validate":
             try request.require(["source", "sha256"])
-            return try validate(Fragment(request))
+            return try validate(Fragment(request), editorPublication: editorPublication)
         case "run.prepare":
             try settleUnknown(beforeMutation: true)
             try expected(request)
-            return try prepare(request)
+            return try prepare(request, editorPublication: editorPublication)
         case "run.commit":
             try settleUnknown(beforeMutation: true)
             try expected(request)
@@ -340,7 +343,7 @@ final class Draft {
         return value
     }
 
-    private func prepare(_ request: Request) throws -> WireObject {
+    private func prepare(_ request: Request, editorPublication: Bool) throws -> WireObject {
         try request.require(["source", "sha256", "lease", "documentId", "generation", "editSequence",
                              "runSequence", "slots", "bindings"],
                             optional: ["language", "backend", "artifactDigest", "compilerIdentity", "translationProfile",
@@ -397,7 +400,11 @@ final class Draft {
         }
         let fragment = try Fragment(request, wgsl: wgsl)
         stopValidator()
-        return try withRenderer(start: true) { child in
+        if let renderer = renderer, renderer.editorPublication != editorPublication {
+            reset()
+            throw WireError("stale_epoch", "Renderer route changed. Refresh the selected draft before restoring it")
+        }
+        return try withRenderer(start: true, editorPublication: editorPublication) { child in
             guard !isFenced(lease) else { throw WireError("stale_lease", "The draft lease was fenced") }
             if directHydra && (!child.supportsDraftWgsl || !child.supportsDraftHydraTslWgsl) {
                 throw WireError("hydra_tsl_unavailable", "The private renderer does not support direct Hydra TSL WGSL")
@@ -416,6 +423,9 @@ final class Draft {
             let baseline = try child.query("get_scene")
             if !wgsl && preference != "auto" && preference != "webgpu" && baseline["backend"] as? String == "webgpu" {
                 guard child.supportsDraftBackendHandoff else {
+                    if editorPublication {
+                        throw WireError("renderer_capabilities", "Install the matching signed vosc.app to switch the This Mac preview backend")
+                    }
                     throw WireError("backend_switch_required", "Close the WebGPU preview window on the Render Host, then Run GLSL or Hydra again")
                 }
                 preference = "opengl"
@@ -639,9 +649,12 @@ final class Draft {
         validator = nil
     }
 
-    private func validate(_ fragment: Fragment) throws -> WireObject {
+    private func validate(_ fragment: Fragment, editorPublication: Bool) throws -> WireObject {
         validationIdle?.cancel()
-        if validator?.process.isRunning != true { validator = try DraftRenderer(validation: true) }
+        if validator?.editorPublication != editorPublication || validator?.process.isRunning != true {
+            stopValidator()
+            validator = try DraftRenderer(validation: true, epoch: epoch, editorPublication: editorPublication)
+        }
         guard let child = validator else { throw WireError("renderer_startup", "No owned validator available") }
         defer {
             if validator != nil {
@@ -868,9 +881,10 @@ final class Draft {
         return snapshot(scene, receipt: receipt, feedback: feedback)
     }
 
-    private func withRenderer(start: Bool = false, _ operation: (DraftRenderer) throws -> WireObject) throws -> WireObject {
+    private func withRenderer(start: Bool = false, editorPublication: Bool = false,
+                              _ operation: (DraftRenderer) throws -> WireObject) throws -> WireObject {
         if start && renderer == nil {
-            let child = try DraftRenderer(validation: false, epoch: epoch)
+            let child = try DraftRenderer(validation: false, epoch: epoch, editorPublication: editorPublication)
             renderer = child
             fenceLock.withLock { fenceChild = child }
             child.process.terminationHandler = { [weak self, weak child] _ in
@@ -939,16 +953,20 @@ final class Draft {
         (scene["draft_activation"] as? WireObject)?["callback_uniform"] as? String == callbackUniform
     }
 
-    private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
+    private func stateFields(renderer: DraftRenderer?, needsRestore: Bool) -> WireObject {
         let directHydra = renderer.map { $0.supportsDraftWgsl && $0.supportsDraftHydraTslWgsl } ?? true
-        var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
-                                  "revision": revision, "uniforms": uniforms(scene), "inlinePreview": true, "livePreview": true,
-                                  "webgpuAuto": renderer?.supportsDraftWebgpuAuto ?? true,
-                                  "webgpuTranslation": renderer?.supportsDraftWebgpuTranslation ?? true,
-                                  "hydraSelfFeedback": renderer?.supportsDraftHydraSelfFeedback ?? true,
-                                  "hydraTslWgsl": directHydra,
-                                  "slots": slots.keys.sorted().compactMap { slots[$0] },
-                                  "needsRestore": needsRestore || scene["draft_device_lost"] as? Bool == true]
+        return ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch, "revision": revision,
+                "uniforms": [WireObject](), "slots": [WireObject](), "needsRestore": needsRestore,
+                "inlinePreview": true, "livePreview": true, "webgpuAuto": renderer?.supportsDraftWebgpuAuto ?? true,
+                "webgpuTranslation": renderer?.supportsDraftWebgpuTranslation ?? true,
+                "hydraSelfFeedback": renderer?.supportsDraftHydraSelfFeedback ?? true, "hydraTslWgsl": directHydra]
+    }
+
+    private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
+        var result = stateFields(renderer: renderer, needsRestore: needsRestore || scene["draft_device_lost"] as? Bool == true)
+        if renderer?.editorPublication == true { result["editorPublication"] = true }
+        result["uniforms"] = uniforms(scene)
+        result["slots"] = slots.keys.sorted().compactMap { slots[$0] }
         if let frame = wireInt(scene["frame"]) { result["frame"] = frame }
         if let backend = scene["backend"] as? String { result["backend"] = backend }
         if scene["backend"] as? String == "webgpu", scene["draft_controls"] is WireObject {

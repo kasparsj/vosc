@@ -5,6 +5,9 @@
 #ifdef VOSC_WEBGPU_M1
 #include "webgpu/Replay.hpp"
 #endif
+#if defined(TARGET_OSX)
+#include "macos/EditorSurface.hpp"
+#endif
 #if defined(TARGET_OSX) && !(defined(APPSTORE) && APPSTORE)
 #include "macos/ManagedData.hpp"
 #endif
@@ -34,12 +37,20 @@
 #endif
 
 namespace {
-constexpr auto usage = "Usage: vosc [--scene <path/to/scene.vosc.json>] [--size WIDTHxHEIGHT] [--fps FPS] [--scene-input name=value] [--draft-data-root <private-directory> [--draft-preview]]";
+constexpr auto usage = "Usage: vosc [--scene <path/to/scene.vosc.json>] [--size WIDTHxHEIGHT] [--fps FPS] [--scene-input name=value] "
+    "[--draft-data-root <private-directory> [--draft-preview]"
+#if defined(TARGET_OSX)
+    " [--draft-editor-target]"
+#endif
+    "]";
+constexpr std::pair<int, int> editorExtent{640, 480};
+constexpr int editorFrameRate = 30;
 
 struct StartupOptions {
     std::string scenePath;
     std::optional<std::filesystem::path> draftDataRoot;
     bool draftPreview = false;
+    bool editorTarget = false;
     scene::Inputs inputs;
     std::optional<std::pair<int, int>> size;
     std::optional<int> fps;
@@ -64,6 +75,13 @@ StartupOptions parseOptions(int argc, char** argv) {
             options.draftPreview = true;
             continue;
         }
+#if defined(TARGET_OSX)
+        if (flag == "--draft-editor-target") {
+            if (options.editorTarget) throw std::invalid_argument("duplicate option --draft-editor-target");
+            options.editorTarget = true;
+            continue;
+        }
+#endif
         if (flag != "--scene" && flag != "--size" && flag != "--fps" && flag != "--scene-input"
                 && flag != "--draft-data-root")
             throw std::invalid_argument("unknown option " + std::string(flag));
@@ -96,6 +114,9 @@ StartupOptions parseOptions(int argc, char** argv) {
         throw std::invalid_argument("--scene-input requires --scene");
     if (options.draftPreview && !options.draftDataRoot)
         throw std::invalid_argument("--draft-preview requires --draft-data-root");
+    if (options.editorTarget && (!options.draftDataRoot || !options.scenePath.empty() ||
+        options.size.value_or(editorExtent) != editorExtent || options.fps.value_or(editorFrameRate) != editorFrameRate))
+        throw std::invalid_argument("--draft-editor-target requires a private draft data root at 640x480 and 30 fps");
     return options;
 }
 
@@ -217,37 +238,50 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << std::endl;
         return EXIT_FAILURE;
     }
-    const auto [width, height] = options.size.value_or(
+    const auto [width, height] = options.editorTarget ? editorExtent : options.size.value_or(
         startupScene ? std::pair{startupScene->width, startupScene->height} : std::pair{1024, 768});
+    const int frameRate = options.fps.value_or(options.editorTarget ? editorFrameRate : 60);
 #ifdef VOSC_RECOVERY_TESTING
     CommandSystem::traceStartupBoundary("window");
 #endif
 
     std::optional<StartupDeadline> deadline;
     if (startupScene && startupScene->version == 2) deadline.emplace(*startupScene);
+    try {
+#if defined(TARGET_OSX)
+        if (options.editorTarget) {
+            vosc::macos::setupEditorSurface(width, height, frameRate);
+        } else
+#endif
+        {
 #ifdef USE_PROGRAMMABLE_RENDERER
-    ofGLWindowSettings settings;
-    settings.setGLVersion(GL_VERSION_MAJOR, GL_VERSION_MINOR);
+            ofGLWindowSettings settings;
+            settings.setGLVersion(GL_VERSION_MAJOR, GL_VERSION_MINOR);
 #ifdef GL_PROFILE
-    settings.setProfile(GL_PROFILE);
+            settings.setProfile(GL_PROFILE);
 #endif
-    settings.setSize(width, height);
+            settings.setSize(width, height);
 #ifdef VOSC_RECOVERY_TESTING
-    const char* testSamples = std::getenv("VOSC_TEST_WINDOW_SAMPLES");
-    if (testSamples && (std::string_view(testSamples) == "0" || std::string_view(testSamples) == "4")) {
-        ofGLFWWindowSettings testSettings(settings);
-        testSettings.numSamples = testSamples[0] - '0';
-        ofCreateWindow(testSettings);
-    } else
+            const char* testSamples = std::getenv("VOSC_TEST_WINDOW_SAMPLES");
+            if (testSamples && (std::string_view(testSamples) == "0" || std::string_view(testSamples) == "4")) {
+                ofGLFWWindowSettings testSettings(settings);
+                testSettings.numSamples = testSamples[0] - '0';
+                ofCreateWindow(testSettings);
+            } else
 #endif
-    ofCreateWindow(settings);
+            ofCreateWindow(settings);
 #else
-    ofSetupOpenGL(width, height, OF_WINDOW);
+            ofSetupOpenGL(width, height, OF_WINDOW);
 #endif
-    
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "vosc: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
+
     bool startupFailed = false;
-    const int status = ofRunApp(new ofApp(oscPort, options.draftPreview, std::move(startupScene), startupFailed,
-                                        options.fps.value_or(60), [&] {
+    const int status = ofRunApp(new ofApp(oscPort, options.draftPreview, options.editorTarget, std::move(startupScene),
+                                        startupFailed, frameRate, [&] {
         if (deadline) deadline->stop();
     }));
     if (startupFailed) return EXIT_FAILURE;

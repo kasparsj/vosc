@@ -118,6 +118,7 @@ function App() {
   const needsHostUpgrade = connected && !livePreview;
   const run = workspace?.run;
   const peer = workspace?.peer;
+  const thisMac = workspace?.reflected?.editorPublication === true;
   const peerMatches = !draft?.destination || (draft.destination.target === peer?.target &&
     draft.destination.fingerprint === peer?.fingerprint);
   const executionScope = connected && livePreview && peerMatches && draft
@@ -490,7 +491,7 @@ function App() {
       <button className="quiet destination" type="button" aria-haspopup="dialog"
         onClick={openHost}>
         <span aria-hidden="true" className={`status-dot ${connected ? "online" : ""}`} />
-        {workspace?.peer?.endpoint.host ?? "Render Host"}<Icon name="down" />
+        {thisMac ? "This Mac · Local" : peer?.endpoint.host ?? "Render Host"}<Icon name="down" />
       </button>
       <button className="primary run-command" type="button" disabled={!canRun}
         aria-keyshortcuts="Meta+Enter" onClick={() => void submitRun("manual")}>
@@ -606,7 +607,7 @@ function App() {
       aria-labelledby={compact ? "workspace-tab-Preview" : "preview-heading"} hidden={compact && tab !== "Preview"}>
       <div className="preview-scroll">
         <PreviewPanel image={preview.image} status={previewStatus}
-          host={(peer ?? draft?.destination)?.endpoint.host} text={previewText} />
+          host={thisMac ? "This Mac" : (peer ?? draft?.destination)?.endpoint.host} text={previewText} />
         {needsHostUpgrade && <div className="preview-actions">
           <p>Update the Render Host, then reconnect.</p>
           <button type="button" className="quiet" onClick={openHost}>Manage Render Host…</button>

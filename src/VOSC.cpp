@@ -316,7 +316,8 @@ RenderSystem& VOSC::renderSystem() { return activeScene->render; }
 const RenderSystem& VOSC::renderSystem() const { return activeScene->render; }
 CommandSystem& VOSC::commandSystem() { return activeScene->commands; }
 
-void VOSC::setup(std::optional<unsigned int> port, bool draftPreview, const scene::File* scene, CommandSystem::ScenePrograms& programs,
+void VOSC::setup(std::optional<unsigned int> port, bool draftPreview, bool editorTarget,
+                 const scene::File* scene, CommandSystem::ScenePrograms& programs,
                  CommandSystem::SceneResult result) {
 #if VOSC_OPERATOR_UI
     applicationCompositionStyle = ofGetStyle();
@@ -331,8 +332,8 @@ void VOSC::setup(std::optional<unsigned int> port, bool draftPreview, const scen
     if (port && !inputSystem.setup(*port)) {
         throw std::runtime_error("Could not bind OSC receiver to UDP port " + std::to_string(*port));
     }
-    if (draftPreview) engineControl.enableDraftPreview();
-    else if (!port && !scene) engineControl.enableDraftValidation();
+    if (draftPreview) engineControl.enableDraftPreview(editorTarget);
+    else if (!port && !scene) engineControl.enableDraftValidation(editorTarget);
     runtime().camera.setup();
     renderSystem().setup(INITIAL_LAYERS);
     commandSystem().setup();

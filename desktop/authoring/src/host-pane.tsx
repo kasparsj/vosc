@@ -17,6 +17,7 @@ export function HostPane({ discovery, refresh, workspace, onWorkspace, onUseSele
   const api = window.voscAuthoring;
   const [host, setHost] = useState("");
   const [port, setPort] = useState("");
+  const portInput = useRef<HTMLInputElement>(null);
   const [candidate, setCandidate] = useState<PeerCandidate | null>(null);
   const [fingerprint, setFingerprint] = useState("");
   const [name, setName] = useState("");
@@ -26,6 +27,7 @@ export function HostPane({ discovery, refresh, workspace, onWorkspace, onUseSele
   const [problem, setProblem] = useState("");
   const destination = workspace?.document?.destination;
   const peer = workspace?.peer;
+  const thisMac = workspace?.reflected?.editorPublication === true;
   const differentDestination = Boolean(peer && destination &&
     (peer.target !== destination.target || peer.fingerprint !== destination.fingerprint));
 
@@ -50,6 +52,14 @@ export function HostPane({ discovery, refresh, workspace, onWorkspace, onUseSele
     });
   }
 
+  function chooseThisMac() {
+    setHost("127.0.0.1");
+    setCandidate(null);
+    setPending(null);
+    setFingerprint("");
+    portInput.current?.focus();
+  }
+
   async function check() {
     const result = await api.checkPairing();
     if (result.workspace) {
@@ -71,7 +81,7 @@ export function HostPane({ discovery, refresh, workspace, onWorkspace, onUseSele
     <header className="section-heading"><h3>Connections</h3>
       <button onClick={refresh} type="button">Refresh discovery</button></header>
     {workspace?.peer && <div className="form-strip">
-      <div><strong>Connected</strong><p>{workspace.peer.endpoint.host}:{workspace.peer.endpoint.port}</p></div>
+      <div><strong>{thisMac ? "This Mac" : "Connected"}</strong><p>{workspace.peer.endpoint.host}:{workspace.peer.endpoint.port}</p></div>
       <button disabled={busy} onClick={() => void act(async () => onWorkspace(await api.disconnect()))}>Disconnect</button>
       {differentDestination && <div className="destination-choice">
         <p>The draft destination is {destination!.endpoint.host}.</p>
@@ -92,11 +102,14 @@ export function HostPane({ discovery, refresh, workspace, onWorkspace, onUseSele
       </div>)}
     </section>
     <section className="feature-section" aria-labelledby="manual-heading">
-      <h3 id="manual-heading">Enter host address</h3>
+      <header className="section-heading">
+        <h3 id="manual-heading">Enter host address</h3>
+        {api.platform === "darwin" && <button type="button" disabled={busy} onClick={chooseThisMac}>This Mac</button>}
+      </header>
       <form className="form-fields" onSubmit={inspect}>
         <div className="wide"><label htmlFor="host-address">Host name or IP address</label>
           <input id="host-address" value={host} onChange={event => setHost(event.target.value)} required /></div>
-        <div><label htmlFor="host-port">Port</label><input id="host-port" type="number" min={1} max={65535}
+        <div><label htmlFor="host-port">Port</label><input ref={portInput} id="host-port" type="number" min={1} max={65535}
           value={port} onChange={event => setPort(event.target.value)} required /></div>
         <button className="primary" disabled={busy}>Inspect host</button>
       </form>

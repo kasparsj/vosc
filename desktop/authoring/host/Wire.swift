@@ -88,6 +88,7 @@ final class WireSession {
     private var deadline: DispatchWorkItem?
     private var running = true
     private(set) var peer: String?
+    private(set) var editorPublication = false
 
     init(_ connection: NWConnection, queue: DispatchQueue, requiresClient: Bool,
          handled: @escaping (WireSession, Request) -> Void, closed: @escaping (UUID) -> Void) {
@@ -112,6 +113,7 @@ final class WireSession {
                     }
                     guard let leaf = leaf else { stop(); return }
                     peer = sha256Hex(SecCertificateCopyData(leaf) as Data)
+                    editorPublication = Self.isLoopback(connection.endpoint)
                 }
                 armDeadline()
                 receive()
@@ -123,6 +125,20 @@ final class WireSession {
         }
         armDeadline()
         connection.start(queue: queue)
+    }
+
+    private static func isLoopback(_ endpoint: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return false }
+        switch host {
+        case .ipv4(let address):
+            return address.rawValue.first == 127
+        case .ipv6(let address):
+            let bytes = address.rawValue
+            return (bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1) ||
+                (bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 255 && bytes[11] == 255 && bytes[12] == 127)
+        default:
+            return false
+        }
     }
 
     func stop() {

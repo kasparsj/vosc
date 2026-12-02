@@ -45,6 +45,8 @@ Install `controller/VOSC Editor.app` in Applications on the controller Mac. On t
 3. Enter a controller name and request pairing. Compare the entire controller fingerprint displayed on both machines. Approve the matching request in VOSC Render Host.
 4. To reconnect, select the paired host from the discovered list. For a manual address, inspect it and choose **Connect paired host**. A changed host certificate needs explicit pairing again.
 
+For a local Mac preview, choose **This Mac** in the Render Host dialog and enter the port shown by the companion on the same Mac. Pair using the fingerprints above. The signed renderer in the same folder draws into the Editor without opening an output window. Remote hosts keep their native output window.
+
 ## Import and preview
 
 Choose a local file, pasted GLSL, a GitHub file, a GitHub repository with a ref, or a supported Shadertoy URL. The import results retain source diagnostics, original and converted source, and known digests. Use **Validate and add selected** with a paired host connected. Open a converted source directly in the editor or open the editable copy from the library. A repeated import preserves edits in the library copy.

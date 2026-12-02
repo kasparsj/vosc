@@ -127,6 +127,25 @@ std::pair<int, int> nativeFramebufferSize() {
     return {width, height};
 }
 
+bool editorGlFramebufferReady() {
+    GLint framebuffer = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    return framebuffer != 0 && glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+bool completeEditorGlDraw() {
+    if (!editorGlFramebufferReady() || glGetError() != GL_NO_ERROR) return false;
+    const auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!fence) return false;
+    const auto status = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1'000'000'000);
+    glDeleteSync(fence);
+    return (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) && glGetError() == GL_NO_ERROR;
+}
+
+void clearEditorGlErrors() {
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {}
+}
+
 int uniformComponents(GLenum type) {
     switch (type) {
         case GL_FLOAT: return 1;
@@ -1108,7 +1127,7 @@ Json EngineControl::dispatch(const Json& request) {
         response["result"] = m1Status();
         return response;
     }
-    if (draftPreview && method == "draft_m1_switch") {
+    if (draftPreview && !draftEditorTarget && method == "draft_m1_switch") {
         keys(params, {"backend"}, {"source"});
         auto backend = text(params["backend"], 6, "backend");
         if (backend == "webgpu") {
@@ -1461,6 +1480,8 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     if (draftWebGpuLost)
         throw Invalid("draft_state_lost", "WebGPU presentation could not be confirmed. Start a fresh preview session");
 #endif
+    if (draftEditorGlLost)
+        throw Invalid("draft_state_lost", "OpenGL Editor output was lost. Start a fresh preview session");
     if (cursor(params["revision"], UINT64_MAX, "revision") != revision)
         throw Invalid("stale_revision", "The native draft configuration changed");
     if (render().getLayers().size() != 1 || !render().getLayers()[0])
@@ -1666,9 +1687,11 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     if (switchingToOpenGl) {
         if (draftWebGpuControlWrite || !draftWebGpuCommit.empty())
             throw Invalid("draft_busy", "A WebGPU mutation is awaiting presentation");
-        auto* window = nativeGlWindow();
-        if (!window || glfwWindowShouldClose(window))
-            throw Invalid("backend_switch_failed", "The OpenGL preview window is unavailable");
+        if (!draftEditorTarget) {
+            auto* window = nativeGlWindow();
+            if (!window || glfwWindowShouldClose(window))
+                throw Invalid("backend_switch_failed", "The OpenGL preview window is unavailable");
+        }
     }
 #else
     constexpr bool switchingToOpenGl = false;
@@ -1791,7 +1814,11 @@ bool EngineControl::prepareOpenGlDraft(const std::string& id, const Json& params
 }
 
 bool EngineControl::settleDraftDraw() {
-    if (draftDraw.id.empty()) return true;
+    if (draftEditorGlLost) return false;
+    if (draftDraw.id.empty()) {
+        if (draftEditorTarget && !editorGlFramebufferReady()) draftEditorGlLost = true;
+        return !draftEditorGlLost;
+    }
     auto& entry = receipts.at(draftDraw.id);
     const auto method = entry.request["method"].get<std::string>();
     const int layer = method == "publish_shader" ? entry.request["params"]["layer"].get<int>() : 0;
@@ -1824,7 +1851,7 @@ bool EngineControl::settleDraftDraw() {
         }
         return true;
     };
-    bool coherent = coherentDraw();
+    bool coherent = coherentDraw() && (!draftEditorTarget || completeEditorGlDraw());
 #ifdef VOSC_WEBGPU_M1
     if (draftDraw.handoffActivation.is_object()) {
 #ifdef VOSC_RECOVERY_TESTING
@@ -1857,11 +1884,16 @@ bool EngineControl::settleDraftDraw() {
             draftSampleSequence = draftDraw.previousSampleSequence;
             revision = draftDraw.previousRevision;
             renderedRevision = revision;
-            // GLFW has not swapped the back buffer yet. Replace the rejected draw without
-            // re-entering command processing, simulation updates, or receipt callbacks.
+            // Replace the rejected pixels before the back buffer or the Editor frame is published.
+            // The retained draw does not re-enter simulation updates or receipt callbacks.
+            if (draftEditorTarget) {
+                clearEditorGlErrors();
+                ofClear(0, 0, 0, 255);
+            }
             render().draw(runtime().camera);
             observeSelfFeedbackDraw();
-            coherent = coherentDraw();
+            coherent = coherentDraw() && (!draftEditorTarget || completeEditorGlDraw());
+            if (draftEditorTarget && !coherent) draftEditorGlLost = true;
             entry.response = failure(draftDraw.id, coherent ? "draft_rolled_back" : "draft_state_lost",
                 coherent ? "The previous draft was restored and composed" : "The previous draft could not be observed");
             entry.response["result"] = {{"scene", scene()}, {"restored_previous", coherent}};
@@ -1873,6 +1905,7 @@ bool EngineControl::settleDraftDraw() {
             entry.response["result"] = std::move(result);
         }
     } else if (!coherent) {
+        if (draftEditorTarget) draftEditorGlLost = true;
         entry.response = failure(draftDraw.id, "draft_state_lost", "The changed draft state could not be observed");
     } else {
         entry.response = reply(draftDraw.id, "rendered");
@@ -2417,6 +2450,10 @@ void EngineControl::update() {
         discardDraftCandidate();
     }
     server.update([this](const std::string& line) { return handle(line); }, ofGetElapsedTimef());
+    if (draftEditorGlLost) {
+        ofExit(EXIT_FAILURE);
+        return;
+    }
 #ifdef VOSC_WEBGPU_M1
     if (draftDraw.handoffDrawn) completeDraftOpenGlHandoff();
     pollDraftWebGpuPrepare();
@@ -2480,6 +2517,7 @@ Json EngineControl::capabilities() const {
                         {"recipe_images_bytes", 4194304}, {"recipe_bundle_bytes", 61440},
                         {"trial_ttl_ms_min", 1000}, {"trial_ttl_ms_max", 30000}}},
             {"revision_scope", "successful API controls; external_epoch counts legacy dispatch/input; animation and file-watch reloads are not versioned"}};
+    if (draftEditorTarget) result["features"]["draft_editor_target"] = true;
     if (draftPreview) {
         result["features"]["draft_webgpu_auto"] = true;
 #ifdef VOSC_WEBGPU_M1
@@ -2490,7 +2528,7 @@ Json EngineControl::capabilities() const {
         result["features"]["draft_webgpu_translation"] = !translationTools.directory.empty();
         result["features"]["draft_webgpu_hydra_self_feedback"] = !translationTools.directory.empty();
         result["operations"].push_back("draft_m1_status");
-        result["operations"].push_back("draft_m1_switch");
+        if (!draftEditorTarget) result["operations"].push_back("draft_m1_switch");
         if (m1Preview)
             result["draft_renderer"] = {{"backend", "webgpu"}, {"api", m1Preview->backend}, {"adapter", m1Preview->adapter}};
         else
@@ -2722,6 +2760,7 @@ Json EngineControl::scene() const {
         auto slots = Json::object();
         if (!wgsl) for (const auto& [name, input] : runtime().inputs.all()) slots[name] = input->get();
         result["draft_slots"] = std::move(slots);
+        if (draftEditorGlLost) result["draft_device_lost"] = true;
     }
 #ifdef VOSC_WEBGPU_M1
     if (wgsl) {
@@ -2860,7 +2899,7 @@ void reportLiveReadback(const std::string& directory, const char* event, const J
 } // namespace
 
 bool EngineControl::matchesDraftSnapshot(const DraftFrameFence& snapshot) const {
-    return draftActivation.is_object() && draftActivation.value("lease", std::string()) == snapshot.lease &&
+    return !draftEditorGlLost && draftActivation.is_object() && draftActivation.value("lease", std::string()) == snapshot.lease &&
         draftActivation.value("commit_id", std::string()) == snapshot.commit && renderedRevision == snapshot.revision &&
         revision == snapshot.revision && !fencedDraftLeases.count(snapshot.lease);
 }
@@ -2868,6 +2907,7 @@ bool EngineControl::matchesDraftSnapshot(const DraftFrameFence& snapshot) const 
 EngineControl::DraftFrameFence EngineControl::draftFrameFence(const Json& params) const {
     DraftFrameFence fence{text(params.at("lease"), 64, "lease"), text(params.at("commit_id"), 64, "commit_id"),
         cursor(params.at("revision"), UINT64_MAX, "revision")};
+    if (draftEditorGlLost) throw Invalid("frame_unavailable", "The OpenGL Editor output is no longer drawing");
     if (!matchesDraftSnapshot(fence))
         throw Invalid("stale_frame", "The requested accepted draft is no longer drawing");
 #ifdef VOSC_WEBGPU_M1
@@ -3750,9 +3790,13 @@ void EngineControl::pollDraftWebGpuPrepare() {
     };
     try {
         if (!context) {
-            auto* window = nativeGlWindow();
-            if (!window) throw std::runtime_error("OpenGL preview window is unavailable");
-            draftWebGpuStaging = std::make_unique<webgpu::M1Preview>(window);
+            if (draftEditorTarget) {
+                draftWebGpuStaging = std::make_unique<webgpu::M1Preview>(ofGetWidth(), ofGetHeight());
+            } else {
+                auto* window = nativeGlWindow();
+                if (!window) throw std::runtime_error("OpenGL preview window is unavailable");
+                draftWebGpuStaging = std::make_unique<webgpu::M1Preview>(window);
+            }
             context = draftWebGpuStaging.get();
         }
         if (context->deviceLost() || context->presentationIndeterminate() || draftWebGpuLost) {
@@ -3947,6 +3991,7 @@ Json EngineControl::webGpuTestTrace() const {
         switch (event) {
             case Event::render_complete: return "render_complete";
             case Event::surface_copy_complete: return "surface_copy_complete";
+            case Event::offscreen_complete: return "offscreen_complete";
             case Event::injected_early: return "injected_early";
             case Event::injected_late: return "injected_late";
             case Event::present_enter: return "present_enter";
@@ -4003,9 +4048,9 @@ void EngineControl::rejectDraftOpenGlHandoff(const char* code, const char* messa
 }
 
 void EngineControl::completeDraftOpenGlHandoff() {
-    // The hidden OpenGL window drew and swapped while the Dawn window stayed visible.
-    auto* window = nativeGlWindow();
-    if (!window || glfwWindowShouldClose(window)) {
+    // The incoming GL draw has completed. Only a visible target needs to show its back buffer.
+    auto* window = draftEditorTarget ? nullptr : nativeGlWindow();
+    if (!draftEditorTarget && (!window || glfwWindowShouldClose(window))) {
         rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window closed before handoff");
         return;
     }
@@ -4022,10 +4067,12 @@ void EngineControl::completeDraftOpenGlHandoff() {
         rejectDraftOpenGlHandoff("draft_rolled_back", "The previous WebGPU readback could not retire");
         return;
     }
-    glfwShowWindow(window);
-    if (glfwGetWindowAttrib(window, GLFW_VISIBLE) != GLFW_TRUE) {
-        rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window could not be shown");
-        return;
+    if (window) {
+        glfwShowWindow(window);
+        if (glfwGetWindowAttrib(window, GLFW_VISIBLE) != GLFW_TRUE) {
+            rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window could not be shown");
+            return;
+        }
     }
     m1Preview.reset();
     draftWebGpuControls = {};
@@ -4047,8 +4094,15 @@ void EngineControl::completeDraftOpenGlHandoff() {
 void EngineControl::drawM1Preview() {
     m1OpenGlFrame = frame;
     const bool rejectedControl = std::exchange(draftWebGpuRejectedControlFrame, 0) == frame;
-    if (settleDraftWebGpuDraw() || settleWebGpuControl() != WebGpuControlOutcome::idle || draftWebGpuLost) return;
+    if (settleDraftWebGpuDraw() || settleWebGpuControl() != WebGpuControlOutcome::idle) return;
     if (draftWebGpuActive()) {
+        if (draftEditorTarget && (draftWebGpuLost || m1Preview->presentationIndeterminate() ||
+                m1Preview->deviceLost() || m1Preview->shouldClose())) {
+            draftWebGpuLost = true;
+            ofExit(EXIT_FAILURE);
+            return;
+        }
+        if (draftWebGpuLost) return;
         if (m1Preview->presentationIndeterminate()) {
             draftWebGpuLost = true;
             return;
@@ -4071,6 +4125,7 @@ void EngineControl::drawM1Preview() {
         }
         return;
     }
+    if (draftWebGpuLost) return;
     if (!m1Switch.empty()) {
         auto& receipt = receipts.at(m1Switch);
         const auto& params = receipt.request.at("params");
@@ -4292,6 +4347,7 @@ void EngineControl::afterUpdate() {
 
 void EngineControl::beforeDraw() {
     if (!server.isRunning()) return;
+    if (draftEditorTarget) clearEditorGlErrors();
     if (trial && trial->feedbackBaseline) {
         evaluateTrial();
         if (trial && trial->phase == "rolling_back" && trial->updatedFrame != frame + 1) {

@@ -52,6 +52,7 @@ final class HostService {
     private var uncertainRequest: UnconfirmedDraw?
     private var leaseOwner: String?
     private var previewLease: String?
+    private var leaseEditorPublication: Bool?
     private let fenceQueue = DispatchQueue(label: "com.vosc.render-host.draft-fence")
     private var fencesInFlight = 0
     private var revokedPreviewLease: String?
@@ -81,6 +82,7 @@ final class HostService {
                 self.uncertainRequest = nil
                 self.leaseOwner = nil
                 self.previewLease = nil
+                self.leaseEditorPublication = nil
                 self.revokedPreviewLease = nil
                 if revocationPending, self.bootstrap?.port != nil, self.authenticated?.port != nil {
                     self.status = "Draft service is ready"
@@ -176,6 +178,7 @@ final class HostService {
                         case .success:
                             leaseOwner = nil
                             previewLease = nil
+                            leaseEditorPublication = nil
                             revokedPreviewLease = nil
                             if uncertainRequest?.owner == fingerprint { showUnconfirmedRevocation() }
                         case .failure:
@@ -288,7 +291,9 @@ final class HostService {
             guard request.target == target else {
                 throw WireError("wrong_target", "The selected service identity does not match this render host")
             }
-            let key = fingerprint + ":" + request.id
+            let editorPublication = session.editorPublication
+            let prefix = fingerprint + (editorPublication ? ":local:" : ":remote:")
+            let key = prefix + request.id
             if request.method == "frame.snapshot" || request.method == "frame.next" {
                 guard recordedReceipt(key) == nil, pendingRequests[key] == nil, uncertainRequest?.key != key else {
                     throw WireError("id_conflict", "Request ID has different content")
@@ -301,7 +306,7 @@ final class HostService {
                 guard let query = request.params["id"] as? String, query.utf8.count <= 64 else {
                     throw WireError("invalid_request", "A bounded request ID is required")
                 }
-                let reference = fingerprint + ":" + query
+                let reference = prefix + query
                 if let (_, response) = recordedReceipt(reference) {
                     session.respond(success(request, ["state": "completed", "response": response]))
                 } else if pendingRequests[reference] != nil || (uncertainRequest?.key == reference && busy) {
@@ -361,19 +366,24 @@ final class HostService {
             if uncertainRequest != nil, !isFence, mutations.contains(request.method) || isSample {
                 throw WireError("prior_draw_unconfirmed", "Verify the earlier native receipt before publishing or relaying samples")
             }
+            if request.method == "validate", let route = leaseEditorPublication, route != editorPublication {
+                throw WireError("lease_owned", "The current preview lease must be fenced before changing renderer routes")
+            }
             let lease = request.params["lease"] as? String
             let previousLease = previewLease
             if request.method == "run.prepare" {
                 guard let lease = lease, UUID(uuidString: lease) != nil else {
                     throw WireError("invalid_request", "A preview lease is required")
                 }
-                guard previewLease == nil || (leaseOwner == fingerprint && previewLease == lease) else {
+                guard previewLease == nil || (leaseOwner == fingerprint && previewLease == lease &&
+                                               leaseEditorPublication == editorPublication) else {
                     throw WireError("lease_owned", "The current preview lease must be fenced before switching drafts")
                 }
                 leaseOwner = fingerprint
                 previewLease = lease
+                leaseEditorPublication = editorPublication
             } else if explicitLease.contains(request.method) || request.method == "slot.configure" || request.method == "uniform.set" {
-                guard leaseOwner == fingerprint, previewLease != nil,
+                guard leaseOwner == fingerprint, previewLease != nil, leaseEditorPublication == editorPublication,
                       (!explicitLease.contains(request.method) || lease == previewLease) else {
                     throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
                 }
@@ -393,7 +403,7 @@ final class HostService {
                 let response: WireObject
                 let uncertain: Bool
                 do {
-                    let result = try isFence ? draft.fence(request) : draft.execute(request)
+                    let result = try isFence ? draft.fence(request) : draft.execute(request, editorPublication: editorPublication)
                     response = success(request, result)
                     uncertain = false
                 } catch {
@@ -420,6 +430,7 @@ final class HostService {
                         if revokedPreviewLease == lease { revokedPreviewLease = nil }
                         leaseOwner = nil
                         previewLease = nil
+                        leaseEditorPublication = nil
                     }
                     if uncertain, let draw = draw {
                         uncertainRequest = UnconfirmedDraw(key: key, id: request.id, owner: fingerprint,
@@ -440,7 +451,8 @@ final class HostService {
     private func sendFrame(_ session: WireSession, _ request: Request, fingerprint: String) throws {
         let ownsLease = {
             self.leaseOwner == fingerprint && self.previewLease != nil &&
-                self.previewLease == request.params["lease"] as? String && self.revokedPreviewLease == nil
+                self.previewLease == request.params["lease"] as? String && self.revokedPreviewLease == nil &&
+                self.leaseEditorPublication == session.editorPublication
         }
         guard ownsLease() else {
             throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
