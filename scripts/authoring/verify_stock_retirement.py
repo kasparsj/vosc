@@ -203,13 +203,24 @@ def exercise_cues(name, companion, renderer, client, moved, output, scratch, scl
         require(len(fades) == 2, "expected two packaged crossfade cues")
         previous = first
         for index, cue in enumerate(fades, start=1):
-            send(f"performance-fade-{index}", attach + cue, wait=10.4)
-            # A full fade outlasts the engine's idle control connection.
+            label = f"performance-fade-{index}"
+            send(label, attach + cue)
             with closing(renderer.client()) as observation:
+                # Sample the transition and bracket the capture with scene reads.
+                def overlapping(state):
+                    return all(0.25 <= state["layers"][layer]["alpha"] <= 0.75
+                               for layer in (index - 1, index))
+
+                before = settle(observation, overlapping, f"{label}: no mid-fade overlap", timeout=7)
+                frame(observation, output, records, f"{label}-overlap")
+                after = read_state(observation)
+                require(before["frame"] < after["frame"] and overlapping(after),
+                        f"{label}: capture did not occur during the overlap")
+                records[f"fade_{index}_overlap"] = {"before": before, "after": after}
                 state = settle(observation, lambda s: s["layers"][index]["alpha"] >= 0.99
                                and s["layers"][index - 1]["alpha"] <= 0.01,
-                               f"Performance cue {index} did not complete the crossfade")
-                current = frame(observation, output, records, f"performance-fade-{index}")
+                               f"{label}: crossfade did not complete", timeout=12)
+                current = frame(observation, output, records, label)
             records[f"fade_{index}_state"] = state
             pixel_delta(records, f"fade_{index}_pixels", previous, current, minimum=16 if index == 1 else 400)
             previous = current
