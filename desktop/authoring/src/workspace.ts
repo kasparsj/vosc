@@ -18,10 +18,13 @@ import { SampleRelay } from "./osc-samples";
 
 const TYPE_ARITY = new Map([["float", 1], ["vec2", 2], ["vec3", 3], ["vec4", 4]]);
 const CALLBACK_INTERVAL_MS = 100;
+const RESTORE_BEFORE_RUN = "Restore the last accepted artifact before running here again.";
 const PREVIEW_RECORD_BYTES = 240 * 1024;
 const PREVIEW_CREDIT_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const REMOTE_FRAME_STALL_MS = 1200;
+const STALL_PROBE_GAP_MS = 250;
 const PREVIEW_LOST_CODES = new Set([
-  "host_unreachable", "host_closed", "network_permission", "certificate_changed", "unpaired",
+  "frame_deadline", "host_unreachable", "host_closed", "network_permission", "certificate_changed", "unpaired",
   "stale_epoch", "stale_lease", "restore_required", "renderer_missing", "renderer_unavailable",
   "frame_unavailable", "draft_state_lost",
 ]);
@@ -172,6 +175,7 @@ type PreviewAuthority = {
   backend: DraftBackend;
   firstFrame: number;
   lastAdmittedFrame: number;
+  stall?: { started: number; lastMiss: number };
 };
 type PendingPreviewCredit = {
   authority: PreviewAuthority;
@@ -204,6 +208,10 @@ type ReceiptStatus = {
 
 function samePeer(left: Peer | null, right: Peer | null) {
   return left !== null && right !== null && left.target === right.target && left.fingerprint === right.fingerprint;
+}
+
+function localPreviewEndpoint(peer: Peer) {
+  return /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/i.test(peer.endpoint.host);
 }
 
 function hostKey(peer: Peer) { return `${peer.target}:${peer.fingerprint}`; }
@@ -521,8 +529,7 @@ export class Workspace {
       lastObservation: this.lastObservation, document: this.documentView(), documentGeneration: this.documentGeneration, peer: this.host.peer, reflected: this.state, project, previewReady: this.previewMatches(),
       drawnReceipt: this.previewMatches() ? this.acknowledged?.receipt ?? null : null,
       previewTicket: this.previewAuthority && this.previewAuthorityMatches(this.previewAuthority) ? this.previewAuthority.ticket : null,
-      previewAgeLimitMs: this.host.peer && /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/i
-        .test(this.host.peer.endpoint.host) ? 500 : 1000,
+      previewAgeLimitMs: this.host.peer && localPreviewEndpoint(this.host.peer) ? 500 : 1000,
       previewRestoreRequired: this.previewRestoreRequired,
       samplePort: this.samples.port, notice: this.notice,
       callback: callbackValue === undefined ? null : { value: callbackValue,
@@ -557,20 +564,36 @@ export class Workspace {
     const revision = state.revision;
     const pending: PendingPreviewCredit = { authority, credit, revision };
     this.previewCredit = pending;
+    const issuedAt = performance.now();
     try {
       const observation: { bytes?: number } = {};
       const raw = await authority.lease.host.rpc("frame.next", { lease, commitID, credit }, { epoch, revision }, undefined, observation);
       if (!this.previewAuthorityMatches(authority, revision)) return { status: "skipped", reason: "stale_authority" };
       const frame = this.checkedPreviewFrame(pending, raw, observation.bytes);
       if (frame.frame <= authority.lastAdmittedFrame) return { status: "skipped", reason: "non_monotonic_draw" };
+      authority.stall = undefined;
       pending.candidate = { frame: frame.frame, expiresAt: performance.now() + 1500 };
       return { status: "frame", frame, receivedBytes: observation.bytes ?? Buffer.byteLength(JSON.stringify(frame)) };
     } catch (error) {
       const reason = error instanceof HostError ? error.code : "frame_error";
-      if (PREVIEW_LOST_CODES.has(reason) && this.previewAuthority === authority &&
-          authority.lease.host.isSelected() && this.lease === authority.lease) {
-        this.markPreviewLost();
-        return { status: "restore", reason };
+      if (this.previewAuthority === authority && authority.lease.host.isSelected() && this.lease === authority.lease) {
+        let lost = PREVIEW_LOST_CODES.has(reason);
+        if (!localPreviewEndpoint(authority.lease.host.peer) && this.previewAuthorityMatches(authority, revision)) {
+          if (reason === "renderer_timeout" || reason === "renderer_transport") {
+            // An individual readback can miss its deadline. Require a sustained native stall.
+            const now = performance.now();
+            const prior = authority.stall;
+            const started = prior && issuedAt - prior.lastMiss <= STALL_PROBE_GAP_MS ? prior.started : issuedAt;
+            authority.stall = { started, lastMiss: now };
+            lost ||= now - started >= REMOTE_FRAME_STALL_MS;
+          } else if (reason !== "busy") {
+            authority.stall = undefined;
+          }
+        }
+        if (lost) {
+          this.markPreviewLost();
+          return { status: "restore", reason };
+        }
       }
       return { status: "skipped", reason };
     } finally {
@@ -636,7 +659,7 @@ export class Workspace {
     const ack = this.acknowledged;
     const accepted = this.document?.accepted;
     const backend = accepted?.rendering?.backend ?? (accepted?.language === "wgsl" ? "webgpu" : "opengl");
-    return Boolean(peer && this.project && this.state && !this.state.needsRestore && ack &&
+    return Boolean(peer && this.project && this.state && !this.state.needsRestore && !this.previewRestoreRequired && ack &&
       this.project.destination.target === peer.target && this.project.destination.fingerprint === peer.fingerprint &&
       this.state.target === peer.target &&
       (backend === "webgpu" ? this.state.backend === "webgpu" : this.state.backend !== "webgpu") &&
@@ -748,7 +771,7 @@ export class Workspace {
       const lease = this.lease;
       if (lease?.version && next.epoch !== lease.version.epoch) {
         const canRun = this.canRunAfterRestart(next, lease);
-        this.requireRestoreAfterRestart();
+        this.requireRestoreAfterRestart(canRun);
         if (canRun) this.offerRunAfterRestart();
       }
       if (this.project && !this.previewMatches()) {
@@ -1048,8 +1071,16 @@ export class Workspace {
       attempt.peer.endpoint.port === this.host.peer?.endpoint.port;
   }
 
+  private mustRestoreBeforeRun(peer: Peer | null) {
+    return (this.previewRestoreRequired || this.runView.phase === "restore_required") &&
+      this.project !== null && samePeer(peer, this.project.destination);
+  }
+
   private requirePreAdmission(attempt: Attempt) {
     this.requireCurrent(attempt);
+    if (!attempt.restoring && this.mustRestoreBeforeRun(attempt.peer)) {
+      throw new HostError("restore_required", RESTORE_BEFORE_RUN);
+    }
     if (this.cancelledBeforeCommit(attempt)) {
       throw new HostError("run_cancelled", "Run cancelled. Previous preview retained.");
     }
@@ -1095,10 +1126,7 @@ export class Workspace {
   run(mode: unknown = "manual") {
     if (mode !== "manual" && mode !== "automatic") throw new HostError("invalid_request", "Choose a Run mode.");
     if (mode === "automatic" && (this.document?.language !== "glsl" || !this.runView.manualReady || this.runView.paused)) return Promise.resolve(this.view());
-    if ((this.previewRestoreRequired || this.runView.phase === "restore_required") &&
-        this.project && samePeer(this.host.peer, this.project.destination)) {
-      throw new HostError("restore_required", "Restore the last accepted artifact before running here again.");
-    }
+    if (this.mustRestoreBeforeRun(this.host.peer)) throw new HostError("restore_required", RESTORE_BEFORE_RUN);
     const attempt = this.captureRun(mode);
     if (attempt.language === "hydra-js") this.cancelEvaluation();
     return this.submit(attempt);
@@ -1235,6 +1263,7 @@ export class Workspace {
         this.acknowledged = null;
         this.samples.stop();
         if (!this.canRunAfterRestart(state, lease)) {
+          this.markPreviewLost();
           throw new HostError("stale_epoch", "The renderer restarted. Restore the accepted artifact first.");
         }
         this.stopCallback();
@@ -1293,8 +1322,8 @@ export class Workspace {
           (attempt.language === "hydra-js" && !attempt.restoring && !this.freshHydraRun(attempt))) {
         await lease.host.rpc("run.cancel", { lease: lease.id, token: id }, candidate);
         if (this.cancelledBeforeCommit(attempt, candidate)) return;
-        this.requirePreAdmission(attempt);
       }
+      this.requirePreAdmission(attempt);
       if (candidate.conflicts.length) {
         if (attempt.restoring) {
           await lease.host.rpc("run.cancel", { lease: lease.id, token: id }, candidate);
@@ -1405,7 +1434,7 @@ export class Workspace {
   }
 
   private async commit(attempt: Attempt, lease: Lease, prepared: Prepared) {
-    this.requireCurrent(attempt);
+    this.requirePreAdmission(attempt);
     const commit = { attempt, lease, prepared, id: randomUUID(), terminal: false };
     this.activeCommit = commit;
     this.setPhase(attempt, "committing", "Waiting for the candidate’s first native draw.");
@@ -1469,6 +1498,14 @@ export class Workspace {
       throw new HostError("missing_drawn_receipt", "A matching native first-frame receipt was not received.");
     }
     if (!this.current(attempt)) { commit.terminal = true; return; }
+    if (!attempt.restoring && this.mustRestoreBeforeRun(attempt.peer)) {
+      // The write reached the renderer before preview loss. Settle its receipt without reopening preview authority.
+      commit.lease.version = this.receive(state, true);
+      this.unknownCommit = null;
+      commit.terminal = true;
+      this.failAttempt(attempt, new HostError("restore_required", RESTORE_BEFORE_RUN));
+      return;
+    }
     const bindings = decodeBindings(prepared.bindings, attempt.controls.slots);
     const project = parseProject({ format: "vosc.authoring.draft", version: 1, title: attempt.title,
       destination: attempt.peer, source: attempt.source, slots: state.slots, bindings });
@@ -1555,7 +1592,8 @@ export class Workspace {
   private canRunAfterRestart(state: ReflectedDraft, lease: Lease) {
     const accepted = this.document?.accepted;
     const peer = lease.host.peer;
-    return !this.unknownCommit && !this.pendingReply && state.needsRestore && !state.lease && !!accepted &&
+    return localPreviewEndpoint(peer) && state.editorPublication !== true && !this.unknownCommit && !this.pendingReply &&
+      state.needsRestore && !state.lease && !!accepted &&
       (accepted.rendering?.backend === "webgpu" || accepted.language === "wgsl") &&
       samePeer(this.host.peer, peer) && samePeer(accepted.project.destination, peer) &&
       !!lease.version && this.changedEpoch(state, { target: peer.target, epoch: lease.version.epoch });
@@ -1567,7 +1605,8 @@ export class Workspace {
     this.notice = message;
   }
 
-  private requireRestoreAfterRestart() {
+  private requireRestoreAfterRestart(allowRun = false) {
+    if (!allowRun) this.markPreviewLost();
     this.lease = null;
     this.dropRun();
     this.runView = { ...EMPTY_RUN, phase: "restore_required", paused: true,
