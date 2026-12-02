@@ -44,7 +44,10 @@ final class DraftRenderer {
     private let logPath: URL
     private let log: FileHandle
 
-    init(validation: Bool) throws {
+    init(validation: Bool, epoch: String? = nil) throws {
+        guard validation || epoch != nil else {
+            throw WireError("renderer_startup", "Private preview requires a renderer epoch")
+        }
         let bundle = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("vosc.app")
         let binary = bundle.appendingPathComponent("Contents/MacOS/vosc")
         let stock = bundle.appendingPathComponent("Contents/Resources/data", isDirectory: true)
@@ -82,6 +85,7 @@ final class DraftRenderer {
         process.currentDirectoryURL = root
         let inherited = ProcessInfo.processInfo.environment
         var env = inherited.filter { !$0.key.hasPrefix("VOSC_") }
+        if !validation { env["VOSC_DRAFT_RENDERER_EPOCH"] = epoch }
         if !validation, let testTime = inherited["VOSC_DRAFT_WEBGPU_TEST_TIME"] {
             env["VOSC_DRAFT_WEBGPU_TEST_TIME"] = testTime
             env["VOSC_DRAFT_WEBGPU_TEST_HOLD"] = inherited["VOSC_DRAFT_WEBGPU_TEST_HOLD"]
@@ -112,8 +116,8 @@ final class DraftRenderer {
             }
             if !validation {
                 guard ["draft_prepare", "draft_commit", "draft_cancel", "draft_fence", "draft_sample", "draft_callback",
-                       "draft_configure_slot", "draft_bind_uniform"].allSatisfy(operations.contains) else {
-                    throw WireError("renderer_capabilities", "Install the matching VOSC renderer to run draft transactions")
+                       "draft_configure_slot", "draft_bind_uniform", "draft_snapshot"].allSatisfy(operations.contains) else {
+                    throw WireError("renderer_capabilities", "Install the matching VOSC renderer to run drafts with inline preview")
                 }
             }
             let features = capabilities["features"] as? WireObject

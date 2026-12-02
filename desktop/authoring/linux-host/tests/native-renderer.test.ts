@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { Draft } from "../draft";
 import { NativeRenderer } from "../native-renderer";
 
+const rendererEpoch = "d5ee0aaa-5a50-4fdc-9dc9-e5d15fed7044";
 const fixture = `
 const fs = require("node:fs");
 const net = require("node:net");
@@ -14,7 +15,7 @@ const receipts = new Map();
 const calls = [];
 const operations = ["configure_layers", "publish_shader", "get_scene", "get_request",
   "draft_prepare", "draft_commit", "draft_cancel", "draft_fence",
-  "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform"];
+  "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform", "draft_snapshot"];
 const preview = process.argv.includes("--draft-preview");
 const socket = process.env.VOSC_CONTROL_SOCKET;
 if (process.env.DISPLAY === "ignore-sigterm") process.on("SIGTERM", () => {});
@@ -32,6 +33,7 @@ const server = net.createServer(connection => {
     switch (method) {
       case "get_capabilities":
         reply({ result: { version: 1, transport: "unix-ndjson", operations:
+          process.env.DISPLAY === "missing-snapshot" ? operations.filter(operation => operation !== "draft_snapshot") :
           process.env.DISPLAY === "missing-callback" ? operations.filter(operation => operation !== "draft_callback") : operations,
           ...(translatorOnly ? { features: { draft_wgsl: true, draft_webgpu_auto: true,
             draft_webgpu_translation: true, draft_webgpu_hydra_self_feedback: true } } : {}) } });
@@ -77,7 +79,8 @@ const server = net.createServer(connection => {
           osc: process.env.VOSC_OSC_PORT ?? null, preload: process.env.LD_PRELOAD ?? null,
           library: process.env.LD_LIBRARY_PATH, shaderTools: process.env.VOSC_DRAFT_SHADER_TOOLS,
           testTime: process.env.VOSC_DRAFT_WEBGPU_TEST_TIME ?? null,
-          testHold: process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD ?? null, calls,
+          testHold: process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD ?? null,
+          epoch: process.env.VOSC_DRAFT_RENDERER_EPOCH ?? null, calls,
         } });
         break;
       case "wrong-id":
@@ -165,10 +168,12 @@ test("private native startup, exact receipt recovery and owned cleanup", async (
   process.env.VOSC_DRAFT_WEBGPU_TEST_TIME = "0.25";
   const priorTestHold = process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
   process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD = "1";
+  const priorEpoch = process.env.VOSC_DRAFT_RENDERER_EPOCH;
+  process.env.VOSC_DRAFT_RENDERER_EPOCH = "untrusted";
   let renderer: NativeRenderer | undefined;
   let runtime: string | undefined;
   try {
-    renderer = await NativeRenderer.start({ installDirectory, validation: false });
+    renderer = await NativeRenderer.start({ installDirectory, validation: false, rendererEpoch });
     const state = await renderer.query("describe");
     runtime = String(state.root);
     assert.equal((await stat(runtime)).mode & 0o777, 0o700);
@@ -184,6 +189,7 @@ test("private native startup, exact receipt recovery and owned cleanup", async (
     assert.equal(state.shaderTools, join(installDirectory, "renderer", "webgpu-tools"));
     assert.equal(state.testTime, "0.25");
     assert.equal(state.testHold, "1");
+    assert.equal(state.epoch, rendererEpoch);
     const receipt = await renderer.mutate("draft_commit", {}, "exact");
     assert.equal(receipt.id, "exact");
     assert.equal(receipt.status, "rendered");
@@ -206,6 +212,8 @@ test("private native startup, exact receipt recovery and owned cleanup", async (
     else process.env.VOSC_DRAFT_WEBGPU_TEST_TIME = priorTestTime;
     if (priorTestHold === undefined) delete process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD;
     else process.env.VOSC_DRAFT_WEBGPU_TEST_HOLD = priorTestHold;
+    if (priorEpoch === undefined) delete process.env.VOSC_DRAFT_RENDERER_EPOCH;
+    else process.env.VOSC_DRAFT_RENDERER_EPOCH = priorEpoch;
     await renderer?.stop();
     await rm(installDirectory, { recursive: true, force: true });
   }
@@ -220,6 +228,7 @@ test("validator mode, response budget, exact correlation and child exit notifica
     renderer = await NativeRenderer.start({ installDirectory, validation: true, onExit: notified });
     const state = await renderer.query("describe");
     assert.equal(state.preview, false);
+    assert.equal(state.epoch, null);
     assert.ok(Array.isArray(state.args) && state.args.includes("160x120"));
     await assert.rejects(renderer.query("wrong-id"), { code: "renderer_protocol" });
     await assert.rejects(renderer.query("native-error"), error => {
@@ -244,9 +253,11 @@ test("startup rejects incompatible capabilities and a confirmed cleanup permits 
   process.env.DISPLAY = "missing-callback";
   let renderer: NativeRenderer | undefined;
   try {
-    await assert.rejects(NativeRenderer.start({ installDirectory, validation: false }), { code: "renderer_capabilities" });
+    await assert.rejects(NativeRenderer.start({ installDirectory, validation: false, rendererEpoch }), { code: "renderer_capabilities" });
+    process.env.DISPLAY = "missing-snapshot";
+    await assert.rejects(NativeRenderer.start({ installDirectory, validation: false, rendererEpoch }), { code: "renderer_capabilities" });
     process.env.DISPLAY = ":retry";
-    renderer = await NativeRenderer.start({ installDirectory, validation: false });
+    renderer = await NativeRenderer.start({ installDirectory, validation: false, rendererEpoch });
     assert.equal((await renderer.query("describe")).preview, true);
   } finally {
     if (priorDisplay === undefined) delete process.env.DISPLAY;

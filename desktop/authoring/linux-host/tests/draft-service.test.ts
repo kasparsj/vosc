@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DraftService } from "../draft-service";
-import { WireError, type WireRequest } from "../transport";
+import { previewFrameLimit, WireError, type WireRequest } from "../transport";
 
 type DraftState = ConstructorParameters<typeof DraftService>[1];
 type Row = Record<string, unknown>;
@@ -15,6 +15,14 @@ function wire(method: string, id: string, params: Row = {}): WireRequest {
   return { method, id, params, target, version: 1, epoch: "first-epoch", revision: 3 };
 }
 
+function still(dataBase64 = "AAAA") {
+  return {
+    frame: { target, epoch: "first-epoch", lease, commitID: "commit", revision: 3, backend: "opengl",
+      frame: 17, width: 1, height: 1, format: "png", dataBase64 },
+    isCurrent: () => true,
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (cause: unknown) => void;
@@ -26,6 +34,7 @@ function fixture(overrides: Partial<DraftState> = {}) {
   const calls: WireRequest[] = [];
   const draft: DraftState = {
     async execute(request) { return { id: request.id }; },
+    async captureFrame() { throw new WireError("stale_frame", "No recorded frame"); },
     async fence(request) { return { lease: request.params.lease }; },
     async revoke() {},
     async recoverMutation() { return undefined; },
@@ -157,4 +166,70 @@ test("a fence can run while a normal operation is pending and reset drops its st
   assert.deepEqual(await ask("commit"), { state: "unknown" });
   assert.deepEqual(await ask("fence"), { state: "unknown" });
   await service.dispatch(wire("run.prepare", "new", { lease: replacement }), other);
+});
+
+test("snapshot requires the exact owned lease, has one slot, and keeps a concurrent mutation usable", async () => {
+  const capture = deferred<ReturnType<typeof still>>();
+  const control = deferred<Row>();
+  const reflecting = deferred<Row>();
+  const sampling = deferred<Row>();
+  const snapshot = wire("frame.snapshot", "snapshot", { lease, commitID: "commit" });
+  let captures = 0;
+  const { service, calls, ask } = fixture({
+    async captureFrame() { captures++; return capture.promise; },
+    async execute(request) {
+      if (request.method === "uniform.set") return control.promise;
+      if (request.method === "reflect") return reflecting.promise;
+      if (request.method === "sample") return sampling.promise;
+      return {};
+    },
+  });
+  await assert.rejects(service.dispatch(snapshot, peer), { code: "stale_lease" });
+  assert.equal(captures, 0);
+  assert.deepEqual(calls, []);
+  await service.dispatch(wire("run.prepare", "prepare", { lease }), peer);
+  await assert.rejects(service.dispatch(snapshot, other), { code: "stale_lease" });
+  await assert.rejects(service.dispatch({ ...snapshot, params: { lease: replacement } }, peer), { code: "stale_lease" });
+  const capturing = service.dispatch(snapshot, peer);
+  await assert.rejects(service.dispatch({ ...snapshot, id: "another" }, peer), { code: "busy" });
+  assert.equal((await ask("snapshot")).state, "unknown");
+  assert.equal(captures, 1);
+  const setting = service.dispatch(wire("uniform.set", "set"), peer);
+  assert.equal(calls.at(-1)?.method, "uniform.set");
+  capture.resolve(still());
+  await assert.rejects(capturing, { code: "stale_frame" });
+  control.resolve({ gain: 0.5 });
+  assert.deepEqual(await setting, { gain: 0.5 });
+  const reflectingDraft = service.dispatch(wire("reflect", "reflect"), peer);
+  assert.deepEqual(await service.dispatch(snapshot, peer), still().frame, "Reflection does not own the draw");
+  reflecting.resolve({ revision: 3 });
+  assert.deepEqual(await reflectingDraft, { revision: 3 });
+  const samplingDraft = service.dispatch(wire("sample", "sample", { lease }), peer);
+  assert.deepEqual(await service.dispatch(snapshot, peer), still().frame, "Same-revision samples can overlap capture");
+  sampling.resolve({ revision: 3 });
+  assert.deepEqual(await samplingDraft, { revision: 3 });
+});
+
+test("snapshot checks the full serialized frame ceiling, revocation, and native identity at delivery", async () => {
+  const request = wire("frame.snapshot", "snapshot_" + "x".repeat(55), { lease, commitID: "commit" });
+  const overhead = Buffer.byteLength(JSON.stringify({ id: request.id, ok: true, result: still("").frame })) + 1;
+  const largest = "A".repeat(previewFrameLimit - overhead);
+  let reply = Promise.resolve(still(largest));
+  const { service, ask } = fixture({ async captureFrame() { return reply; } });
+  await service.dispatch(wire("run.prepare", "prepare", { lease }), peer);
+  const frame = await service.dispatch(request, peer);
+  assert.equal(Buffer.byteLength(JSON.stringify({ id: request.id, ok: true, result: frame })) + 1, previewFrameLimit);
+  reply = Promise.resolve(still(largest + "A"));
+  await assert.rejects(service.dispatch(request, peer), { code: "frame_omitted" });
+  assert.equal((await ask(request.id)).state, "unknown");
+
+  reply = Promise.resolve({ ...still(), isCurrent: () => false });
+  await assert.rejects(service.dispatch(request, peer), { code: "stale_frame" });
+  const pending = deferred<ReturnType<typeof still>>();
+  reply = pending.promise;
+  const capturing = service.dispatch(request, peer);
+  await service.revoke(peer);
+  pending.resolve(still());
+  await assert.rejects(capturing, { code: "stale_frame" });
+  await assert.rejects(service.dispatch(request, peer), { code: "stale_lease" });
 });

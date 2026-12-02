@@ -220,6 +220,17 @@ private:
     std::string queuedDraftCommit;
     std::set<std::string> fencedDraftLeases;
     ofJson draftActivation;
+    struct DraftSnapshot {
+        std::string lease, commit;
+        uint64_t revision;
+        double expiresAt;
+        ofJson result;
+    };
+    std::string draftRendererEpoch;
+    std::optional<DraftSnapshot> draftSnapshot;
+    bool matchesDraftSnapshot(const DraftSnapshot& snapshot) const;
+    ofJson requestDraftSnapshot(const ofJson& params);
+    void captureDraftSnapshot(bool coherent, uint64_t draw, bool webGpu);
     uint64_t draftSampleSequence = 0;
     std::optional<Receipt> draftCommitReceipt;
     std::optional<Receipt> draftControlReceipt;

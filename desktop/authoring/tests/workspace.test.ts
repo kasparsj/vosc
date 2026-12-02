@@ -18,13 +18,14 @@ import { evaluateHydraPatch, patchErrorLocation } from "../src/hydra-patch";
 import { Workspace } from "../src/workspace";
 import { HostClient, reportedError } from "../src/host-client";
 import { Importer } from "../src/importer";
-import { CALLBACK_UNIFORM, type AcceptedRendering, type DraftBackend, type DraftProject, type DraftSource, type DraftUniform, type Peer, type ReflectedDraft } from "../src/contracts";
+import { CALLBACK_UNIFORM, type AcceptedRendering, type DraftBackend, type DraftProject, type DraftSource, type DraftUniform, type Peer, type PreviewSnapshot, type ReflectedDraft } from "../src/contracts";
 
 const SOURCE_BYTES = Buffer.from("#version 330\nuniform vec3 tone;\nout vec4 color;\nvoid main() { color = vec4(tone, 1); }");
 const SOURCE: DraftSource = { name: "tone.frag", origin: "Test source", digest: hash(SOURCE_BYTES),
   base64: SOURCE_BYTES.toString("base64") };
 const PEER: Peer = { target: "acd631f3-2b03-4d5e-b129-29cadff3ed18", fingerprint: "0".repeat(64),
   endpoint: { host: "127.0.0.1", port: 37209 } };
+const PREVIEW_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0uAAAAAASUVORK5CYII=";
 
 function oscString(value: string) {
   const buffer = Buffer.alloc((value.length + 4) & ~3);
@@ -94,7 +95,7 @@ test("generated and saved titles satisfy native single-line rules without changi
 
 class FixtureHost {
   peer: Peer | null = PEER;
-  state: ReflectedDraft = { target: PEER.target, epoch: "epoch-a", revision: 0, needsRestore: true,
+  state: ReflectedDraft = { target: PEER.target, epoch: "epoch-a", revision: 0, needsRestore: true, inlinePreview: true,
     uniforms: [], slots: [] };
   validatedUniforms: DraftUniform[] = [{ name: "tone", values: [0, 0.25, 0.75], writable: true, owner: "layer", type: "vec3" }];
   onReflect?: (snapshot: ReflectedDraft) => Promise<ReflectedDraft>;
@@ -120,6 +121,7 @@ class FixtureHost {
   commitReply: "valid" | "lost" | "wrong" = "valid";
   receiptAvailable = true;
   onCommit?: () => Promise<void>;
+  onSnapshot?: (image: PreviewSnapshot) => Promise<PreviewSnapshot>;
   onSample?: () => Promise<void>;
   onCallback?: (drawn: ReflectedDraft) => Promise<ReflectedDraft>;
   afterCommit?: () => Promise<void>;
@@ -137,7 +139,7 @@ class FixtureHost {
       }
       return this.rpc(...args);
     };
-    return { peer, rpc: (...args: Parameters<FixtureHost["rpc"]>) => {
+    return { peer, isSelected: () => this.peer === peer, rpc: (...args: Parameters<FixtureHost["rpc"]>) => {
       assert.equal(this.peer?.target, peer.target, "writes must remain on the selected target");
       assert.equal(this.peer?.fingerprint, peer.fingerprint, "writes must stay on the selected certificate");
       assert.equal(this.peer?.endpoint.port, peer.endpoint.port, "writes must stay on the selected port");
@@ -164,6 +166,14 @@ class FixtureHost {
     }
     assert.equal(expected?.epoch, this.state.epoch);
     assert.equal(expected?.revision, this.state.revision);
+    if (method === "frame.snapshot") {
+      assert.equal(params.lease, this.state.lease);
+      assert.equal(params.commitID, this.state.commitID);
+      const { target, epoch, revision, commitID, lease, backend, frame } = this.state;
+      const image: PreviewSnapshot = { target, epoch, revision, commitID: commitID!, lease: lease!,
+        backend: backend ?? "opengl", frame: frame! + 1, width: 1, height: 1, format: "png", dataBase64: PREVIEW_PNG };
+      return this.onSnapshot ? this.onSnapshot(image) : image;
+    }
     if (method === "sample") {
       this.sampleCount += 1;
       this.samples.push({ lease: String(params.lease), sequence: Number(params.sequence), revision: expected!.revision });
@@ -301,12 +311,93 @@ class FixtureHost {
     const peer = await this.onConnect?.();
     if (!peer) throw new Error("Configure test host connection");
     this.peer = peer;
-    this.state = { target: peer.target, epoch: "epoch-b", revision: 0, uniforms: [], slots: [], needsRestore: true };
+    this.state = { target: peer.target, epoch: "epoch-b", revision: 0, uniforms: [], slots: [],
+      needsRestore: true, inlinePreview: true };
     return peer;
   }
 
   disconnect() { this.peer = null; }
 }
+
+test("the Editor admits one snapshot from the exact accepted draw authority", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  assert.equal((await workspace.openSource(SOURCE)).previewTicket, null);
+  const accepted = await workspace.run();
+  const ticket = accepted.previewTicket!;
+  assert.ok(ticket);
+  assert.equal(await workspace.requestPreviewSnapshot("unknown"), null);
+  const image = await workspace.requestPreviewSnapshot(ticket);
+  assert.equal(image?.commitID, accepted.drawnReceipt?.id);
+  assert.equal(image?.revision, accepted.reflected?.revision);
+  assert.equal(image?.backend, "opengl");
+  assert.equal(workspace.admitPreviewSnapshot(ticket, image!.frame + 1), false);
+  assert.equal(workspace.admitPreviewSnapshot(ticket, image!.frame), true);
+  assert.equal(workspace.admitPreviewSnapshot(ticket, image!.frame), false);
+  assert.equal(await workspace.requestPreviewSnapshot(ticket), null);
+  assert.equal(host.requested.filter(item => item.method === "frame.snapshot").length, 1);
+});
+
+test("a snapshot with the wrong identity, draw, or PNG dimensions cannot be admitted", async () => {
+  for (const change of [{ epoch: "old" }, { lease: "another" }, { commitID: "different" },
+    { revision: 0 }, { backend: "webgpu" }, { frame: 0 }, { width: 2 },
+    { dataBase64: "invalid" }, { dataBase64: "a".repeat(240 * 1024) }] as const) {
+    const host = new FixtureHost();
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const ticket = (await workspace.run()).previewTicket!;
+    host.onSnapshot = async image => ({ ...image, ...change });
+    await assert.rejects(workspace.requestPreviewSnapshot(ticket), { code: "preview_protocol" });
+    assert.equal(workspace.admitPreviewSnapshot(ticket, host.state.frame! + 1), false);
+    assert.equal(workspace.view().previewReady, true);
+  }
+});
+
+test("a delayed snapshot is rejected across draft, host, reconnect, renderer epoch, and activation changes", async () => {
+  for (const change of ["document", "host", "reconnect", "epoch", "activation"] as const) {
+    const host = new FixtureHost();
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const ticket = (await workspace.run()).previewTicket!;
+    const release = Promise.withResolvers<void>();
+    host.onSnapshot = async image => { await release.promise; return image; };
+    const captured = workspace.requestPreviewSnapshot(ticket);
+    switch (change) {
+    case "document": await workspace.openSource(SOURCE); break;
+    case "host": host.peer = { ...PEER, fingerprint: "1".repeat(64) }; break;
+    case "reconnect":
+      host.onConnect = async () => ({ ...PEER });
+      await workspace.connectRemembered(PEER.fingerprint);
+      break;
+    case "epoch":
+      host.state = { ...host.state, epoch: "epoch-b", needsRestore: true };
+      await workspace.reflect();
+      break;
+    case "activation": await workspace.run(); break;
+    }
+    release.resolve();
+    assert.equal(await captured, null, change);
+    assert.equal(workspace.admitPreviewSnapshot(ticket, 3), false, change);
+  }
+});
+
+test("an older host refuses Run and Restore before acquiring a lease and keeps drafts editable", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  delete host.state.inlinePreview;
+  await workspace.reflect();
+  const priorMutations = host.mutations;
+  assert.throws(() => workspace.run(), { code: "host_upgrade_required" });
+  assert.throws(() => workspace.restore(), { code: "host_upgrade_required" });
+  const text = "// edited on an older host\n" + SOURCE_BYTES.toString();
+  const edited = setSource(workspace, text);
+  assert.equal(edited.source.text, text);
+  assert.equal(edited.acceptedArtifact?.id, accepted.document?.acceptedArtifact?.id);
+  assert.equal(host.mutations, priorMutations);
+  assert.equal(workspace.view().previewTicket, null);
+});
 
 async function waitForCallback(condition: () => boolean) {
   for (let elapsed = 0; !condition() && elapsed < 3_000; elapsed += 10) await delay(10);
@@ -1484,7 +1575,8 @@ test("opening GLSL from a failed Hydra Run preserves the emitting patch identity
   const calls = candidateCalls(host).length;
   const preview = structuredClone(host.state);
   const cancelled = await workspace.openGeneratedDraft(displayed.selection, async () => false);
-  assert.deepEqual(cancelled, before);
+  assert.ok(cancelled.viewSequence > before.viewSequence);
+  assert.deepEqual(cancelled, { ...before, viewSequence: cancelled.viewSequence });
   const lateWorking = working + "// Edited during the prompt\n";
   await assert.rejects(workspace.openGeneratedDraft(displayed.selection, async () => {
     setSource(workspace, lateWorking);
@@ -2129,7 +2221,7 @@ for (const [detection, language] of [["reflect", "glsl"], ["manual Run", "hydra-
     assert.deepEqual(blocked.drawnReceipt, initial.drawnReceipt);
     const accepted = blocked.document?.acceptedArtifact;
 
-    host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true,
+    host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true, inlinePreview: true,
       uniforms: [], slots: [], webgpuAuto: true };
     host.autoBackend = "opengl";
     host.compileError = new HostError("shader_failed", "The OpenGL candidate failed to compile.");
@@ -2176,7 +2268,7 @@ test("An accepted legacy OpenGL draft still requires Restore after a renderer re
   await workspace.openSource(SOURCE);
   const initial = await workspace.run();
   setSource(workspace, "// working edit\n" + SOURCE_BYTES.toString());
-  host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true, uniforms: [], slots: [] };
+  host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true, inlinePreview: true, uniforms: [], slots: [] };
 
   assert.equal((await workspace.reflect()).run.phase, "restore_required");
   assert.throws(() => workspace.run(), { code: "restore_required" });

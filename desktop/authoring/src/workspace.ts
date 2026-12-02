@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { BINDING_LIMIT, CALLBACK_UNIFORM, HYDRA_FEEDBACK_PROFILE, HYDRA_TSL_WGSL_PROFILE, SLOT_LIMIT, SOURCE_LIMIT, isCallbackValue, isDraftDigest, type AcceptedRendering, type Binding, type ComponentBinding, type ControlSignature, type DocumentEdit, type DocumentView,
   type DraftBackend, type DraftControls, type DraftDocument, type DraftLanguage, type HydraProvenance, type DraftProject, type DraftSource, type DraftUniform, type DrawReceipt,
   type GeneratedSource, type GeneratedSourceSelection,
-  type MappingConflict, type Peer, type PendingMapping, type ReflectedDraft, type RunIdentity, type RunMode,
+  type MappingConflict, type Peer, type PendingMapping, type PreviewSnapshot, type ReflectedDraft, type RunIdentity, type RunMode,
   type RunProblem, type RunView, type Slot, type TranslationIdentity, type WorkspaceView } from "./contracts";
 import { editorText, MAX_PROJECT_BYTES, parseBinding, parseDocument, parseProject, source as checkedSource, sourceWithText, titleFor, validUniformName, writeReplay, writeWebGpuReplay } from "./draft-project";
 import { reportedError, type HostClient, type HostSession } from "./host-client";
@@ -17,6 +17,8 @@ import { SampleRelay } from "./osc-samples";
 
 const TYPE_ARITY = new Map([["float", 1], ["vec2", 2], ["vec3", 3], ["vec4", 4]]);
 const CALLBACK_INTERVAL_MS = 100;
+const PREVIEW_RECORD_BYTES = 240 * 1024;
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const evaluateSyntheticCallback = (elapsed: number) => 0.5 + 0.25 * Math.sin(elapsed * Math.PI / 1000);
 
 function callbackReadback(state: ReflectedDraft) {
@@ -153,6 +155,17 @@ type Prepared = RunIdentity & Version & {
   backend?: DraftBackend;
 } & Partial<TranslationIdentity>;
 type Commit = { attempt: Attempt; lease: Lease; prepared: Prepared; id: string; terminal: boolean };
+type PreviewAuthority = Version & {
+  ticket: string;
+  documentGeneration: number;
+  lease: Lease;
+  target: string;
+  commitID: string;
+  backend: DraftBackend;
+  firstFrame: number;
+  requested: boolean;
+  decodedCandidate: number | null;
+};
 type ControlWrite = {
   id: string;
   lease: Lease;
@@ -249,6 +262,7 @@ function describeConflict(issue: unknown): MappingConflict {
 export class Workspace {
   private document: DraftDocument | null = null;
   private documentGeneration = 0;
+  private viewSequence = 0;
   private editSequence = 0;
   private originalSource: DraftSource | null = null;
   private savedSource: DraftSource | null = null;
@@ -259,6 +273,7 @@ export class Workspace {
   private saving = false;
   private state: ReflectedDraft | null = null;
   private acknowledged: { epoch: string; revision: number; receipt: DrawReceipt } | null = null;
+  private previewAuthority: PreviewAuthority | null = null;
   private busy = false;
   private generation = 0;
   private observation: Promise<void> | null = null;
@@ -481,13 +496,64 @@ export class Workspace {
     };
     const callbackValue = this.document?.accepted?.callbackValue;
     return {
-      run: this.runView, generatedDraftReady: this.generatedDraftReady,
+      viewSequence: ++this.viewSequence, run: this.runView, generatedDraftReady: this.generatedDraftReady,
       lastObservation: this.lastObservation, document: this.documentView(), documentGeneration: this.documentGeneration, peer: this.host.peer, reflected: this.state, project, previewReady: this.previewMatches(),
       drawnReceipt: this.previewMatches() ? this.acknowledged?.receipt ?? null : null,
+      previewTicket: this.previewAuthority && this.snapshotMatches(this.previewAuthority) ? this.previewAuthority.ticket : null,
       samplePort: this.samples.port, notice: this.notice,
       callback: callbackValue === undefined ? null : { value: callbackValue,
         active: Boolean(this.callbackTimer && this.previewMatches()), error: this.callbackError },
     };
+  }
+
+  private snapshotMatches(authority: PreviewAuthority) {
+    const state = this.state;
+    return this.previewAuthority === authority && this.documentGeneration === authority.documentGeneration &&
+      this.lease === authority.lease && authority.lease.host.isSelected() &&
+      state?.target === authority.target && state.inlinePreview === true &&
+      state.epoch === authority.epoch && state.revision === authority.revision &&
+      state.commitID === authority.commitID && (state.backend ?? "opengl") === authority.backend &&
+      this.previewMatches();
+  }
+
+  async requestPreviewSnapshot(ticket: unknown): Promise<PreviewSnapshot | null> {
+    const authority = this.previewAuthority;
+    if (!authority || authority.ticket !== ticket || authority.requested || !this.snapshotMatches(authority)) return null;
+    authority.requested = true;
+    const lease = authority.lease.id;
+    const { epoch, revision, commitID, backend, target } = authority;
+    const raw = await authority.lease.host.rpc("frame.snapshot", { lease, commitID }, { epoch, revision });
+    if (!this.snapshotMatches(authority)) return null;
+    const image = raw as PreviewSnapshot | null;
+    if (!image || image.target !== target || image.epoch !== epoch || image.revision !== revision ||
+        image.lease !== lease || image.commitID !== commitID || image.backend !== backend ||
+        !Number.isSafeInteger(image.frame) || image.frame < authority.firstFrame ||
+        !Number.isSafeInteger(image.width) || image.width < 1 || image.width > 240 ||
+        !Number.isSafeInteger(image.height) || image.height < 1 || image.height > 180 ||
+        image.format !== "png" || typeof image.dataBase64 !== "string" ||
+        image.dataBase64.length > PREVIEW_RECORD_BYTES ||
+        Buffer.byteLength(JSON.stringify(image)) > PREVIEW_RECORD_BYTES) {
+      throw new HostError("preview_protocol", "The Render Host returned an invalid preview frame.");
+    }
+    const bytes = Buffer.from(image.dataBase64, "base64");
+    if (bytes.length < 33 || bytes.toString("base64") !== image.dataBase64 ||
+        !bytes.subarray(0, 8).equals(PNG_SIGNATURE) || bytes.readUInt32BE(8) !== 13 ||
+        bytes.toString("ascii", 12, 16) !== "IHDR" ||
+        bytes.readUInt32BE(16) !== image.width || bytes.readUInt32BE(20) !== image.height) {
+      throw new HostError("preview_protocol", "The Render Host returned invalid PNG data.");
+    }
+    authority.decodedCandidate = image.frame;
+    return { target, epoch, revision, lease, commitID, backend, frame: image.frame,
+      width: image.width, height: image.height, format: "png", dataBase64: image.dataBase64 };
+  }
+
+  admitPreviewSnapshot(ticket: unknown, draw: unknown): boolean {
+    const authority = this.previewAuthority;
+    if (!authority || authority.ticket !== ticket || authority.decodedCandidate === null ||
+        authority.decodedCandidate !== draw || !this.snapshotMatches(authority)) return false;
+    // Admission consumes the only candidate for this activation, including duplicate draw numbers.
+    authority.decodedCandidate = null;
+    return true;
   }
 
   private previewMatches() {
@@ -527,6 +593,7 @@ export class Workspace {
   private async linked() {
     this.state = null;
     this.acknowledged = null;
+    this.previewAuthority = null;
     this.pendingReply = null;
     this.samples.stop();
     this.notice = null;
@@ -617,6 +684,7 @@ export class Workspace {
       if (this.callbackTimer) this.pauseCallback("The render host could not be reached. Restore the preview to restart the callback.");
       this.acknowledged = null;
       this.state = null;
+      this.previewAuthority = null;
       this.samples.stop();
       throw error;
     }
@@ -789,6 +857,7 @@ export class Workspace {
     const lease = this.lease;
     this.lease = null;
     this.acknowledged = null;
+    this.previewAuthority = null;
     this.samples.stop();
     this.runView = EMPTY_RUN;
     const flight = this.flight;
@@ -921,6 +990,12 @@ export class Workspace {
         !!this.queue && this.queue.identity.runSequence > attempt.identity.runSequence);
   }
 
+  private requireInlinePreview(state: ReflectedDraft) {
+    if (state.inlinePreview !== true) {
+      throw new HostError("host_upgrade_required", "Update the Render Host to a version that supports inline preview, then reconnect.");
+    }
+  }
+
   private captureRun(mode: RunMode, restoring = false): Attempt {
     const document = this.document;
     const peer = this.host.peer;
@@ -928,6 +1003,7 @@ export class Workspace {
     if (document.destination && !samePeer(document.destination, peer)) {
       throw new HostError("wrong_host", "Choose Use this host before running on a new destination.");
     }
+    if (this.state) this.requireInlinePreview(this.state);
     const artifact = restoring ? document.accepted : null;
     if (restoring && (!artifact || !samePeer(artifact.project.destination, peer))) {
       throw new HostError("wrong_host", "Connect to the accepted draft’s paired host before restoring.");
@@ -1053,6 +1129,7 @@ export class Workspace {
         if (capabilities?.target !== attempt.peer.target || typeof capabilities.epoch !== "string") {
           throw new HostError("state_mismatch", "Could not confirm the Render Host before Hydra evaluation.");
         }
+        this.requireInlinePreview(capabilities);
         const legacy = requiresLegacyHydra(capabilities);
         compiledFor = { target: capabilities.target, epoch: capabilities.epoch, legacy };
         compilation = await this.evaluateHydraAttempt(attempt, legacy);
@@ -1073,6 +1150,7 @@ export class Workspace {
       const raw = await lease.host.rpc("reflect", {});
       this.requirePreAdmission(attempt);
       const state = this.receive(raw);
+      this.requireInlinePreview(state);
       if (compiledFor && (compiledFor.target !== state.target || compiledFor.epoch !== state.epoch ||
           compiledFor.legacy !== requiresLegacyHydra(state))) {
         throw new HostError("state_mismatch", "The Render Host changed during Hydra evaluation. Run again.");
@@ -1347,6 +1425,11 @@ export class Workspace {
     this.unknownCommit = null;
     this.adopt(observed, project, pending, attempt.restoring ? this.document?.controls : undefined,
       { language: usesWgsl(attempt) ? "wgsl" : attempt.language, hydra: attempt.hydra, rendering, translatedWgsl });
+    this.previewAuthority = {
+      ticket: randomUUID(), documentGeneration: this.documentGeneration, lease: commit.lease,
+      target: state.target, epoch: state.epoch, revision: state.revision, commitID: id,
+      backend: webgpu ? "webgpu" : "opengl", firstFrame: receipt.frame, requested: false, decodedCandidate: null,
+    };
     this.startCallback(observed);
     commit.terminal = true;
     if (attempt.mode === "manual" && !attempt.restoring && attempt.language === "glsl") this.runView = { ...this.runView, manualReady: true };

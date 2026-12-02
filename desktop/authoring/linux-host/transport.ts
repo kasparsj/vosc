@@ -8,6 +8,7 @@ import { fingerprint, identityPath, loadApproved, loadIdentity, saveApproved, ty
 
 const VERSION = 1;
 const FRAME_LIMIT = 256 * 1024;
+export const previewFrameLimit = 240 * 1024;
 const SESSION_TIMEOUT = 15_000;
 const PAIR_TIMEOUT = 90_000;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -285,9 +286,12 @@ export async function startTransport(options: TransportOptions): Promise<Transpo
         const admission = authenticated.get(socket);
         if (!admission) return socket.destroy();
         const { validFrom, validTo } = admission;
-        void serve(socket, request => {
+        const approvedNow = () => {
           const now = Date.now();
-          if (!approved.has(peer) || !(now >= validFrom && now < validTo)) {
+          return approved.has(peer) && now >= validFrom && now < validTo;
+        };
+        void serve(socket, async request => {
+          if (!approvedNow()) {
             socket.destroy();
             return;
           }
@@ -297,7 +301,11 @@ export async function startTransport(options: TransportOptions): Promise<Transpo
           if (["hello", "pair.start", "pair.status"].includes(request.method)) {
             throw new WireError("unsupported_method", "This draft operation is unavailable");
           }
-          if (options.dispatch) return options.dispatch(request, peer);
+          if (options.dispatch) {
+            const result = await options.dispatch(request, peer);
+            if (request.method === "frame.snapshot" && !approvedNow()) socket.destroy();
+            return result;
+          }
           if (request.method === "health" || request.method === "reflect") {
             requireFields(request, []);
             return { role: "draft", version: VERSION, target, epoch, revision: 0, uniforms: [], slots: [], needsRestore: true };

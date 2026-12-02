@@ -154,18 +154,24 @@ export function DraftPane({ workspace, onWorkspace, onControl }: {
     {!draft && <p className="empty">Controls appear when a validated source is previewed.</p>}
     {draft && !ready && <div className="form-strip">
       <p>{workspace?.notice ?? "Restore this draft to its paired host."}</p>
-      <button className="primary" disabled={busy || workspace?.peer?.target !== draft.destination.target || workspace?.peer?.fingerprint !== draft.destination.fingerprint}
+      <button className="primary" disabled={busy || reflected?.inlinePreview !== true || workspace?.peer?.target !== draft.destination.target ||
+        workspace?.peer?.fingerprint !== draft.destination.fingerprint}
         onClick={() => onControl(() => api.restoreDraft())}>Restore preview</button>
     </div>}
-    {ready && reflected && <details className="native-receipt"><summary>Draw details</summary><dl className="receipt">
-      <div><dt>Target</dt><dd>{reflected.target}</dd></div>
-      <div><dt>Epoch</dt><dd>{reflected.epoch}</dd></div>
-      <div><dt>Revision</dt><dd>{reflected.revision}</dd></div>
-      <div><dt>Frame</dt><dd>{receiptFrame ?? reflected.frame ?? reflected.receipt?.frame ?? "Unavailable"}</dd></div>
-      <div><dt>Drawn receipt</dt><dd>{workspace?.drawnReceipt?.id ?? "Unavailable"}</dd></div>
-    </dl></details>}
-    {draft && controlsAvailable && <section className="feature-section" aria-labelledby="slots-heading">
-      <h3 id="slots-heading">OSC slots</h3>
+    {draft && controlsAvailable && <section className="feature-section" aria-label="Shader controls">
+      {callback && <div>
+        <p><code>{CALLBACK_UNIFORM}</code> · {callback.active ? "Editor callback" : "Last confirmed"} · {callback.value.toFixed(4)}</p>
+        {callback.error && <p className="error" role="status">{callback.error}</p>}
+      </div>}
+      {controls.length === 0 && <p className="muted">{ready ? "This shader has no writable controls." : "No saved shader controls."}</p>}
+      {controls.map(item => <ComponentControl key={`${workspace?.documentGeneration}-${item.name}-${item.component}`}
+        name={item.name} component={item.component} value={item.value} binding={item.binding}
+        slots={draft.slots} disabled={busy || !ready}
+        apply={binding => void act(async () => onWorkspace(await api.bindComponent(item.name, item.component, binding)))} />)}
+      {!!managedUniforms.length && <p className="muted">Read-only: {managedUniforms.map(value => value.name).join(", ")}</p>}
+    </section>}
+    {draft && controlsAvailable && <details className="feature-section">
+      <summary>OSC slots</summary>
       <form className="form-fields" onSubmit={event => {
         event.preventDefault();
         void act(async () => { onWorkspace(await api.configureSlot(slotName)); setSlotName(""); });
@@ -184,20 +190,14 @@ export function DraftPane({ workspace, onWorkspace, onControl }: {
         </> : <button disabled={busy || !draft.slots.length}
           onClick={() => void act(async () => onWorkspace(await api.startSamples()))}>Enable OSC input</button>}
       </div>}
-    </section>}
-    {draft && controlsAvailable && <section className="feature-section" aria-labelledby="uniforms-heading">
-      <h3 id="uniforms-heading">Shader controls</h3>
-      {callback && <div>
-        <p><code>{CALLBACK_UNIFORM}</code> · {callback.active ? "Editor callback" : "Last confirmed"} · {callback.value.toFixed(4)}</p>
-        {callback.error && <p className="error" role="status">{callback.error}</p>}
-      </div>}
-      {controls.length === 0 && <p className="muted">{ready ? "This shader has no writable controls." : "No saved shader controls."}</p>}
-      {controls.map(item => <ComponentControl key={`${workspace?.documentGeneration}-${item.name}-${item.component}`}
-        name={item.name} component={item.component} value={item.value} binding={item.binding}
-        slots={draft.slots} disabled={busy || !ready}
-        apply={binding => void act(async () => onWorkspace(await api.bindComponent(item.name, item.component, binding)))} />)}
-      {!!managedUniforms.length && <p className="muted">Read-only: {managedUniforms.map(value => value.name).join(", ")}</p>}
-    </section>}
+    </details>}
+    {ready && reflected && <details className="native-receipt"><summary>Draw details</summary><dl className="receipt">
+      <div><dt>Target</dt><dd>{reflected.target}</dd></div>
+      <div><dt>Epoch</dt><dd>{reflected.epoch}</dd></div>
+      <div><dt>Revision</dt><dd>{reflected.revision}</dd></div>
+      <div><dt>Frame</dt><dd>{receiptFrame ?? reflected.frame ?? reflected.receipt?.frame ?? "Unavailable"}</dd></div>
+      <div><dt>Drawn receipt</dt><dd>{workspace?.drawnReceipt?.id ?? "Unavailable"}</dd></div>
+    </dl></details>}
     {workspace && !!pending.length && <section className="feature-section" aria-labelledby="mapping-heading">
       <h3 id="mapping-heading">Retained mappings</h3>
       {pending.map(item => <RetainedMapping key={item.name} mapping={item} workspace={workspace} onControl={onControl} />)}

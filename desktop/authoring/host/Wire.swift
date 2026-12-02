@@ -6,6 +6,7 @@ import Security
 typealias WireObject = [String: Any]
 let wireVersion = 1
 let wireLimit = 256 * 1024
+let previewFrameLimit = 240 * 1024
 
 struct WireError: Error {
     let code: String
@@ -183,7 +184,13 @@ final class WireSession {
                   ]) {
             bounded = error
         } else { stop(); return }
-        connection.send(content: bounded + Data([0x0a]), completion: .contentProcessed { [weak self] error in
+        respond(encoded: bounded)
+    }
+
+    func respond(encoded: Data, complete: (() -> Void)? = nil) {
+        guard running else { complete?(); return }
+        connection.send(content: encoded + Data([0x0a]), completion: .contentProcessed { [weak self] error in
+            complete?()
             guard let self = self else { return }
             if error != nil { stop() } else { armDeadline(); receive() }
         })

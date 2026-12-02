@@ -114,7 +114,7 @@ Swift host transaction code.
 
 ```bash
 xcrun swiftc -o "$host/MacOS/verify-webgpu-m2a" \
-  desktop/authoring/host/{Wire,HostIdentity,DraftRenderer,Draft}.swift \
+  desktop/authoring/host/{Wire,HostIdentity,DraftRenderer,DraftFrameSource,Draft}.swift \
   desktop/authoring/tests/webgpu-m2a/main.swift
 "$host/MacOS/verify-webgpu-m2a" \
   "$PWD/desktop/authoring/tests/fixtures/webgpu" "$scratch/m2a-metal.json"

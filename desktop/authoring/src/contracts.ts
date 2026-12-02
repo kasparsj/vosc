@@ -109,6 +109,7 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   revision: number;
   frame?: number;
   backend?: DraftBackend;
+  inlinePreview?: boolean;
   webgpuAuto?: boolean;
   webgpuTranslation?: boolean;
   hydraSelfFeedback?: boolean;
@@ -124,6 +125,20 @@ export interface ReflectedDraft extends Partial<RunIdentity>, Partial<Translatio
   uniforms: DraftUniform[];
   slots: Slot[];
   needsRestore: boolean;
+}
+
+export interface PreviewSnapshot {
+  target: string;
+  epoch: string;
+  lease: string;
+  commitID: string;
+  revision: number;
+  backend: DraftBackend;
+  frame: number;
+  width: number;
+  height: number;
+  format: "png";
+  dataBase64: string;
 }
 
 export type Binding =
@@ -274,6 +289,7 @@ export type FileCommand = "new" | "newHydra" | "newWgsl" | "open" | "save" | "sa
 export interface LibraryItem { id: string; path: string; origin: string; example?: true }
 
 export interface WorkspaceView {
+  viewSequence: number;
   run: RunView;
   generatedDraftReady: boolean;
   lastObservation: { revision: number; time: number } | null;
@@ -283,6 +299,7 @@ export interface WorkspaceView {
   reflected: ReflectedDraft | null;
   project: Omit<DraftProject, "source"> & { source: Omit<DraftSource, "base64"> } | null;
   previewReady: boolean;
+  previewTicket: string | null;
   drawnReceipt: DrawReceipt | null;
   samplePort: number | null;
   callback: { value: number; active: boolean; error: string | null } | null;
@@ -302,6 +319,8 @@ export interface AuthoringAPI {
   openLibrary(libraryId: string, generation: number): Promise<WorkspaceView>;
   previewLibrary(libraryId: string, generation: number): Promise<WorkspaceView>;
   reflect(): Promise<WorkspaceView>;
+  requestPreviewSnapshot(ticket: string): Promise<PreviewSnapshot | null>;
+  admitPreviewSnapshot(ticket: string, draw: number): Promise<boolean>;
   runDraft(mode?: RunMode): Promise<WorkspaceView>;
   approveRun(token: string): Promise<WorkspaceView>;
   cancelRun(token?: string, automaticOnly?: boolean): Promise<WorkspaceView>;

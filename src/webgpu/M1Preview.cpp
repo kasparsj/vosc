@@ -24,6 +24,12 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#ifdef VOSC_RECOVERY_TESTING
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#endif
 
 #ifdef __APPLE__
 void* voscM1MetalLayer(void* cocoaWindow);
@@ -1451,9 +1457,22 @@ const M1Preview::PublicationTrace& M1Preview::publicationTrace() const { return 
 std::vector<uint8_t> M1Preview::readbackFixedFrame() const {
     const auto& gpu = *state;
     const auto fixedTime = gpu.activeComposition ? gpu.activeComposition->fixedTime : gpu.activeBindings.fixedTime;
-    if (!fixedTime || !gpu.image || gpu.indeterminate ||
-        uint64_t(width) * height > 1024 * 1024)
+    if (!fixedTime)
         throw std::runtime_error("A bounded fixed-time WebGPU frame is required");
+    return readbackFrame(frameTimeout, false);
+}
+#endif
+
+std::vector<uint8_t> M1Preview::readbackAcceptedFrame() const {
+    return readbackFrame(std::chrono::milliseconds(400), true);
+}
+
+std::vector<uint8_t> M1Preview::readbackFrame(std::chrono::milliseconds timeout,
+                                            [[maybe_unused]] bool allowTestGate) const {
+    const auto& gpu = *state;
+    if (!gpu.image || gpu.indeterminate || gpu.deviceLost() || !width || !height ||
+        uint64_t(width) * height > 1024 * 1024)
+        throw std::runtime_error("A bounded accepted WebGPU frame is required");
     const uint32_t rowBytes = width * 4;
     const uint32_t stride = (rowBytes + bytesPerRow - 1) & ~(bytesPerRow - 1);
     wgpu::BufferDescriptor bufferDescriptor;
@@ -1473,7 +1492,32 @@ std::vector<uint8_t> M1Preview::readbackFixedFrame() const {
     auto mapped = std::make_shared<bool>(false);
     auto map = buffer.MapAsync(wgpu::MapMode::Read, 0, bufferDescriptor.size, waitOnly,
         [mapped](wgpu::MapAsyncStatus status, wgpu::StringView) { *mapped = status == wgpu::MapAsyncStatus::Success; });
-    wait(gpu.instance, map, Clock::now() + frameTimeout, "WebGPU frame capture");
+    const auto deadline = Clock::now() + timeout;
+#ifdef VOSC_RECOVERY_TESTING
+    // The test can delay observation of a real submitted texture copy and map.
+    // The private Host strips this environment variable from ordinary launches.
+    std::filesystem::path gate;
+    if (const auto* directory = std::getenv("VOSC_SNAPSHOT_TEST_GATE");
+        allowTestGate && directory && directory[0] == '/') {
+        std::error_code error;
+        if (std::filesystem::remove(std::filesystem::path(directory) / "arm", error)) {
+            gate = directory;
+            std::ofstream(gate / "submitted").put('\n');
+            while (Clock::now() < deadline && !std::filesystem::exists(gate / "release", error))
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+#endif
+    try {
+        if (Clock::now() >= deadline) throw std::runtime_error("WebGPU frame capture timed out");
+        wait(gpu.instance, map, deadline, "WebGPU frame capture");
+    } catch (...) {
+        buffer.Destroy();
+#ifdef VOSC_RECOVERY_TESTING
+        if (!gate.empty()) std::ofstream(gate / "cancelled").put('\n');
+#endif
+        throw;
+    }
     if (!*mapped) throw std::runtime_error("Could not map the WebGPU frame");
     std::vector<uint8_t> rgba(static_cast<size_t>(rowBytes) * height);
     for (uint32_t y = 0; y < height; ++y) {
@@ -1482,12 +1526,14 @@ std::vector<uint8_t> M1Preview::readbackFixedFrame() const {
             throw std::runtime_error("Could not read a WebGPU frame row");
     }
     buffer.Unmap();
+#ifdef VOSC_RECOVERY_TESTING
+    if (!gate.empty()) std::ofstream(gate / "drained").put('\n');
+#endif
     if (gpu.format == wgpu::TextureFormat::BGRA8Unorm)
         for (size_t offset = 0; offset < rgba.size(); offset += 4)
             std::swap(rgba[offset], rgba[offset + 2]);
     return rgba;
 }
-#endif
 
 bool M1Preview::shouldClose() const { return glfwWindowShouldClose(state->window.get()); }
 

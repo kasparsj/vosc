@@ -24,6 +24,7 @@ struct HostView {
 final class HostService {
     private let queue = DispatchQueue(label: "com.vosc.render-host.network")
     private let draftQueue = DispatchQueue(label: "com.vosc.render-host.draft")
+    private let snapshotQueue = DispatchQueue(label: "com.vosc.render-host.snapshot", qos: .userInitiated)
     private let preferences = UserDefaults.standard
     private let target: String
     private let draft: Draft
@@ -37,6 +38,8 @@ final class HostService {
     private var status = "Draft service is off"
     private var stopping = false
     private var busy = false
+    private var writingDraw = false
+    private var frameInFlight = false
     private var pendingRequests: [String: Data] = [:]
     private enum DrawKind { case run, controls }
     private struct UnconfirmedDraw {
@@ -286,6 +289,13 @@ final class HostService {
                 throw WireError("wrong_target", "The selected service identity does not match this render host")
             }
             let key = fingerprint + ":" + request.id
+            if request.method == "frame.snapshot" {
+                guard recordedReceipt(key) == nil, pendingRequests[key] == nil, uncertainRequest?.key != key else {
+                    throw WireError("id_conflict", "Request ID has different content")
+                }
+                try sendSnapshot(session, request, fingerprint: fingerprint)
+                return
+            }
             if request.method == "receipt.get" {
                 try request.require(["id"])
                 guard let query = request.params["id"] as? String, query.utf8.count <= 64 else {
@@ -370,7 +380,12 @@ final class HostService {
             }
             let retained = mutations.contains(request.method)
             let draw = drawKind(request.method)
-            if isFence { fencesInFlight += 1 } else { busy = true }
+            if isFence {
+                fencesInFlight += 1
+            } else {
+                busy = true
+                writingDraw = draw != nil
+            }
             if retained { pendingRequests[key] = request.bytes }
             let operationQueue = isFence ? fenceQueue : draftQueue
             let previousUncertain = isFence ? nil : uncertainRequest
@@ -391,7 +406,12 @@ final class HostService {
                         retireUncertain(previous, response: drawResponse(previous.id, outcome))
                     }
                     let accepted = response["ok"] as? Bool == true
-                    if isFence { fencesInFlight -= 1 } else { busy = false }
+                    if isFence {
+                        fencesInFlight -= 1
+                    } else {
+                        busy = false
+                        writingDraw = false
+                    }
                     pendingRequests.removeValue(forKey: key)
                     let failedInitialPrepare = request.method == "run.prepare" && !accepted &&
                         previousLease == nil && revokedPreviewLease != lease
@@ -414,6 +434,51 @@ final class HostService {
             }
         } catch {
             session.respond(failure(request, error))
+        }
+    }
+
+    private func sendSnapshot(_ session: WireSession, _ request: Request, fingerprint: String) throws {
+        let ownsLease = {
+            self.leaseOwner == fingerprint && self.previewLease != nil &&
+                self.previewLease == request.params["lease"] as? String && self.revokedPreviewLease == nil
+        }
+        guard ownsLease() else {
+            throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
+        }
+        guard !frameInFlight, !writingDraw, fencesInFlight == 0, uncertainRequest == nil else {
+            throw WireError("busy", "The draft is settling or a snapshot is already in flight")
+        }
+        let source = try draft.snapshotSource(request)
+        frameInFlight = true
+        snapshotQueue.async { [self] in
+            let outcome = Result {
+                let frame = try source.capture { draft.ownsSnapshot(source) }
+                let encoded = try JSONSerialization.data(withJSONObject: success(request, frame),
+                                                         options: [.withoutEscapingSlashes])
+                guard encoded.count + 1 <= previewFrameLimit else {
+                    throw WireError("frame_omitted", "The snapshot exceeds the paired record limit")
+                }
+                return encoded
+            }
+            queue.async { [self] in
+                guard sessions[session.id] === session, approved[fingerprint] != nil else {
+                    frameInFlight = false
+                    return
+                }
+                guard ownsLease(), !writingDraw, fencesInFlight == 0, uncertainRequest == nil,
+                      draft.ownsSnapshot(source) else {
+                    frameInFlight = false
+                    session.respond(failure(request, WireError("stale_frame", "The accepted draw changed during capture")))
+                    return
+                }
+                switch outcome {
+                case .success(let encoded):
+                    session.respond(encoded: encoded) { self.frameInFlight = false }
+                case .failure(let error):
+                    frameInFlight = false
+                    session.respond(failure(request, error))
+                }
+            }
         }
     }
 

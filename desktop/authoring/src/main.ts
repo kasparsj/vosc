@@ -22,7 +22,7 @@ const FILES = new Map([
 for (const name of ["plus", "folder", "down", "run", "code", "library-code", "arrow", "export", "close"]) {
   FILES.set(`/icons/${name}.svg`, [`icons/${name}.svg`, "image/svg+xml"]);
 }
-const CSP = "img-src 'self'; default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP = "img-src 'self' blob:; default-src 'none'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const packageMetadata = JSON.parse(readFileSync(join(__dirname, "package.json"), "utf8")) as {
   productName: string; voscProductName?: string; voscShadertoyFixture?: boolean;
 };
@@ -221,6 +221,8 @@ function installDraftHandlers() {
   handle("host:disconnect", () => workspace.disconnect());
   handle("draft:workspace", () => workspace.view());
   handle("draft:reflect", () => workspace.reflect());
+  handle("draft:preview-snapshot", (ticket) => workspace.requestPreviewSnapshot(ticket));
+  handle("draft:preview-admit", (ticket, draw) => workspace.admitPreviewSnapshot(ticket, draw));
   handle("draft:run", (mode) => workspace.run(mode));
   handle("draft:approve-run", (token) => workspace.approveRun(token));
   handle("draft:cancel-run", (token, automaticOnly) => workspace.cancelRun(token, automaticOnly === true));

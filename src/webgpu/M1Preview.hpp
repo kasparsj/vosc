@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -81,6 +82,7 @@ public:
     const PublicationTrace& publicationTrace() const;
     std::vector<uint8_t> readbackFixedFrame() const;
 #endif
+    std::vector<uint8_t> readbackAcceptedFrame() const;
     bool pollPreparation();
     void cancelPreparation();
     void setPreparedControls(const std::vector<ControlLane>& controls);
@@ -113,6 +115,7 @@ public:
 private:
     struct State;
     explicit M1Preview(std::unique_ptr<State> state);
+    std::vector<uint8_t> readbackFrame(std::chrono::milliseconds timeout, bool allowTestGate) const;
     std::unique_ptr<State> state;
 };
 

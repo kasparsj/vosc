@@ -869,6 +869,8 @@ void EngineControl::setup() {
     }
     telemetry.setup();
     updateTelemetry.setup();
+    if (const auto* epoch = std::getenv("VOSC_DRAFT_RENDERER_EPOCH");
+        epoch && std::strlen(epoch) == 36) draftRendererEpoch = epoch;
 }
 
 void EngineControl::shutdown() {
@@ -976,6 +978,11 @@ Json EngineControl::dispatch(const Json& request) {
     if (const auto* existing = findReceipt(id)) {
         if (existing->request != request) throw Invalid("id_conflict", "retained ID has different content");
         return existing->response;
+    }
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_snapshot") {
+        auto response = reply(id, "ok");
+        response["result"] = requestDraftSnapshot(params);
+        return response;
     }
 #ifdef VOSC_WEBGPU_M1
 #ifdef VOSC_RECOVERY_TESTING
@@ -2472,6 +2479,7 @@ Json EngineControl::capabilities() const {
         for (auto method : {"draft_prepare", "draft_commit", "draft_cancel", "draft_fence", "draft_sample",
                             "draft_callback", "draft_configure_slot", "draft_bind_uniform"})
             result["operations"].push_back(method);
+        if (!draftRendererEpoch.empty()) result["operations"].push_back("draft_snapshot");
     }
     return result;
 }
@@ -2712,16 +2720,13 @@ Json EngineControl::scene() const {
 }
 
 namespace {
-void captureComposedPng(const Json& params, int& backingWidth, int& backingHeight,
-                        ofPixels& pixels, ofBuffer& png) {
+ofPixels readComposedPixels(int budget) {
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
     int width = viewport[2], height = viewport[3];
-    int budget = params.value("max_readback_pixels", 16 * 1024 * 1024);
     if (width <= 0 || height <= 0 || uint64_t(width) * height > static_cast<uint64_t>(budget))
         throw Invalid("readback_failed", "framebuffer unavailable or exceeds requested readback budget");
-    backingWidth = width;
-    backingHeight = height;
+    ofPixels pixels;
     pixels.allocate(width, height, OF_PIXELS_RGBA);
     GLint packAlignment, packBuffer;
     glGetIntegerv(GL_PACK_ALIGNMENT, &packAlignment);
@@ -2735,12 +2740,87 @@ void captureComposedPng(const Json& params, int& backingWidth, int& backingHeigh
     glPixelStorei(GL_PACK_ALIGNMENT, packAlignment);
     if (error != GL_NO_ERROR) throw Invalid("readback_failed", "OpenGL pixel readback failed");
     pixels.mirror(true, false);
-    int maximum = params.value("max_width", 640);
-    double scale = std::min(1.0, std::min(double(maximum) / width, 1024.0 / height));
+    return pixels;
+}
+
+void fitPixels(ofPixels& pixels, int maxWidth, int maxHeight) {
+    const auto width = pixels.getWidth(), height = pixels.getHeight();
+    const auto scale = std::min(1.0, std::min(double(maxWidth) / width, double(maxHeight) / height));
     if (scale < 1) pixels.resize(std::max(1, int(width * scale)), std::max(1, int(height * scale)));
+}
+
+void captureComposedPng(const Json& params, int& backingWidth, int& backingHeight,
+                        ofPixels& pixels, ofBuffer& png) {
+    pixels = readComposedPixels(params.value("max_readback_pixels", 16 * 1024 * 1024));
+    backingWidth = pixels.getWidth();
+    backingHeight = pixels.getHeight();
+    fitPixels(pixels, params.value("max_width", 640), 1024);
     if (!ofSaveImage(pixels, png, OF_IMAGE_FORMAT_PNG)) throw Invalid("readback_failed", "PNG encoding failed");
 }
 } // namespace
+
+bool EngineControl::matchesDraftSnapshot(const DraftSnapshot& snapshot) const {
+    return draftActivation.is_object() && draftActivation.value("lease", std::string()) == snapshot.lease &&
+        draftActivation.value("commit_id", std::string()) == snapshot.commit && renderedRevision == snapshot.revision &&
+        revision == snapshot.revision && !fencedDraftLeases.count(snapshot.lease);
+}
+
+Json EngineControl::requestDraftSnapshot(const Json& params) {
+    keys(params, {"lease", "commit_id", "revision"});
+    const auto now = monotonicSeconds();
+    DraftSnapshot request{text(params.at("lease"), 64, "lease"), text(params.at("commit_id"), 64, "commit_id"),
+        cursor(params.at("revision"), UINT64_MAX, "revision"), now + 1.0, nullptr};
+    if (!matchesDraftSnapshot(request)) throw Invalid("stale_frame", "The requested accepted draft is no longer drawing");
+#ifdef VOSC_WEBGPU_M1
+    if (draftWebGpuActive() && (draftWebGpuLost || m1Preview->deviceLost() || m1Preview->shouldClose()))
+        throw Invalid("frame_unavailable", "The WebGPU preview is no longer drawing");
+#endif
+    if (draftSnapshot && draftSnapshot->expiresAt > now && matchesDraftSnapshot(*draftSnapshot)) {
+        if (draftSnapshot->result.is_null()) return {{"state", "pending"}};
+        auto result = std::move(draftSnapshot->result);
+        draftSnapshot.reset();
+        return result;
+    }
+    draftSnapshot = std::move(request);
+    return {{"state", "pending"}};
+}
+
+void EngineControl::captureDraftSnapshot(bool coherent, uint64_t draw, bool webGpu) {
+    if (!draftSnapshot) return;
+    if (draftSnapshot->expiresAt <= monotonicSeconds() || !matchesDraftSnapshot(*draftSnapshot)) {
+        draftSnapshot.reset();
+        return;
+    }
+    if (!coherent || !draftSnapshot->result.is_null()) return;
+
+    constexpr int readbackLimit = 1024 * 1024;
+    constexpr size_t recordLimit = 240 * 1024;
+    try {
+        ofPixels pixels;
+#ifdef VOSC_WEBGPU_M1
+        if (webGpu) {
+            const auto rgba = m1Preview->readbackAcceptedFrame();
+            pixels.setFromPixels(rgba.data(), m1Preview->width, m1Preview->height, OF_PIXELS_RGBA);
+        } else
+#endif
+        pixels = readComposedPixels(readbackLimit);
+        fitPixels(pixels, 240, 180);
+        ofBuffer png;
+        if (!ofSaveImage(pixels, png, OF_IMAGE_FORMAT_PNG))
+            throw Invalid("readback_failed", "PNG encoding failed");
+        Json result = {{"state", "frame"}, {"epoch", draftRendererEpoch}, {"lease", draftSnapshot->lease},
+            {"commit_id", draftSnapshot->commit}, {"revision", draftSnapshot->revision}, {"frame", draw},
+            {"backend", webGpu ? "webgpu" : "opengl"}, {"width", pixels.getWidth()}, {"height", pixels.getHeight()},
+            {"format", "png"}, {"data_base64", base64(png)}};
+        if (result.dump().size() <= recordLimit) {
+            draftSnapshot->result = std::move(result);
+            return;
+        }
+    } catch (const std::exception&) {
+        // A missing image is independent of the accepted shader and its mutation receipts.
+    }
+    draftSnapshot->result = {{"state", "omitted"}};
+}
 
 #ifdef VOSC_RECOVERY_TESTING
 void EngineControl::recoveryTestCaptureGraph(const char* phase, const Json& previous, uint64_t heldStep) {
@@ -3616,6 +3696,14 @@ void EngineControl::afterDraw() {
             captures.pop_front();
             receipts.at(id).response = failure(id, "wgsl_operation_unsupported", "GL preview capture is unavailable on the WGSL preview");
         }
+        if (draftSnapshot) {
+            bool completed = draftWebGpuFrame == frame;
+#ifdef VOSC_RECOVERY_TESTING
+            completed = completed || (webGpuTestHold() && m1Preview->feedbackStep() && draftWebGpuFrame != 0);
+#endif
+            captureDraftSnapshot(completed && !draftWebGpuLost && !m1Preview->deviceLost() &&
+                !m1Preview->shouldClose(), draftWebGpuFrame, true);
+        }
         return;
     }
 #endif
@@ -3630,6 +3718,7 @@ void EngineControl::afterDraw() {
 #endif
     observeSelfFeedbackDraw();
     const bool coherentDraft = settleDraftDraw();
+    captureDraftSnapshot(coherentDraft, frame, false);
 #ifdef VOSC_RECOVERY_TESTING
     if (graphCommitFault) {
         recoveryTestCaptureGraph("rollback", previousGraph, 0);

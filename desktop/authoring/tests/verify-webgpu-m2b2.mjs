@@ -452,7 +452,7 @@ async function commitControl(editor, label, selector, description, predicate) {
     const outcome = await until(description, async () => {
       const view = await editor.view();
       if (predicate(view)) return { view };
-      const error = await editor.evaluate("document.querySelector('#workspace-inspector [role=alert]')?.textContent");
+      const error = await editor.evaluate("document.querySelector('[aria-labelledby=draft-heading] [role=alert]')?.textContent");
       return error ? { error } : null;
     });
     if (outcome.view) return outcome.view;
@@ -507,6 +507,7 @@ async function applyFixed(editor, name, component, value) {
 }
 
 async function map(editor, name, component, label, low, high) {
+  await editor.evaluate("document.querySelector('#slot-name')?.closest('details:not([open])')?.querySelector('summary')?.click()");
   await editor.field("slot-name", label);
   const configured = await commitControl(editor, "Add slot", "button", "OSC slot " + label,
     view => view.project?.slots.some(slot => slot.label === label));

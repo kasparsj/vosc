@@ -160,6 +160,7 @@ final class Draft {
     private let fenceLock = NSLock()
     private var fenceEpoch = ""
     private var fenceChild: DraftRenderer?
+    private var frameSource: DraftFrameSource?
     private var fenced: Set<String> = []
     var onReset: (() -> Void)?
 
@@ -177,6 +178,7 @@ final class Draft {
         fenceLock.withLock {
             fenceEpoch = epoch
             fenceChild = nil
+            frameSource = nil
             fenced.removeAll()
         }
         needsRestore = true
@@ -241,6 +243,40 @@ final class Draft {
         }
         guard request.revision == revision else {
             throw WireError("stale_revision", "Draft revision changed. Read back current controls before applying edits")
+        }
+    }
+
+    func snapshotSource(_ request: Request) throws -> DraftFrameSource {
+        try request.require(["lease", "commitID"])
+        return try fenceLock.withLock {
+            guard request.epoch == fenceEpoch else {
+                throw WireError("stale_epoch", "Renderer process changed before the frame request")
+            }
+            guard let source = frameSource, source.child.process.isRunning,
+                  request.params["lease"] as? String == source.lease, !fenced.contains(source.lease),
+                  request.params["commitID"] as? String == source.commitID, request.revision == source.revision else {
+                throw WireError("stale_frame", "The requested frame does not belong to the accepted draw")
+            }
+            return source
+        }
+    }
+
+    func ownsSnapshot(_ source: DraftFrameSource) -> Bool {
+        fenceLock.withLock {
+            frameSource === source && !fenced.contains(source.lease) && source.child.process.isRunning
+        }
+    }
+
+    private func recordFrameSource(_ scene: WireObject) {
+        fenceLock.withLock {
+            guard let child = renderer, let lease = activation?["lease"] as? String,
+                  let commitID = activation?["commitID"] as? String, let frame = wireInt(scene["frame"]),
+                  let backend = scene["backend"] as? String, ["opengl", "webgpu"].contains(backend) else {
+                frameSource = nil
+                return
+            }
+            frameSource = DraftFrameSource(child: child, target: target, epoch: epoch, lease: lease,
+                                           commitID: commitID, revision: revision, backend: backend, firstDraw: frame)
         }
     }
 
@@ -592,6 +628,7 @@ final class Draft {
             activation?["compilerIdentity"] = compiler
         }
         lastSampleTime = 0
+        recordFrameSource(scene)
         return snapshot(scene, receipt: receipt, feedback: feedback)
     }
 
@@ -757,6 +794,7 @@ final class Draft {
         candidate = nil
         revision = newRevision
         activeFeedback = feedback
+        recordFrameSource(scene)
         return snapshot(scene, receipt: receipt, feedback: feedback)
     }
 
@@ -832,7 +870,7 @@ final class Draft {
 
     private func withRenderer(start: Bool = false, _ operation: (DraftRenderer) throws -> WireObject) throws -> WireObject {
         if start && renderer == nil {
-            let child = try DraftRenderer(validation: false)
+            let child = try DraftRenderer(validation: false, epoch: epoch)
             renderer = child
             fenceLock.withLock { fenceChild = child }
             child.process.terminationHandler = { [weak self, weak child] _ in
@@ -882,7 +920,10 @@ final class Draft {
     private func state() throws -> WireObject {
         try settleUnknown()
         let current = try renderer?.query("get_scene") ?? [:]
-        if current["draft_device_lost"] as? Bool == true { return snapshot(current) }
+        if current["draft_device_lost"] as? Bool == true {
+            fenceLock.withLock { frameSource = nil }
+            return snapshot(current)
+        }
         do {
             let feedback = try confirmedFeedback(current, descriptor: activeFeedback?.descriptor,
                                                  identity: activation, sourceDigest: activeDigest,
@@ -901,7 +942,7 @@ final class Draft {
     private func snapshot(_ scene: WireObject, receipt: WireObject? = nil, feedback: FeedbackFrame? = nil) -> WireObject {
         let directHydra = renderer.map { $0.supportsDraftWgsl && $0.supportsDraftHydraTslWgsl } ?? true
         var result: WireObject = ["role": "draft", "version": wireVersion, "target": target, "epoch": epoch,
-                                  "revision": revision, "uniforms": uniforms(scene),
+                                  "revision": revision, "uniforms": uniforms(scene), "inlinePreview": true,
                                   "webgpuAuto": renderer?.supportsDraftWebgpuAuto ?? true,
                                   "webgpuTranslation": renderer?.supportsDraftWebgpuTranslation ?? true,
                                   "hydraSelfFeedback": renderer?.supportsDraftHydraSelfFeedback ?? true,

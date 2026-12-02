@@ -1,6 +1,6 @@
 # VOSC Editor
 
-The controller imports and edits fragment shader drafts. The render host opens the draft in its own native VOSC window. The controller can stage and inspect sources without a host connection.
+The controller imports and edits fragment shader drafts. After a successful Run, its Preview pane displays a still from the paired private native renderer. The controller can stage and inspect sources without a host connection.
 
 See the [Editor backlog](BACKLOG.md) for current follow-ups and the [M1–M5 archive](archive/roadmap-m1-m5.md) for the original mockup audit and qualification reports.
 
@@ -53,7 +53,9 @@ Authorized Shadertoy imports use the API key in the local login Keychain under s
 
 ## Run and recover a native preview
 
-Open or create a GLSL draft, connect to its paired render host, and choose **Run** (⌘Return). The preview window opens on the render host. The status reports a live revision after the host confirms a draw. After a compile or link failure, use **Problems** to inspect the native log. **Jump to line** selects the reported line, opening an attempted-source snapshot when the working text has changed. The previous confirmed shader and controls keep drawing while an edit is being prepared or a mapping change is under review.
+Open or create a draft, connect to its paired Render Host, and choose **Run** (⌘Return). Preview waits for the accepted native draw and then shows a still with its backend and revision. Drag the divider or use its arrow keys to resize the pane. In a compact window, use the **Code** and **Preview** tabs. A Render Host that lacks inline preview support needs an update before it can Run or Restore. Offline editing and Save remain available.
+
+After a compile or link failure, use **Problems** to inspect the native log. **Jump to line** selects the reported line. If the working text has changed, it opens the attempted source. The previous confirmed shader and controls keep drawing while an edit is being prepared or a mapping change is under review.
 
 Unchanged writable uniforms retain compatible fixed values and OSC mappings. When a mapping would change, review the candidate's fallback before applying it. Retained mappings can be staged against a compatible target for a later Run or discarded. Auto-run starts off. Enable it after the first successful manual Run and use **Pause auto-run** to stop scheduled attempts.
 
@@ -64,8 +66,8 @@ Unchanged writable uniforms retain compatible fixed values and OSC mappings. Whe
 Open a local JavaScript file or choose **New** and **Hydra patch**. Pair with a Render Host and
 choose **Run** to compile the patch in Editor. Triode TSL generates GLSL 330 for
 OpenGL and WGSL for WebGPU. A host that supports direct WGSL can run it without
-GLSL translation tools. Older Render Hosts keep using the compatibility compiler
-and their automatic backend selection. On WebGPU, **Generated GLSL** shows the
+GLSL translation tools. Matching Render Hosts without direct WGSL support use
+the compatibility compiler and their automatic backend selection. On WebGPU, **Generated GLSL** shows the
 companion OpenGL shader. Save keeps the working patch and the last accepted shader separately.
 Restore and standalone export use the accepted shader.
 

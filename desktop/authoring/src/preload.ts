@@ -22,6 +22,8 @@ const api: AuthoringAPI = {
   disconnect: () => ipcRenderer.invoke("host:disconnect"),
   workspace: () => ipcRenderer.invoke("draft:workspace"),
   reflect: () => ipcRenderer.invoke("draft:reflect"),
+  requestPreviewSnapshot: ticket => ipcRenderer.invoke("draft:preview-snapshot", ticket),
+  admitPreviewSnapshot: (ticket, draw) => ipcRenderer.invoke("draft:preview-admit", ticket, draw),
   runDraft: (mode = "manual") => ipcRenderer.invoke("draft:run", mode),
   approveRun: token => ipcRenderer.invoke("draft:approve-run", token),
   cancelRun: (token, automaticOnly) => ipcRenderer.invoke("draft:cancel-run", token, automaticOnly),

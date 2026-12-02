@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { EditorView } from "@codemirror/view";
 import type { AuthoringAPI, Discovery, DocumentEdit, FileCommand, GeneratedSource, LibraryItem, RunMode, WorkspaceView } from "./contracts";
 import { DraftPane } from "./draft-pane";
 import { HostPane, message } from "./host-pane";
 import { ImportPane } from "./import-pane";
+import { PreviewPanel, usePreviewSnapshot } from "./preview-panel";
 import { SourceEditor, type SourceLocation } from "./source-editor";
 
 declare global {
@@ -64,6 +65,9 @@ function sourceLine(source: string, number: number, hydra = false) {
 }
 
 const pendingRun = new Set(["evaluating", "preparing", "committing", "reconciling"]);
+const workspaceTabs = ["Code", "Preview"] as const;
+const MIN_SOURCE_SHARE = 35;
+const MAX_SOURCE_SHARE = 65;
 
 function App() {
   const api = window.voscAuthoring;
@@ -72,8 +76,10 @@ function App() {
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [dialog, setDialog] = useState<{ type: "import" | "host"; generation: number } | null>(null);
   const [size, setSize] = useState(layout);
-  const [drawer, setDrawer] = useState<"library" | "inspector" | null>(null);
-  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [tab, setTab] = useState<(typeof workspaceTabs)[number]>("Code");
+  const [sourceShare, setSourceShare] = useState(57);
+  const split = useRef<HTMLDivElement>(null);
   const [libraryItem, setLibraryItem] = useState("");
   const [position, setPosition] = useState({ line: 1, column: 1 });
   const [notice, setNotice] = useState("");
@@ -96,7 +102,7 @@ function App() {
   const newButton = useRef<HTMLButtonElement>(null);
   const newDraftChoices = useRef<HTMLDivElement>(null);
   const libraryButton = useRef<HTMLButtonElement>(null);
-  const inspectorButton = useRef<HTMLButtonElement>(null);
+  const tabButtons = useRef<Record<string, HTMLButtonElement | null>>({});
   const commandRunning = useRef(false);
   const importRunning = useRef(false);
   const pending = useRef<DocumentEdit | null>(null);
@@ -108,11 +114,13 @@ function App() {
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const connected = Boolean(workspace?.peer && workspace.reflected);
+  const inlinePreview = workspace?.reflected?.inlinePreview === true;
+  const needsHostUpgrade = connected && !inlinePreview;
   const run = workspace?.run;
   const peer = workspace?.peer;
   const peerMatches = !draft?.destination || (draft.destination.target === peer?.target &&
     draft.destination.fingerprint === peer?.fingerprint);
-  const executionScope = connected && peerMatches && draft
+  const executionScope = connected && inlinePreview && peerMatches && draft
     ? `${generation}:${peer?.target}:${peer?.fingerprint}:${workspace.reflected?.epoch}` : null;
   const currentScope = useRef(executionScope);
   currentScope.current = executionScope;
@@ -134,9 +142,22 @@ function App() {
   const generated = run?.attempt?.generated ?? accepted?.generated;
   const artifactName = accepted && (accepted.revision === null ? `artifact ${accepted.id.slice(0, 12)}` : `revision ${accepted.revision}`);
   const dirty = Boolean(draft?.dirty || editing);
-  const libraryVisible = size === "wide" || drawer === "library";
-  const inspectorVisible = size === "compact" ? drawer === "inspector" : !inspectorCollapsed;
+  const compact = size === "compact";
+  const libraryVisible = size === "wide" || libraryOpen;
   const selectedLibraryItem = library.find(item => item.id === libraryItem);
+  const preview = usePreviewSnapshot(api, workspace);
+  const captureWaiting = preview.waiting || Boolean(draft && awaitingNative && !preview.image);
+  const previewStatus = needsHostUpgrade ? "Update required" : preview.image && !workspace?.previewReady ? "Frozen" :
+    captureWaiting ? "Waiting for draw" :
+    preview.image ? (preview.unavailable ? "Previous still" : "Still") :
+    preview.unavailable ? "Preview unavailable" : !connected && accepted ? "Offline" : "Ready";
+  const previewText = needsHostUpgrade ? "Update the Render Host to enable inline preview." :
+    captureWaiting ? "The Render Host is preparing the draft." :
+    preview.unavailable ? "Run again to request a new snapshot." :
+    !draft ? "Open or create a draft." :
+    !connected ? "Connect to a Render Host." :
+    !peerMatches ? "Select this Render Host as the draft destination." :
+    accepted ? "Run or restore the draft to see native output." : "Press Run to start the native draft preview.";
 
   function setProblem(problem: string, location?: SourceLocation) {
     setDiagnostic({ problem, location });
@@ -153,7 +174,7 @@ function App() {
   const adopt = useCallback((next: WorkspaceView) => {
     setWorkspace(previous => {
       if (!previous) return next;
-      if (next.documentGeneration < previous.documentGeneration) return previous;
+      if (next.viewSequence < previous.viewSequence || next.documentGeneration < previous.documentGeneration) return previous;
       if (next.documentGeneration === previous.documentGeneration && next.document && previous.document &&
           next.document.editSequence < previous.document.editSequence) {
         return { ...next, document: previous.document };
@@ -237,7 +258,8 @@ function App() {
   }, [api, adopt, awaitingNative]);
 
   function focusSource() {
-    if (view.current) view.current.focus();
+    if (compact && tab === "Preview") tabButtons.current.Preview?.focus();
+    else if (view.current) view.current.focus();
     else newButton.current?.focus();
   }
 
@@ -257,16 +279,16 @@ function App() {
         event.preventDefault();
         event.stopPropagation();
         if (!event.repeat) manualRunRef.current();
-      } else if (event.key === "Escape" && drawer) {
+      } else if (event.key === "Escape" && libraryOpen && size !== "wide") {
         event.preventDefault();
-        setDrawer(null);
-        (drawer === "library" ? libraryButton : inspectorButton).current?.focus();
+        setLibraryOpen(false);
+        libraryButton.current?.focus();
       }
     };
     // Handle Cmd+Return before the editor's keymap consumes the event.
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [drawer]);
+  }, [libraryOpen, size]);
 
   function flush() {
     if (syncTimer.current) clearTimeout(syncTimer.current);
@@ -396,7 +418,8 @@ function App() {
     if (next.document && next.documentGeneration > Math.max(current, expects)) {
       focusAfterNavigation.current = next.documentGeneration;
       setDialog(null);
-      setDrawer(null);
+      setLibraryOpen(false);
+      setTab("Code");
       inspectGenerated(null);
     }
     adopt(next);
@@ -434,8 +457,8 @@ function App() {
     void command(async () => navigate(await api.openLibrary(id, generation), generation));
   }
 
-  function toggleDrawer(value: "library" | "inspector") {
-    setDrawer(current => current === value ? null : value);
+  function resizeSplit(value: number) {
+    setSourceShare(Math.min(MAX_SOURCE_SHARE, Math.max(MIN_SOURCE_SHARE, value)));
   }
 
   function closeDialog() {
@@ -446,7 +469,11 @@ function App() {
     setDialog(null);
   }
 
-  return <main className={`editor-workspace layout-${size} ${libraryVisible ? "with-library" : ""} ${inspectorVisible ? "with-inspector" : ""}`}>
+  const openHost = () => setDialog({ type: "host", generation });
+  const libraryToggle = <button type="button" ref={libraryButton} aria-expanded={libraryVisible}
+    aria-controls="workspace-library" onClick={() => setLibraryOpen(value => !value)}>Library</button>;
+
+  return <main className={`editor-workspace layout-${size} ${libraryVisible ? "with-library" : ""}`}>
     <h1 className="accessible-only">VOSC Editor</h1>
     <header className="command-bar" aria-label="Workspace commands">
       <button ref={newButton} type="button" disabled={busy || !workspace} popoverTarget="new-draft-choices">
@@ -460,8 +487,9 @@ function App() {
       <button type="button" disabled={busy || !workspace} onClick={() => fileCommand("open")}><Icon name="folder" />Open…</button>
       <button type="button" disabled={busy || !workspace}
         onClick={() => setDialog({ type: "import", generation })}>Import…</button>
+      {size === "standard" && libraryToggle}
       <button className="quiet destination" type="button" aria-haspopup="dialog"
-        onClick={() => setDialog({ type: "host", generation })}>
+        onClick={openHost}>
         <span aria-hidden="true" className={`status-dot ${connected ? "online" : ""}`} />
         {workspace?.peer?.endpoint.host ?? "Render Host"}<Icon name="down" />
       </button>
@@ -471,10 +499,6 @@ function App() {
       </button>
     </header>
 
-    {size !== "wide" && <div className="library-tools">
-      <button type="button" ref={libraryButton} aria-expanded={libraryVisible} aria-controls="workspace-library"
-        onClick={() => toggleDrawer("library")}>Library</button>
-    </div>}
     <aside id="workspace-library" className="library-sidebar" aria-label="Library" hidden={!libraryVisible}>
       <h2 className="library-heading">Workspace</h2>
       {draft ? <div className="active-source" title={draft.source.name}>
@@ -490,7 +514,7 @@ function App() {
         </li>)}
       </ul>
       {!library.length && <p className="muted">No validated sources</p>}
-      {selectedLibraryItem && !selectedLibraryItem.example && <button className="quiet" type="button" disabled={!connected || busy}
+      {selectedLibraryItem && !selectedLibraryItem.example && <button className="quiet" type="button" disabled={!inlinePreview || busy}
         title={selectedLibraryItem.path} onClick={() => void command(async () =>
           navigate(await api.previewLibrary(selectedLibraryItem.id, generation), generation))}>
         Preview validated source
@@ -500,7 +524,25 @@ function App() {
       </button>
     </aside>
 
-    <section className="code-pane" aria-labelledby="source-heading">
+    <div className="authoring-split" ref={split} style={{ "--source-share": `${sourceShare}%` } as CSSProperties}>
+      {compact && <div className="workspace-tabs">
+        <div role="tablist" aria-label="Authoring panes">
+          {workspaceTabs.map(item => <button key={item} type="button" role="tab" id={`workspace-tab-${item}`}
+            ref={button => { tabButtons.current[item] = button; }} aria-selected={tab === item}
+            tabIndex={tab === item ? 0 : -1} aria-controls={`workspace-pane-${item}`}
+            onClick={() => setTab(item)} onKeyDown={event => {
+              const next = event.key === "Home" ? "Code" : event.key === "End" ? "Preview" :
+                event.key === "ArrowLeft" || event.key === "ArrowRight" ? (item === "Code" ? "Preview" : "Code") : null;
+              if (!next) return;
+              event.preventDefault();
+              setTab(next);
+              tabButtons.current[next]?.focus();
+            }}>{item}</button>)}
+        </div>
+        {libraryToggle}
+      </div>}
+    <section className="code-pane" id="workspace-pane-Code" role={compact ? "tabpanel" : undefined}
+      aria-labelledby={compact ? "workspace-tab-Code" : "source-heading"} hidden={compact && tab !== "Code"}>
       <div className="source-header">
         <h2 id="source-heading">{hydra ? "Hydra JavaScript" : `${fragmentLanguage} fragment`}</h2>
         {draft && <span className="muted source-origin" title={draft.source.origin}>{draft.source.origin}</span>}
@@ -548,21 +590,32 @@ function App() {
       </section>
     </section>
 
-    <div className="inspector-tools">
-      <button type="button" ref={inspectorButton} aria-expanded={inspectorVisible} aria-controls="workspace-inspector"
-        onClick={() => size === "compact" ? toggleDrawer("inspector") : setInspectorCollapsed(value => !value)}>Inspector</button>
-    </div>
-    <aside id="workspace-inspector" className="inspector-sidebar" aria-label="Inspector" hidden={!inspectorVisible}>
-      <div className="inspector-scroll">
-        <section className="native-target" aria-labelledby="native-title">
-          <h2 id="native-title">Native render</h2>
-          <p className="native-name">{workspace?.peer?.endpoint.host ?? "No render host connected"}</p>
-          {workspace?.previewReady && <p className="muted">Preview window on render host · {workspace.reflected?.backend === "webgpu" ? "WebGPU" : "Layer 0"}</p>}
-          {draft?.destination && !peerMatches && <p className="muted">Draft destination: {draft.destination.endpoint.host}</p>}
-          {run?.phase === "uncertain" && <button type="button" className="quiet" onClick={() => void command(async () =>
-            adopt(await api.reflect()))}>Check native outcome</button>}
-          <button className="quiet" type="button" onClick={() => setDialog({ type: "host", generation })}>Manage…</button>
-        </section>
+    {!compact && <div className="workspace-divider" role="separator" aria-label="Code and preview divider"
+      aria-orientation="vertical" aria-controls="workspace-pane-Code" aria-valuenow={sourceShare}
+      aria-valuemin={MIN_SOURCE_SHARE} aria-valuemax={MAX_SOURCE_SHARE} tabIndex={0}
+      onPointerDown={event => { if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId); }}
+      onPointerMove={event => {
+        if (!event.currentTarget.hasPointerCapture(event.pointerId) || !split.current) return;
+        const bounds = split.current.getBoundingClientRect();
+        if (bounds.width > 0) resizeSplit(Math.round(100 * (event.clientX - bounds.left) / bounds.width));
+      }} onKeyDown={event => {
+        const value = event.key === "ArrowLeft" ? sourceShare - 2 : event.key === "ArrowRight" ? sourceShare + 2 :
+          event.key === "Home" ? MIN_SOURCE_SHARE : event.key === "End" ? MAX_SOURCE_SHARE : null;
+        if (value !== null) { event.preventDefault(); resizeSplit(value); }
+      }} />}
+    <section id="workspace-pane-Preview" className="preview-pane" role={compact ? "tabpanel" : undefined}
+      aria-labelledby={compact ? "workspace-tab-Preview" : "preview-heading"} hidden={compact && tab !== "Preview"}>
+      <div className="preview-scroll">
+        <PreviewPanel image={preview.image} status={previewStatus}
+          host={(peer ?? draft?.destination)?.endpoint.host} text={previewText} />
+        {needsHostUpgrade && <div className="preview-actions">
+          <p>Update the Render Host, then reconnect.</p>
+          <button type="button" className="quiet" onClick={openHost}>Manage Render Host…</button>
+        </div>}
+        {run?.phase === "uncertain" && <div className="preview-actions">
+          <button type="button" className="quiet" onClick={() => void command(async () =>
+            adopt(await api.reflect()))}>Check native outcome</button>
+        </div>}
         <DraftPane workspace={workspace} onWorkspace={adopt} onControl={(action) =>
           void command(async () => {
             setRunsWaiting(value => value + 1);
@@ -574,7 +627,7 @@ function App() {
             }
           })} />
       </div>
-      <div className="inspector-footer">
+      <div className="preview-footer">
         <p className="muted">
           {accepted?.replayAvailable ? `Export ${artifactName}${accepted.stale || editing ? " · working draft differs" : ""}${accepted.saved ? "" : " · unsaved artifact"}` :
             accepted ? "The accepted translation does not contain its WGSL bytes." :
@@ -588,13 +641,12 @@ function App() {
           })}><Icon name="export" />Export replay…</button>}
         </div>
       </div>
-    </aside>
+    </section>
+    </div>
 
     <footer className="workspace-status">
       <div className="status-message" role="status">
-        <span>{workspace?.previewReady && workspace.reflected ? `Live · revision ${workspace.reflected.revision}` :
-          workspace?.lastObservation ? `Preview unconfirmed · last confirmed revision ${workspace.lastObservation.revision} at ${new Date(workspace.lastObservation.time).toLocaleTimeString()}` :
-          accepted ? `Preview offline · last accepted ${artifactName}` : "Preview offline"}</span>
+        <span>{preview.image ? `${previewStatus} · revision ${preview.image.revision}` : previewStatus}</span>
         {run?.message && <span className={run.phase === "failed" ? "error" : "muted"}>
           {run.phase === "failed" ? "Run failed · " : ""}{run.message}</span>}
         {review && !showReview && <button type="button" className="quiet"

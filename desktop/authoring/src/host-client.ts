@@ -36,6 +36,7 @@ interface PinnedPeer extends Peer {
 type DraftVersion = { epoch: string; revision: number };
 export interface HostSession {
   readonly peer: Peer;
+  isSelected(): boolean;
   rpc(method: string, params: Record<string, unknown>, state?: DraftVersion, id?: string): Promise<unknown>;
   recover(method: "run.fence" | "receipt.get" | "reflect", params: Record<string, unknown>,
           state?: DraftVersion, id?: string): Promise<unknown>;
@@ -315,7 +316,7 @@ export class HostClient {
     const assertSelected = () => {
       if (this.connected !== pinned) throw new HostError("host_changed", "The selected render host changed. Retry on the intended host.");
     };
-    return { peer, recover: async (method, params, state, id) => {
+    return { peer, isSelected: () => this.connected === pinned, recover: async (method, params, state, id) => {
       if (method !== "run.fence" && method !== "receipt.get" && method !== "reflect") {
         throw new HostError("invalid_request", "Only lease fencing and readback can reach a previous host.");
       }

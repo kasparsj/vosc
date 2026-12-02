@@ -19,6 +19,7 @@ export class NativeCleanupError extends WireError {
 interface Options {
   installDirectory: string;
   validation: boolean;
+  rendererEpoch?: string;
   onExit?: (renderer: NativeRenderer) => void;
 }
 
@@ -102,6 +103,9 @@ export class NativeRenderer {
   }
 
   static async start(options: Options) {
+    if (!options.validation && !options.rendererEpoch) {
+      throw new WireError("renderer_startup", "Private preview requires a renderer epoch");
+    }
     if (!isAbsolute(options.installDirectory)) {
       throw new WireError("renderer_missing", "An absolute Render Host installation path is required");
     }
@@ -132,6 +136,7 @@ export class NativeRenderer {
       const args = ["--draft-data-root", data, "--size", options.validation ? "160x120" : "640x480", "--fps", "30"];
       if (!options.validation) {
         args.push("--draft-preview");
+        env.VOSC_DRAFT_RENDERER_EPOCH = options.rendererEpoch;
         const testTime = process.env.VOSC_DRAFT_WEBGPU_TEST_TIME;
         if (testTime !== undefined) {
           env.VOSC_DRAFT_WEBGPU_TEST_TIME = testTime;
@@ -176,12 +181,14 @@ export class NativeRenderer {
       const required = ["configure_layers", "publish_shader", "get_scene", "get_request"];
       if (!options.validation) required.push(
         "draft_prepare", "draft_commit", "draft_cancel", "draft_fence",
-        "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform",
+        "draft_sample", "draft_callback", "draft_configure_slot", "draft_bind_uniform", "draft_snapshot",
       );
       const operations = capabilities.operations;
       if (capabilities.version !== 1 || capabilities.transport !== "unix-ndjson" ||
           !Array.isArray(operations) || !required.every(method => operations.includes(method))) {
-        throw new WireError("renderer_capabilities", "Installed VOSC cannot handle private draft operations");
+        throw new WireError("renderer_capabilities", options.validation ?
+          "Installed VOSC cannot handle private draft operations" :
+          "Install the matching VOSC renderer to run drafts with inline preview");
       }
       renderer.draftWgsl = object(capabilities.features) && capabilities.features.draft_wgsl === true;
       renderer.draftWebgpuAuto = object(capabilities.features) && capabilities.features.draft_webgpu_auto === true;

@@ -39,6 +39,80 @@ function nativeScene(revision: number, frame: number, gain: number, sample = slo
   };
 }
 
+test("snapshot polls a matching accepted native frame and discards malformed or retired pixels", async t => {
+  const draft = new Draft(target, "/unused");
+  const cold = await draft.execute(request("health"));
+  const commitID = "snapshot-commit";
+  const dataBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aDNsAAAAASUVORK5CYII=";
+  const body: NativeObject = {
+    state: "frame", epoch: cold.epoch, lease, commit_id: commitID, backend: "opengl",
+    revision: 3, frame: 17, width: 1, height: 1, format: "png", data_base64: dataBase64,
+  };
+  let captures = 0;
+  let capture = async () => ++captures === 1 ? { state: "pending" } : body;
+  const methods: string[] = [];
+  t.mock.method(NativeRenderer, "start", async options => {
+    assert.equal(options.rendererEpoch, cold.epoch);
+    return {
+      running: true,
+      stop: async () => {},
+      async query(method: string, params: NativeObject) {
+        methods.push(method);
+        if (method === "get_scene") return { ...nativeScene(2, 8, 0), backend: "opengl" };
+        assert.equal(method, "draft_snapshot");
+        assert.deepEqual(params, { lease, commit_id: commitID, revision: 3 });
+        return capture();
+      },
+      async mutate(method: string, params: NativeObject, id: string) {
+        methods.push(method);
+        if (method === "draft_prepare") {
+          return { result: { token: params.token, bindings: {}, conflicts: [] } };
+        }
+        assert.equal(method, "draft_commit");
+        assert.equal(id, commitID);
+        return { id, revision: 3, frame: 15, result: {
+          scene: { ...nativeScene(3, 15, 0), backend: "opengl" }, lease, token: params.token,
+          source_digest: intent.sha256, control_digest: params.control_digest, commit_id: id,
+        } };
+      },
+    } as unknown as NativeRenderer;
+  });
+  const snapshot = (state: NativeObject, id = commitID) =>
+    draft.captureFrame(request("frame.snapshot", state, { lease, commitID: id }));
+  assert.equal(cold.inlinePreview, true);
+  await assert.rejects(snapshot(cold), { code: "stale_frame" });
+  assert.deepEqual(methods, []);
+  await draft.execute(request("run.prepare", cold, intent, "snapshot-prepare"));
+  const active = await draft.execute(request("run.commit", cold, { lease, token: "snapshot-prepare" }, commitID));
+  await assert.rejects(snapshot(active, "wrong-activation"), { code: "stale_frame" });
+  await assert.rejects(snapshot({ ...active, revision: 2 }), { code: "stale_revision" });
+  assert.equal(captures, 0);
+  const accepted = await snapshot(active);
+  assert.deepEqual(accepted.frame, {
+    target, epoch: cold.epoch, lease, commitID, backend: "opengl",
+    revision: 3, frame: 17, width: 1, height: 1, format: "png", dataBase64,
+  });
+  assert.equal(accepted.isCurrent(), true);
+  assert.equal(captures, 2);
+  assert.deepEqual(methods, ["get_scene", "draft_prepare", "draft_commit", "draft_snapshot", "draft_snapshot"]);
+  capture = async () => ({ ...body, epoch: "retired-epoch" });
+  await assert.rejects(snapshot(active), { code: "stale_frame" });
+  capture = async () => ({ ...body, frame: 14 });
+  await assert.rejects(snapshot(active), { code: "stale_frame" });
+  capture = async () => ({ ...body, width: 2 });
+  await assert.rejects(snapshot(active), { code: "renderer_protocol" });
+  capture = async () => ({ state: "omitted" });
+  await assert.rejects(snapshot(active), { code: "frame_omitted" });
+  const pending = deferred<NativeObject>();
+  capture = () => pending.promise;
+  const reading = snapshot(active);
+  await draft.reset();
+  pending.resolve(body);
+  await assert.rejects(reading, { code: "stale_frame" });
+  assert.equal(accepted.isCurrent(), false);
+  await assert.rejects(snapshot(active), { code: "stale_epoch" });
+});
+
 for (const validation of [false, true]) {
   test(`unconfirmed ${validation ? "validator" : "preview"} startup cleanup blocks both starts and reset`, async t => {
     const draft = new Draft(target, "/unused");
