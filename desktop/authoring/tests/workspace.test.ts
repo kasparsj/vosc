@@ -511,6 +511,54 @@ test("a live transport loss leaves accepted controls and requires explicit same-
   assert.notEqual(restored.reflected?.lease, accepted.reflected?.lease);
 });
 
+test("one explicit Restore can negotiate a freshly retired route on the same host", async () => {
+  const host = new FixtureHost();
+  host.peer = { ...PEER, endpoint: { ...PEER.endpoint, host: "192.0.2.1" } };
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  await workspace.disconnect();
+  host.onConnect = async () => ({ ...PEER, endpoint: { ...PEER.endpoint, host: "127.0.0.1" } });
+  const linked = await workspace.connectRemembered(PEER.fingerprint);
+  assert.equal(linked.previewTicket, null);
+  host.state = { target: PEER.target, epoch: "epoch-a", revision: 1, needsRestore: true,
+    inlinePreview: true, livePreview: true, editorPublication: true, uniforms: [], slots: [] };
+
+  host.onValidate = async () => {
+    host.onValidate = undefined;
+    host.state = { ...host.state, epoch: "epoch-b", revision: 0 };
+    throw new HostError("renderer_route_changed", "The renderer route changed.");
+  };
+  const start = host.requested.length;
+  const restored = await workspace.restore();
+  const calls = host.requested.slice(start).filter(row => row.method.startsWith("run."));
+  assert.deepEqual(calls.map(row => row.method), ["run.prepare", "run.prepare", "run.commit"], restored.run.message);
+  assert.notEqual(calls[0].params.lease, calls[1].params.lease);
+  assert.equal(calls[0].params.sha256, calls[1].params.sha256);
+  assert.equal(calls[1].params.lease, calls[2].params.lease);
+  assert.equal(restored.reflected?.epoch, "epoch-b");
+  assert.equal(restored.run.phase, "drawn");
+  assert.notEqual(restored.previewTicket, accepted.previewTicket);
+});
+
+test("Restore keeps the old preview frozen when the route retirement does not prove a new epoch", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  await workspace.disconnect();
+  host.onConnect = async () => ({ ...PEER });
+  await workspace.connectRemembered(PEER.fingerprint);
+  host.onValidate = async () => { throw new HostError("renderer_route_changed", "The renderer route changed."); };
+  const start = host.requested.length;
+  const stopped = await workspace.restore();
+  const calls = host.requested.slice(start).filter(row => ["run.prepare", "run.commit"].includes(row.method));
+  assert.deepEqual(calls.map(row => row.method), ["run.prepare"]);
+  assert.equal(stopped.run.phase, "restore_required");
+  assert.equal(stopped.previewTicket, null);
+  assert.equal(stopped.document?.acceptedArtifact?.id, accepted.document?.acceptedArtifact?.id);
+});
+
 test("a blackholed preview stream requires explicit same-host Restore on OpenGL and Dawn", async () => {
   for (const backend of ["opengl", "webgpu"] as const) {
     const host = new FixtureHost();

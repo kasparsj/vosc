@@ -507,7 +507,7 @@ private func verify(translated: Bool) throws {
     }
     let otherRoute = try execute("reflect", editorPublication: true)
     let previousStarts = native.startCount
-    try rejects("explicit route change retires old epoch", code: "stale_epoch") {
+    try rejects("explicit route change retires old epoch", code: "renderer_route_changed") {
         try prepare(otherRoute, lease: freshLease, editorPublication: true)
     }
     let newRoute = try execute("reflect", editorPublication: true)

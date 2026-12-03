@@ -402,7 +402,7 @@ final class Draft {
         stopValidator()
         if let renderer = renderer, renderer.editorPublication != editorPublication {
             reset()
-            throw WireError("stale_epoch", "Renderer route changed. Refresh the selected draft before restoring it")
+            throw WireError("renderer_route_changed", "The renderer route changed. Restore the accepted preview")
         }
         return try withRenderer(start: true, editorPublication: editorPublication) { child in
             guard !isFenced(lease) else { throw WireError("stale_lease", "The draft lease was fenced") }

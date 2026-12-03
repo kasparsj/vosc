@@ -1313,7 +1313,24 @@ export class Workspace {
           candidate = await this.prepareArtifact(attempt, fallback, lease);
         }
       } else {
-        candidate = await this.prepareArtifact(attempt, state, lease);
+        try {
+          candidate = await this.prepareArtifact(attempt, state, lease);
+        } catch (error) {
+          if (!attempt.restoring || !(error instanceof HostError) ||
+              error.code !== "renderer_route_changed" || error.uncertainId) throw error;
+          this.requirePreAdmission(attempt);
+          const fresh = await lease.host.rpc("reflect", {}) as ReflectedDraft | null;
+          this.requirePreAdmission(attempt);
+          if (this.lease !== lease || !lease.host.isSelected() || !fresh || !this.changedEpoch(fresh, state) ||
+              !fresh.needsRestore || fresh.lease || fresh.commitID || fresh.editorPublication !== state.editorPublication) {
+            throw error;
+          }
+          const replacement = this.receive(fresh);
+          this.requireLivePreview(replacement);
+          lease = { id: randomUUID(), host: lease.host, version: replacement, sampleSequence: 0 };
+          this.lease = lease;
+          candidate = await this.prepareArtifact(attempt, replacement, lease);
+        }
       }
       const id = candidate.token;
       if (this.cancelledBeforeCommit(attempt, candidate) ||
@@ -1378,8 +1395,8 @@ export class Workspace {
       if (!(error instanceof HostError) || !error.uncertainId) throw error;
       const receipt = await this.lookup(lease.host, id);
       if (receipt?.error) {
-        // A recovered capability miss cannot authorize a second preparation.
-        if (receipt.error.code === "hydra_tsl_unavailable") {
+        // A recovered rejection cannot authorize a second preparation.
+        if (["hydra_tsl_unavailable", "renderer_route_changed"].includes(receipt.error.code)) {
           throw new HostError("prepare_unconfirmed", receipt.error.message);
         }
         throw receipt.error;
@@ -1614,7 +1631,8 @@ export class Workspace {
   private failAttempt(attempt: Attempt, error: unknown) {
     if (!this.current(attempt)) return;
     const failure = error instanceof HostError ? error : new HostError("run_failed", "The native run failed.");
-    const phase = ["stale_epoch", "restore_required", "stale_lease", "stale_revision", "draft_state_lost"].includes(failure.code) ?
+    const phase = ["stale_epoch", "restore_required", "stale_lease", "stale_revision", "draft_state_lost",
+      "renderer_route_changed"].includes(failure.code) ?
       "restore_required" : "failed";
     if (phase === "restore_required") {
       this.acknowledged = null;
