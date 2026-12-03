@@ -4,8 +4,10 @@
 
 //--------------------------------------------------------------
 void ofApp::setup(){
-	ofSetFrameRate(frameRate);
-	ofSetVerticalSync(true);
+    if (!editorTarget) {
+        ofSetFrameRate(frameRate);
+        ofSetVerticalSync(true);
+    }
 	ofBackground(0);
     
     ofDisableArbTex();
@@ -26,7 +28,7 @@ void ofApp::setup(){
             ofSetWindowTitle(startupScene->title);
         }
         if (!oscPort && !startupScene) ofSetWindowTitle(draftPreview ? "VOSC Draft Preview" : "VOSC Shader Validation");
-        vosc.setup(oscPort, draftPreview, startupScene ? &*startupScene : nullptr, programs,
+        vosc.setup(oscPort, draftPreview, editorTarget, startupScene ? &*startupScene : nullptr, programs,
                    [this](int frame, const std::string& detail) {
             if (frame < 0) {
                 failStartup(detail);

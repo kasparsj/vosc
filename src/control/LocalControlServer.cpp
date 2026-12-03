@@ -27,6 +27,7 @@ constexpr std::size_t kMaxClients = 8;
 constexpr std::size_t kMaxInputBytes = 256U * 1024U;
 constexpr std::size_t kMaxOutputBytes = 8U * 1024U * 1024U;
 constexpr std::size_t kIoChunkBytes = 64U * 1024U;
+constexpr int kDraftReplyBytes = 256 * 1024;
 constexpr std::size_t kMaxAcceptsPerUpdate = 8;
 constexpr double kIdleTimeoutSeconds = 10.0;
 
@@ -92,6 +93,7 @@ struct LocalControlServer::Impl {
     dev_t socketDevice = 0;
     ino_t socketInode = 0;
     bool ownsSocketPath = false;
+    bool draftFrameReplies = false;
     std::vector<Client> clients;
 
     bool running() const {
@@ -155,6 +157,13 @@ struct LocalControlServer::Impl {
                 continue;
             }
 
+            if (draftFrameReplies) {
+                // Darwin's small default Unix send buffer would otherwise
+                // throttle a bounded PNG to many renderer updates.
+                const int size = kDraftReplyBytes;
+                if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) != 0)
+                    lastError = systemError("setsockopt(SO_SNDBUF)");
+            }
             Client client;
             client.fd = fd;
             client.lastIoSeconds = nowSeconds;
@@ -244,7 +253,8 @@ struct LocalControlServer::Impl {
         }
 
         const std::size_t remaining = client.output.size() - client.outputOffset;
-        const std::size_t byteCount = remaining < kIoChunkBytes ? remaining : kIoChunkBytes;
+        const std::size_t limit = draftFrameReplies ? kDraftReplyBytes : kIoChunkBytes;
+        const std::size_t byteCount = remaining < limit ? remaining : limit;
         int flags = 0;
 #if defined(MSG_NOSIGNAL)
         flags |= MSG_NOSIGNAL;
@@ -288,7 +298,7 @@ LocalControlServer::~LocalControlServer() {
     stop();
 }
 
-bool LocalControlServer::start(const std::string& absolutePath) {
+bool LocalControlServer::start(const std::string& absolutePath, [[maybe_unused]] bool draftFrameReplies) {
     stop();
     impl_->lastError.clear();
 
@@ -390,6 +400,7 @@ bool LocalControlServer::start(const std::string& absolutePath) {
             impl_->socketDevice = createdDevice;
             impl_->socketInode = createdInode;
             impl_->ownsSocketPath = true;
+            impl_->draftFrameReplies = draftFrameReplies;
             return true;
         }
     }

@@ -1,6 +1,6 @@
 # VOSC Editor
 
-The controller imports and edits fragment shader drafts. The render host opens the draft in its own native VOSC window. The controller can stage and inspect sources without a host connection.
+The controller imports and edits fragment shader drafts. After a successful Run, its Preview pane displays live frames from the paired private native renderer. The controller can stage and inspect sources without a host connection.
 
 See the [Editor backlog](BACKLOG.md) for current follow-ups and the [M1–M5 archive](archive/roadmap-m1-m5.md) for the original mockup audit and qualification reports.
 
@@ -45,6 +45,8 @@ Install `controller/VOSC Editor.app` in Applications on the controller Mac. On t
 3. Enter a controller name and request pairing. Compare the entire controller fingerprint displayed on both machines. Approve the matching request in VOSC Render Host.
 4. To reconnect, select the paired host from the discovered list. For a manual address, inspect it and choose **Connect paired host**. A changed host certificate needs explicit pairing again.
 
+For a local Mac preview, choose **This Mac** in the Render Host dialog and enter the port shown by the companion on the same Mac. Pair using the fingerprints above. The signed renderer in the same folder draws into the Editor without opening an output window. Remote hosts keep their native output window.
+
 ## Import and preview
 
 Choose a local file, pasted GLSL, a GitHub file, a GitHub repository with a ref, or a supported Shadertoy URL. The import results retain source diagnostics, original and converted source, and known digests. Use **Validate and add selected** with a paired host connected. Open a converted source directly in the editor or open the editable copy from the library. A repeated import preserves edits in the library copy.
@@ -53,19 +55,21 @@ Authorized Shadertoy imports use the API key in the local login Keychain under s
 
 ## Run and recover a native preview
 
-Open or create a GLSL draft, connect to its paired render host, and choose **Run** (⌘Return). The preview window opens on the render host. The status reports a live revision after the host confirms a draw. After a compile or link failure, use **Problems** to inspect the native log. **Jump to line** selects the reported line, opening an attempted-source snapshot when the working text has changed. The previous confirmed shader and controls keep drawing while an edit is being prepared or a mapping change is under review.
+Open or create a draft, connect to its paired Render Host, and choose **Run** (⌘Return). Preview waits for the accepted native draw, then displays live output with its backend and revision. Drag the divider or use its arrow keys to resize the pane. In a compact window, use the **Code** and **Preview** tabs. Hiding Preview suspends frame delivery while the native renderer keeps drawing. A Render Host that lacks live preview support needs an update before it can Run or Restore. Offline editing and Save remain available.
+
+After a compile or link failure, use **Problems** to inspect the native log. **Jump to line** selects the reported line. If the working text has changed, it opens the attempted source. The previous confirmed shader and controls keep drawing while an edit is being prepared or a mapping change is under review.
 
 Unchanged writable uniforms retain compatible fixed values and OSC mappings. When a mapping would change, review the candidate's fallback before applying it. Retained mappings can be staged against a compatible target for a later Run or discarded. Auto-run starts off. Enable it after the first successful manual Run and use **Pause auto-run** to stop scheduled attempts.
 
-**Restore preview** uses the accepted snapshot on its original paired host. If you connect to a different host, **Use this host** selects a destination. A separate Run sends the working source to it.
+If the connection drops, Preview freezes the last image. Reconnect to its original paired host and choose **Restore preview** to render the accepted draft again. If you connect to a different host, **Use this host** selects a destination. A separate Run sends the working source to it.
 
 ## Run a single-pass JavaScript patch
 
 Open a local JavaScript file or choose **New** and **Hydra patch**. Pair with a Render Host and
 choose **Run** to compile the patch in Editor. Triode TSL generates GLSL 330 for
 OpenGL and WGSL for WebGPU. A host that supports direct WGSL can run it without
-GLSL translation tools. Older Render Hosts keep using the compatibility compiler
-and their automatic backend selection. On WebGPU, **Generated GLSL** shows the
+GLSL translation tools. Matching Render Hosts without direct WGSL support use
+the compatibility compiler and their automatic backend selection. On WebGPU, **Generated GLSL** shows the
 companion OpenGL shader. Save keeps the working patch and the last accepted shader separately.
 Restore and standalone export use the accepted shader.
 

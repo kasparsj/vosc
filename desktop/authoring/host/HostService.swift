@@ -24,6 +24,7 @@ struct HostView {
 final class HostService {
     private let queue = DispatchQueue(label: "com.vosc.render-host.network")
     private let draftQueue = DispatchQueue(label: "com.vosc.render-host.draft")
+    private let frameQueue = DispatchQueue(label: "com.vosc.render-host.frame", qos: .userInitiated)
     private let preferences = UserDefaults.standard
     private let target: String
     private let draft: Draft
@@ -37,6 +38,8 @@ final class HostService {
     private var status = "Draft service is off"
     private var stopping = false
     private var busy = false
+    private var writingDraw = false
+    private var frameInFlight = false
     private var pendingRequests: [String: Data] = [:]
     private enum DrawKind { case run, controls }
     private struct UnconfirmedDraw {
@@ -49,6 +52,7 @@ final class HostService {
     private var uncertainRequest: UnconfirmedDraw?
     private var leaseOwner: String?
     private var previewLease: String?
+    private var leaseEditorPublication: Bool?
     private let fenceQueue = DispatchQueue(label: "com.vosc.render-host.draft-fence")
     private var fencesInFlight = 0
     private var revokedPreviewLease: String?
@@ -78,6 +82,7 @@ final class HostService {
                 self.uncertainRequest = nil
                 self.leaseOwner = nil
                 self.previewLease = nil
+                self.leaseEditorPublication = nil
                 self.revokedPreviewLease = nil
                 if revocationPending, self.bootstrap?.port != nil, self.authenticated?.port != nil {
                     self.status = "Draft service is ready"
@@ -173,6 +178,7 @@ final class HostService {
                         case .success:
                             leaseOwner = nil
                             previewLease = nil
+                            leaseEditorPublication = nil
                             revokedPreviewLease = nil
                             if uncertainRequest?.owner == fingerprint { showUnconfirmedRevocation() }
                         case .failure:
@@ -275,6 +281,9 @@ final class HostService {
     private func handle(_ session: WireSession, _ request: Request, authenticated: Bool) {
         do {
             if !authenticated {
+                guard !request.editorPublication else {
+                    throw WireError("invalid_request", "Editor publication requires the paired draft connection")
+                }
                 session.respond(success(request, try pair(request)))
                 return
             }
@@ -285,13 +294,25 @@ final class HostService {
             guard request.target == target else {
                 throw WireError("wrong_target", "The selected service identity does not match this render host")
             }
-            let key = fingerprint + ":" + request.id
+            let editorPublication = request.editorPublication
+            guard !editorPublication || session.loopbackPeer else {
+                throw WireError("editor_route_required", "Connect to This Mac over a numeric loopback address for Editor publication")
+            }
+            let prefix = fingerprint + (editorPublication ? ":local:" : ":remote:")
+            let key = prefix + request.id
+            if request.method == "frame.snapshot" || request.method == "frame.next" {
+                guard recordedReceipt(key) == nil, pendingRequests[key] == nil, uncertainRequest?.key != key else {
+                    throw WireError("id_conflict", "Request ID has different content")
+                }
+                try sendFrame(session, request, fingerprint: fingerprint)
+                return
+            }
             if request.method == "receipt.get" {
                 try request.require(["id"])
                 guard let query = request.params["id"] as? String, query.utf8.count <= 64 else {
                     throw WireError("invalid_request", "A bounded request ID is required")
                 }
-                let reference = fingerprint + ":" + query
+                let reference = prefix + query
                 if let (_, response) = recordedReceipt(reference) {
                     session.respond(success(request, ["state": "completed", "response": response]))
                 } else if pendingRequests[reference] != nil || (uncertainRequest?.key == reference && busy) {
@@ -351,26 +372,36 @@ final class HostService {
             if uncertainRequest != nil, !isFence, mutations.contains(request.method) || isSample {
                 throw WireError("prior_draw_unconfirmed", "Verify the earlier native receipt before publishing or relaying samples")
             }
+            if request.method == "validate", let route = leaseEditorPublication, route != editorPublication {
+                throw WireError("lease_owned", "The current preview lease must be fenced before changing renderer routes")
+            }
             let lease = request.params["lease"] as? String
             let previousLease = previewLease
             if request.method == "run.prepare" {
                 guard let lease = lease, UUID(uuidString: lease) != nil else {
                     throw WireError("invalid_request", "A preview lease is required")
                 }
-                guard previewLease == nil || (leaseOwner == fingerprint && previewLease == lease) else {
+                guard previewLease == nil || (leaseOwner == fingerprint && previewLease == lease &&
+                                               leaseEditorPublication == editorPublication) else {
                     throw WireError("lease_owned", "The current preview lease must be fenced before switching drafts")
                 }
                 leaseOwner = fingerprint
                 previewLease = lease
+                leaseEditorPublication = editorPublication
             } else if explicitLease.contains(request.method) || request.method == "slot.configure" || request.method == "uniform.set" {
-                guard leaseOwner == fingerprint, previewLease != nil,
+                guard leaseOwner == fingerprint, previewLease != nil, leaseEditorPublication == editorPublication,
                       (!explicitLease.contains(request.method) || lease == previewLease) else {
                     throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
                 }
             }
             let retained = mutations.contains(request.method)
             let draw = drawKind(request.method)
-            if isFence { fencesInFlight += 1 } else { busy = true }
+            if isFence {
+                fencesInFlight += 1
+            } else {
+                busy = true
+                writingDraw = draw != nil
+            }
             if retained { pendingRequests[key] = request.bytes }
             let operationQueue = isFence ? fenceQueue : draftQueue
             let previousUncertain = isFence ? nil : uncertainRequest
@@ -378,7 +409,7 @@ final class HostService {
                 let response: WireObject
                 let uncertain: Bool
                 do {
-                    let result = try isFence ? draft.fence(request) : draft.execute(request)
+                    let result = try isFence ? draft.fence(request) : draft.execute(request, editorPublication: editorPublication)
                     response = success(request, result)
                     uncertain = false
                 } catch {
@@ -391,7 +422,12 @@ final class HostService {
                         retireUncertain(previous, response: drawResponse(previous.id, outcome))
                     }
                     let accepted = response["ok"] as? Bool == true
-                    if isFence { fencesInFlight -= 1 } else { busy = false }
+                    if isFence {
+                        fencesInFlight -= 1
+                    } else {
+                        busy = false
+                        writingDraw = false
+                    }
                     pendingRequests.removeValue(forKey: key)
                     let failedInitialPrepare = request.method == "run.prepare" && !accepted &&
                         previousLease == nil && revokedPreviewLease != lease
@@ -400,6 +436,7 @@ final class HostService {
                         if revokedPreviewLease == lease { revokedPreviewLease = nil }
                         leaseOwner = nil
                         previewLease = nil
+                        leaseEditorPublication = nil
                     }
                     if uncertain, let draw = draw {
                         uncertainRequest = UnconfirmedDraw(key: key, id: request.id, owner: fingerprint,
@@ -414,6 +451,66 @@ final class HostService {
             }
         } catch {
             session.respond(failure(request, error))
+        }
+    }
+
+    private func sendFrame(_ session: WireSession, _ request: Request, fingerprint: String) throws {
+        let ownsLease = {
+            self.leaseOwner == fingerprint && self.previewLease != nil &&
+                self.previewLease == request.params["lease"] as? String && self.revokedPreviewLease == nil &&
+                self.leaseEditorPublication == request.editorPublication
+        }
+        guard ownsLease() else {
+            throw WireError("stale_lease", "This paired controller does not own the requested preview lease")
+        }
+        guard !frameInFlight, !writingDraw, fencesInFlight == 0, uncertainRequest == nil else {
+            throw WireError("busy", "The draft is settling or a frame is already in flight")
+        }
+        let source = try draft.snapshotSource(request)
+        let credit: String?
+        if request.method == "frame.next" {
+            guard let value = request.params["credit"] as? String, UUID(uuidString: value) != nil else {
+                throw WireError("invalid_request", "A live frame credit must be a UUID")
+            }
+            credit = value
+        } else {
+            credit = nil
+        }
+        let admitted = DispatchTime.now().uptimeNanoseconds
+        frameInFlight = true
+        frameQueue.async { [self] in
+            let outcome = Result {
+                var frame = try source.capture(credit: credit, admitted: admitted) { draft.ownsSnapshot(source) }
+                if credit != nil {
+                    frame["hostTiming"] = ["admittedMs": Double(admitted) / 1_000_000,
+                                           "relayedMs": Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000]
+                }
+                let encoded = try JSONSerialization.data(withJSONObject: success(request, frame),
+                                                         options: [.withoutEscapingSlashes])
+                guard encoded.count + 1 <= previewFrameLimit else {
+                    throw WireError("frame_omitted", "The frame exceeds the paired record limit")
+                }
+                return encoded
+            }
+            queue.async { [self] in
+                guard sessions[session.id] === session, approved[fingerprint] != nil else {
+                    frameInFlight = false
+                    return
+                }
+                guard ownsLease(), !writingDraw, fencesInFlight == 0, uncertainRequest == nil,
+                      draft.ownsSnapshot(source) else {
+                    frameInFlight = false
+                    session.respond(failure(request, WireError("stale_frame", "The accepted draw changed during capture")))
+                    return
+                }
+                switch outcome {
+                case .success(let encoded):
+                    session.respond(encoded: encoded) { self.frameInFlight = false }
+                case .failure(let error):
+                    frameInFlight = false
+                    session.respond(failure(request, error))
+                }
+            }
         }
     }
 
@@ -475,7 +572,8 @@ final class HostService {
             guard let rpcPort = authenticated?.port?.rawValue else {
                 throw WireError("not_ready", "Authenticated draft listener is still starting")
             }
-            return ["role": "draft", "target": target, "version": wireVersion, "rpcPort": rpcPort]
+            return ["role": "draft", "target": target, "version": wireVersion, "rpcPort": rpcPort,
+                    "editorPublication": editorPublicationMode]
         }
         guard request.target == target else {
             throw WireError("wrong_target", "Verify the render host identity before pairing")

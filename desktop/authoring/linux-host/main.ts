@@ -145,7 +145,7 @@ async function serve(stateDirectory: string, values: {
     clearAdminSocket(socketPath);
     const transport = host = await startTransport({
       bind, bootstrapPort, rpcPort, stateDirectory,
-      dispatch: (request, peer) => dispatch(service => service.dispatch(request, peer)),
+      dispatch: (request, peer, afterReply) => dispatch(service => service.dispatch(request, peer, afterReply)),
       onRevoke: peer => dispatch(service => service.revoke(peer)),
       onLost: error => {
         process.stderr.write(message(error) + "\n");

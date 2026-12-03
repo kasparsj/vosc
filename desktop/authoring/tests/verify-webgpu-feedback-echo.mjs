@@ -205,6 +205,21 @@ export async function verifyFeedbackEcho(editor, host, h, mode) {
     const file = await png(label, encoded);
     const comparisons = expected ? await comparePixels(file, label, expected, tolerance, pixels) : [];
     const saved = { ...file, status: native, ...current, width, height, pixels, comparisons, tolerance };
+    if (mode === "direct-held") {
+      const snapshot = await until("still of held Feedback Echo", async () => {
+        const result = await request("draft_snapshot", {
+          lease: current.activation.lease, commit_id: current.activation.commit_id, revision: current.revision,
+        });
+        return result.state === "pending" ? null : result;
+      });
+      assert.equal(snapshot.state, "frame");
+      assert.deepEqual([snapshot.lease, snapshot.commit_id, snapshot.revision, snapshot.frame, snapshot.backend],
+        [current.activation.lease, current.activation.commit_id, current.revision, current.frame, "webgpu"]);
+      assert.deepEqual([snapshot.width, snapshot.height], [240, 180]);
+      assert.deepEqual(frameFrom(await request("get_scene")), current);
+      const { data_base64: snapshotPng, ...identity } = snapshot;
+      saved.snapshot = { ...identity, ...await png(label + "-still", snapshotPng) };
+    }
     evidence.captures[label] = saved;
     return saved;
   }

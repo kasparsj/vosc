@@ -8,6 +8,7 @@
 #include "../input/Inputs.hpp"
 #include <set>
 #include <deque>
+#include <future>
 #include <map>
 #include <optional>
 #ifdef VOSC_WEBGPU_M1
@@ -38,8 +39,8 @@ public:
     void noteExternalSample() { ++externalEpoch; }
     void noteControlAdmission() { ++configurationEpoch; }
     void beforeLegacyControl(bool inputSample);
-    void enableDraftPreview() { draftPreview = true; }
-    void enableDraftValidation() { draftValidation = true; }
+    void enableDraftPreview(bool editorTarget = false) { draftPreview = true; draftEditorTarget = editorTarget; }
+    void enableDraftValidation(bool editorTarget = false) { draftValidation = true; draftEditorTarget = editorTarget; }
     void interruptTrial();
     bool canBeginSceneReplay() const { return !trial && pendingCount() == 0 && queued.empty() && captures.empty(); }
     uint64_t configurationSerial() const { return revision ^ (configurationEpoch << 32); }
@@ -214,12 +215,68 @@ private:
         std::vector<std::string> expectedBindings;
     };
     bool draftPreview = false;
+    bool draftEditorTarget = false;
+    bool draftEditorGlLost = false;
     bool draftValidation = false;
     std::unique_ptr<DraftCandidate> draftCandidate;
     DraftDraw draftDraw;
     std::string queuedDraftCommit;
     std::set<std::string> fencedDraftLeases;
     ofJson draftActivation;
+    struct DraftFrameFence {
+        std::string lease, commit;
+        uint64_t revision;
+    };
+    struct DraftSnapshot : DraftFrameFence {
+        double expiresAt;
+        ofJson result;
+    };
+    struct DraftLiveCredit : DraftFrameFence {
+        std::string credit;
+        uint64_t afterFrame;
+        double admittedAt, expiresAt;
+        enum class Stage { awaitingDraw, glReadback, dawnReadback, encoding, ready };
+        Stage stage = Stage::awaitingDraw;
+        uint64_t draw = 0, context = 0;
+        double drawnAt = 0;
+        bool obsolete = false;
+        std::string outcome = "pending";
+    };
+    struct DraftGlReadback {
+        GLuint buffer = 0, framebuffer = 0, color = 0;
+        GLsync fence = nullptr;
+        int width = 0, height = 0, colorWidth = 0, colorHeight = 0;
+    };
+    std::string draftRendererEpoch;
+    std::optional<DraftSnapshot> draftSnapshot;
+    std::optional<DraftLiveCredit> draftCredit;
+    std::deque<std::string> recentDraftCredits;
+    std::string liveFrameDirectory;
+    DraftGlReadback draftGlReadback;
+    std::future<ofJson> liveFrameEncoder;
+    bool previewEncoderInitialized = false;
+    struct DraftDrawStamp { uint64_t frame, sample; double timeMs; };
+    struct DraftFrameTiming {
+        std::array<DraftDrawStamp, 2048> draws{};
+        uint64_t count = 0, credits = 0, scheduled = 0, encoded = 0;
+        uint64_t omitted = 0, deliveryFailed = 0, discarded = 0;
+    };
+    std::unique_ptr<DraftFrameTiming> draftFrameTiming;
+    bool matchesDraftSnapshot(const DraftFrameFence& snapshot) const;
+    DraftFrameFence draftFrameFence(const ofJson& params) const;
+    ofJson requestDraftSnapshot(const ofJson& params);
+    ofJson requestDraftCredit(const ofJson& params);
+    ofJson draftCreditStatus(const ofJson& params) const;
+    void captureDraftSnapshot(bool coherent, uint64_t draw, bool webGpu);
+    void startDraftCreditDraw(uint64_t draw, bool webGpu);
+    void noteDraftPreviewDraw(uint64_t draw, bool webGpu);
+    ofJson draftTiming(const ofJson& params) const;
+    void pollDraftCredit();
+    void finishDraftCredit(std::string outcome);
+    void omitDraftCredit();
+    void clearDraftCredit();
+    void submitGlDraftReadback();
+    void closeDraftReadback();
     uint64_t draftSampleSequence = 0;
     std::optional<Receipt> draftCommitReceipt;
     std::optional<Receipt> draftControlReceipt;

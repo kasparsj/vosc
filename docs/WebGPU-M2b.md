@@ -194,7 +194,7 @@ sed -e 's/com\.vosc\.render-host\.identity\.p256\.v1/org.vosc.webgpu-m2b2-qualif
     desktop/authoring/host/HostIdentity.swift > "$test_identity"
 host_launcher="$test_host/Contents/MacOS/verify-webgpu-m2b2-host"
 xcrun swiftc -o "$host_launcher" \
-  desktop/authoring/host/{Wire,HostService,DraftRenderer,Draft}.swift \
+  desktop/authoring/host/{Wire,HostService,DraftRenderer,DraftFrameSource,Draft}.swift \
   "$test_identity" desktop/authoring/tests/webgpu-m2b2/main.swift
 codesign --force --sign - "$test_host"
 ```

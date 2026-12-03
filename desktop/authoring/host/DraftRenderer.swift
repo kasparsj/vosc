@@ -1,6 +1,7 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import Security
 
 private let sourceLimit = 128 * 1024
 private let vertexAssets = [
@@ -33,6 +34,7 @@ struct Fragment {
 
 final class DraftRenderer {
     let process: Process
+    let editorPublication: Bool
     private(set) var supportsDraftWgsl = false
     private(set) var supportsDraftWebgpuAuto = false
     private(set) var supportsDraftWebgpuTranslation = false
@@ -44,7 +46,12 @@ final class DraftRenderer {
     private let logPath: URL
     private let log: FileHandle
 
-    init(validation: Bool) throws {
+    init(validation: Bool, epoch: String? = nil, editorPublication: Bool = false) throws {
+        let draftPreview = !validation
+        guard !draftPreview || epoch != nil else {
+            throw WireError("renderer_startup", "Private preview requires a renderer epoch")
+        }
+        self.editorPublication = editorPublication
         let bundle = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("vosc.app")
         let binary = bundle.appendingPathComponent("Contents/MacOS/vosc")
         let stock = bundle.appendingPathComponent("Contents/Resources/data", isDirectory: true)
@@ -52,6 +59,7 @@ final class DraftRenderer {
         guard manager.isExecutableFile(atPath: binary.path) else {
             throw WireError("renderer_missing", "Install vosc.app beside VOSC Render Host.app before enabling previews")
         }
+        if editorPublication { try Self.verifyEditorRenderer(bundle, executable: binary) }
         let root = URL(fileURLWithPath: "/tmp/vosc-draft-\(UUID().uuidString.lowercased())", isDirectory: true)
         let data = root.appendingPathComponent("data", isDirectory: true)
         try manager.createDirectory(at: root, withIntermediateDirectories: false,
@@ -77,11 +85,14 @@ final class DraftRenderer {
             throw error
         }
         process.executableURL = binary
-        process.arguments = ["--draft-data-root", data.path, "--size", validation ? "160x120" : "640x480", "--fps", "30"]
-        if !validation { process.arguments?.append(contentsOf: ["--draft-preview"]) }
+        process.arguments = ["--draft-data-root", data.path, "--size",
+                             draftPreview || editorPublication ? "640x480" : "160x120", "--fps", "30"]
+        if draftPreview { process.arguments?.append("--draft-preview") }
+        if editorPublication { process.arguments?.append("--draft-editor-target") }
         process.currentDirectoryURL = root
         let inherited = ProcessInfo.processInfo.environment
         var env = inherited.filter { !$0.key.hasPrefix("VOSC_") }
+        if draftPreview { env["VOSC_DRAFT_RENDERER_EPOCH"] = epoch }
         if !validation, let testTime = inherited["VOSC_DRAFT_WEBGPU_TEST_TIME"] {
             env["VOSC_DRAFT_WEBGPU_TEST_TIME"] = testTime
             env["VOSC_DRAFT_WEBGPU_TEST_HOLD"] = inherited["VOSC_DRAFT_WEBGPU_TEST_HOLD"]
@@ -112,11 +123,16 @@ final class DraftRenderer {
             }
             if !validation {
                 guard ["draft_prepare", "draft_commit", "draft_cancel", "draft_fence", "draft_sample", "draft_callback",
-                       "draft_configure_slot", "draft_bind_uniform"].allSatisfy(operations.contains) else {
-                    throw WireError("renderer_capabilities", "Install the matching VOSC renderer to run draft transactions")
+                       "draft_configure_slot", "draft_bind_uniform", "draft_snapshot", "draft_frame_next"].allSatisfy(operations.contains) else {
+                    throw WireError("renderer_capabilities", "Install the matching VOSC renderer to run drafts with inline preview")
                 }
             }
             let features = capabilities["features"] as? WireObject
+            let editorTarget = features?["draft_editor_target"] as? NSNumber
+            let hasEditorTarget = editorTarget.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            guard editorPublication == hasEditorTarget else {
+                throw WireError("renderer_capabilities", "Install the matching signed vosc.app beside VOSC Render Host.app for This Mac preview")
+            }
             if let wgsl = features?["draft_wgsl"] as? NSNumber {
                 supportsDraftWgsl = CFGetTypeID(wgsl) == CFBooleanGetTypeID() && wgsl.boolValue
             }
@@ -144,6 +160,36 @@ final class DraftRenderer {
 
     deinit { stop() }
 
+    private static func verifyEditorRenderer(_ bundleURL: URL, executable: URL) throws {
+        let flags = SecCSFlags()
+        let identifier = "cc.openFrameworks.vosc"
+        var host: SecCode?
+        var hostStatic: SecStaticCode?
+        var renderer: SecStaticCode?
+        var requirement: SecRequirement?
+        let source = "anchor apple generic and identifier \"\(identifier)\""
+        let validation = SecCSFlags(rawValue: UInt32(kSecCSStrictValidate | kSecCSCheckAllArchitectures))
+        func team(_ code: SecStaticCode) -> String? {
+            var info: CFDictionary?
+            let signing = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation))
+            guard SecCodeCopySigningInformation(code, signing, &info) == errSecSuccess else { return nil }
+            return (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String
+        }
+        guard let bundle = Bundle(url: bundleURL), bundle.bundleIdentifier == identifier,
+              bundle.executableURL?.standardizedFileURL == executable.standardizedFileURL,
+              SecCodeCopySelf(flags, &host) == errSecSuccess, let host = host,
+              SecCodeCopyStaticCode(host, flags, &hostStatic) == errSecSuccess, let hostStatic = hostStatic,
+              let hostTeam = team(hostStatic), !hostTeam.isEmpty,
+              SecStaticCodeCreateWithPath(bundleURL as CFURL, flags, &renderer) == errSecSuccess,
+              let renderer = renderer,
+              SecRequirementCreateWithString(source as CFString, flags, &requirement) == errSecSuccess,
+              let requirement = requirement,
+              SecStaticCodeCheckValidity(renderer, validation, requirement) == errSecSuccess,
+              team(renderer) == hostTeam else {
+            throw WireError("renderer_identity", "Install the matching signed vosc.app beside VOSC Render Host.app for This Mac preview")
+        }
+    }
+
     func stop() {
         if process.isRunning {
             process.terminate()
@@ -161,6 +207,78 @@ final class DraftRenderer {
             throw WireError("renderer_protocol", "Native renderer did not return a query result")
         }
         return data
+    }
+
+    func waitLiveFrame(_ credit: String, until: UInt64, isCurrent: () -> Bool) throws -> WireObject {
+        let path = root.appendingPathComponent("preview-\(credit).json").path
+        let directory = open(root.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else {
+            throw WireError("renderer_transport", "Could not observe the private live frame directory")
+        }
+        defer { close(directory) }
+        let watcher = kqueue()
+        guard watcher >= 0 else {
+            throw WireError("renderer_transport", "Could not create the private live frame observer")
+        }
+        defer { close(watcher) }
+        var registration = kevent(ident: UInt(directory), filter: Int16(EVFILT_VNODE),
+                                  flags: UInt16(EV_ADD | EV_CLEAR), fflags: UInt32(NOTE_WRITE), data: 0, udata: nil)
+        guard kevent(watcher, &registration, 1, nil, 0, nil) == 0 else {
+            throw WireError("renderer_transport", "Could not watch for private live frame publication")
+        }
+        while DispatchTime.now().uptimeNanoseconds < until {
+            guard isCurrent() else {
+                throw WireError("stale_frame", "The accepted draw changed during capture")
+            }
+            let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            if descriptor < 0 {
+                if errno == ENOENT {
+                    // The atomic rename wakes this frame relay. Periodically recheck ownership even without a publication.
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    guard now < until else { break }
+                    var timeout = timespec(tv_sec: 0, tv_nsec: Int(min(until - now, 20_000_000)))
+                    var event = Darwin.kevent()
+                    let count = kevent(watcher, nil, 0, &event, 1, &timeout)
+                    if (count < 0 && errno != EINTR) || (count > 0 && event.flags & UInt16(EV_ERROR) != 0) {
+                        throw WireError("renderer_transport", "The private live frame observer failed")
+                    }
+                    continue
+                }
+                if errno == EINTR { continue }
+                throw WireError("renderer_protocol", "Could not open the private live frame")
+            }
+            defer {
+                close(descriptor)
+                _ = unlink(path)
+            }
+            var information = stat()
+            guard fstat(descriptor, &information) == 0,
+                  (information.st_mode & S_IFMT) == S_IFREG, information.st_uid == getuid(),
+                  information.st_size > 0 else {
+                throw WireError("renderer_protocol", "The private live frame is not an owned regular file")
+            }
+            guard information.st_size <= previewFrameLimit else {
+                throw WireError("frame_omitted", "The private live frame exceeds its size limit")
+            }
+            var bytes = Data(count: Int(information.st_size) + 1)
+            let count = try bytes.withUnsafeMutableBytes { buffer -> Int in
+                var offset = 0
+                while offset < buffer.count {
+                    let size = read(descriptor, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                    if size < 0, errno == EINTR { continue }
+                    guard size >= 0 else { throw WireError("renderer_transport", "Could not read the private live frame") }
+                    if size == 0 { break }
+                    offset += size
+                }
+                return offset
+            }
+            guard count == information.st_size,
+                  let value = try? JSONSerialization.jsonObject(with: Data(bytes.prefix(count))) as? WireObject else {
+                throw WireError("renderer_protocol", "The private live frame is unreadable")
+            }
+            return value
+        }
+        throw WireError("renderer_timeout", "Native frame did not complete before the request deadline")
     }
 
     func mutate(_ method: String, _ params: WireObject, id: String = UUID().uuidString,

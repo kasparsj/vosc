@@ -23,6 +23,7 @@ final class DraftRenderer {
 
     fileprivate static var fixture: FeedbackRenderer!
     let process = ProcessState()
+    let editorPublication: Bool
     var supportsDraftWgsl: Bool { Self.fixture.supportsWgsl }
     var supportsDraftWebgpuAuto: Bool { Self.fixture.supportsWebgpuAuto }
     var supportsDraftWebgpuTranslation: Bool { Self.fixture.supportsTranslation }
@@ -30,15 +31,24 @@ final class DraftRenderer {
     var supportsDraftHydraSelfFeedback: Bool { Self.fixture.supportsFeedback }
     var supportsDraftHydraTslWgsl: Bool { Self.fixture.supportsDirectHydra }
 
-    init(validation: Bool) throws {
+    init(validation: Bool, epoch: String? = nil, editorPublication: Bool = false) throws {
         precondition(!validation)
+        self.editorPublication = editorPublication
         Self.fixture.startCount += 1
     }
     func stop() { process.isRunning = false }
 
-    func query(_ method: String) throws -> WireObject {
+    func query(_ method: String, _ params: WireObject = [:], until: UInt64? = nil) throws -> WireObject {
+        if let frameQuery = Self.fixture.frameQuery, method != "get_scene" {
+            return try frameQuery(method, params, until)
+        }
         precondition(method == "get_scene")
         return Self.fixture.scene
+    }
+
+    func waitLiveFrame(_ credit: String, until: UInt64, isCurrent: () -> Bool) throws -> WireObject {
+        guard let liveRead = Self.fixture.liveRead else { preconditionFailure("Missing live read fixture") }
+        return try liveRead(credit, until)
     }
 
     func mutate(_ method: String, _ params: WireObject, id: String = UUID().uuidString,
@@ -83,6 +93,8 @@ private final class FeedbackRenderer {
     var startCount = 0
     var prepareBackend: String? = "webgpu"
     var prepareParams: WireObject = [:]
+    var frameQuery: ((String, WireObject, UInt64?) throws -> WireObject)?
+    var liveRead: ((String, UInt64) throws -> WireObject)?
     private var translationIdentity: WireObject = [:]
     var edit: Edit?
     var dropReply = false
@@ -140,7 +152,9 @@ private final class FeedbackRenderer {
             result = ["lease": params["lease"]!, "self_feedback": drawn]
             if sample {
                 sequence = wireInt(params["sequence"])!
-                next["draft_slots"] = ["input": wireNumber(params["value"])!]
+                let drawn = Double(Float(wireNumber(params["value"])!))
+                let decoded = try JSONSerialization.jsonObject(with: Data(String(drawn).utf8), options: [.fragmentsAllowed])
+                next["draft_slots"] = ["input": decoded]
                 result["sequence"] = sequence
             } else {
                 let component = (params["components"] as! [WireObject])[0]
@@ -201,16 +215,16 @@ private func verify(translated: Bool) throws {
     defer { draft.reset() }
     var requestNumber = 0
     func execute(_ method: String, _ state: WireObject = [:], _ params: WireObject = [:],
-                 id: String? = nil) throws -> WireObject {
+                 id: String? = nil, editorPublication: Bool = false) throws -> WireObject {
         requestNumber += 1
         var wire: WireObject = ["id": id ?? "request-\(requestNumber)", "version": 1, "method": method,
                                 "params": params]
         wire["epoch"] = state["epoch"]
         wire["revision"] = state["revision"]
-        return try draft.execute(Request(JSONSerialization.data(withJSONObject: wire)))
+        return try draft.execute(Request(JSONSerialization.data(withJSONObject: wire)), editorPublication: editorPublication)
     }
     func prepare(_ state: WireObject, lease: String = lease, override: WireObject = [:],
-                 withProfile: Bool = true) throws -> WireObject {
+                 withProfile: Bool = true, editorPublication: Bool = false) throws -> WireObject {
         var params: WireObject = [
             "source": source.base64EncodedString(), "sha256": sourceDigest,
             "lease": lease, "documentId": "ef0a9cc5-5cd9-4725-9c96-682f370b74b3",
@@ -220,10 +234,12 @@ private func verify(translated: Bool) throws {
         if translated && withProfile { params["translationProfile"] = feedbackProfile }
         if !translated { params["language"] = "wgsl" }
         params.merge(override) { _, new in new }
-        return try execute("run.prepare", state, params)
+        return try execute("run.prepare", state, params, editorPublication: editorPublication)
     }
-    func commit(_ prepared: WireObject, _ id: String, lease: String = lease) throws -> WireObject {
-        try execute("run.commit", prepared, ["lease": lease, "token": prepared["token"]!], id: id)
+    func commit(_ prepared: WireObject, _ id: String, lease: String = lease,
+                editorPublication: Bool = false) throws -> WireObject {
+        try execute("run.commit", prepared, ["lease": lease, "token": prepared["token"]!], id: id,
+                    editorPublication: editorPublication)
     }
     func retained(_ accepted: WireObject) throws {
         let reflected = try execute("reflect")
@@ -233,6 +249,10 @@ private func verify(translated: Bool) throws {
     }
 
     let cold = try execute("reflect")
+    let coldLoopback = try execute("health", editorPublication: true)
+    check(cold["editorPublication"] == nil && coldLoopback["editorPublication"] as? Bool == true,
+          "Only the loopback route may advertise editor publication")
+    check(native.startCount == 0, "Passive cold reads must not start a child")
     check(cold["hydraSelfFeedback"] as? Bool == true, "Host profile must be advertised before preparation")
     check(cold["hydraTslWgsl"] as? Bool == true, "Host direct Hydra support must be advertised before renderer startup")
     check(native.mutations.isEmpty, "Cold reflection must not mutate native renderer")
@@ -352,6 +372,13 @@ private func verify(translated: Bool) throws {
     let accepted = try commit(first, "first")
     check(native.recoveries == 1, "Initial commit did not use recovered receipt")
     check(wireInt((accepted["selfFeedback"] as? WireObject)?["step"]) == 1, "Initial step must be 1")
+    let coldOtherRoute = try execute("reflect", editorPublication: true)
+    check(coldOtherRoute["editorPublication"] as? Bool == true && coldOtherRoute["needsRestore"] as? Bool == true,
+          "A lease on the other route must reflect as cold")
+    check(coldOtherRoute["commitID"] == nil && coldOtherRoute["selfFeedback"] == nil &&
+          (coldOtherRoute["slots"] as? [WireObject])?.isEmpty == true,
+          "A passive other-route read leaked active draw or control state")
+    try retained(accepted)
     if !translated {
         native.supportsDirectHydra = false
         let mutations = native.mutations
@@ -405,13 +432,14 @@ private func verify(translated: Bool) throws {
     native.edit = nil
     native.dropReply = true
     var beforeRecoveries = native.recoveries
-    let sampled = try execute("sample", accepted, ["lease": lease, "sequence": 9, "slot": "input", "value": 0.5], id: "lost-sample")
+    let sampled = try execute("sample", accepted, ["lease": lease, "sequence": 9, "slot": "input", "value": 0.03], id: "lost-sample")
     check(wireInt(native.scene["draft_sample_sequence"]) == 9, "Sample must publish before reply drops")
     check(native.recoveries - beforeRecoveries == 1, "Sample must recover the exact receipt")
     let recoveredSample = try draft.recoverMutation("lost-sample")
     check((recoveredSample?["receipt"] as? WireObject)?["id"] as? String == "lost-sample", "Sample receipt ID")
     check(native.mutations.filter { $0 == "lost-sample" }.count == 1, "Recovering a sample must not replay it")
-    check((sampled["samples"] as? WireObject)?["input"] as? Double == 0.5, "Sample should update reflected slot")
+    let observedSample = wireNumber((sampled["samples"] as? WireObject)?["input"])
+    check(observedSample.map(Float.init) == Float(0.03), "Sample should update the native Float slot")
     let fixed: WireObject = ["name": "gain", "component": 0, "mode": "fixed", "value": 0.75]
     let mapped: WireObject = ["name": "gain", "component": 0, "mode": "range", "slot": "input", "low": 0, "high": 1]
     let badControl: [Edit] = [
@@ -477,8 +505,64 @@ private func verify(translated: Bool) throws {
         let restored = try commit(pinned, "restore", lease: freshLease)
         check(wireInt((restored["selfFeedback"] as? WireObject)?["step"]) == 1, "Restore must begin at step 1")
     }
+    let otherRoute = try execute("reflect", editorPublication: true)
+    let previousStarts = native.startCount
+    try rejects("explicit route change retires old epoch", code: "renderer_route_changed") {
+        try prepare(otherRoute, lease: freshLease, editorPublication: true)
+    }
+    let newRoute = try execute("reflect", editorPublication: true)
+    check(newRoute["epoch"] as? String != otherRoute["epoch"] as? String, "Route change must replace the renderer epoch")
+    check(native.startCount == previousStarts, "Passive read or route retirement launched a new child")
+    let localRun = try prepare(newRoute, lease: freshLease, editorPublication: true)
+    check(native.startCount == previousStarts + 1, "A fresh explicit local Run did not start its child")
+    let localCommit = try commit(localRun, "local-route-commit", lease: freshLease, editorPublication: true)
+    check(localCommit["editorPublication"] as? Bool == true, "Accepted local Run lost its publication route")
+    let passiveRemote = try execute("health")
+    check(passiveRemote["editorPublication"] == nil && passiveRemote["needsRestore"] as? Bool == true,
+          "Remote health may not read the integrated route")
     print("PASS Swift \(translated ? "translated Hydra" : "native WGSL") feedback host: \(malformed.count) malformed commit variants, \(badControl.count * 2) rejected control receipts, recovered Run, control and sample, pending sample fence, and lease sequence continuity")
+}
+
+private func verifyDeliveryTimeout() throws {
+    let fixture = FeedbackRenderer()
+    DraftRenderer.fixture = fixture
+    let child = try DraftRenderer(validation: false)
+    let source = DraftFrameSource(child: child, target: "test", epoch: "epoch", lease: lease,
+                                  commitID: "preview", revision: 3, backend: "opengl", firstDraw: 7)
+    let credit = "3a394b34-566d-4c79-b7fe-ed573f4684e1"
+    let admitted: UInt64 = 10
+    let params: WireObject = ["lease": lease, "commit_id": "preview", "revision": 3, "credit": credit]
+    let cases: [(String, String, String)] = [
+        ("delivery_failed", credit, "frame_delivery_failed"),
+        ("delivery_failed", "retired-credit", "stale_frame"),
+        ("pending", credit, "renderer_timeout"),
+        ("unknown_method", credit, "renderer_timeout"),
+        ("renderer_timeout", credit, "renderer_timeout"),
+        ("frame_unavailable", credit, "frame_unavailable"),
+    ]
+    fixture.liveRead = { readCredit, deadline in
+        check(readCredit == credit && deadline == admitted + 500_000_000, "Live sidecar deadline or credit changed")
+        throw WireError("renderer_timeout", "Missing sidecar")
+    }
+    for (state, reportedCredit, expected) in cases {
+        var probes = 0
+        fixture.frameQuery = { method, actual, deadline in
+            check(NSDictionary(dictionary: actual).isEqual(to: params), "Native query must keep the exact live fence")
+            if method == "draft_frame_next" { return ["state": "pending"] }
+            check(method == "draft_frame_status", "Unexpected live frame recovery query")
+            check(deadline == admitted + 550_000_000, "Status probe exceeded its fixed deadline")
+            probes += 1
+            if ["delivery_failed", "pending"].contains(state) { return ["state": state, "credit": reportedCredit] }
+            throw WireError(state, "Native status failure")
+        }
+        try rejects("status \(state)", code: expected) {
+            try source.capture(credit: credit, admitted: admitted, isCurrent: { true })
+        }
+        check(probes == 1, "A missing live frame must issue at most one status probe")
+    }
+    print("PASS Swift Host live-frame status preserves exact fences and reports delivery failure separately from timeouts")
 }
 
 try verify(translated: false)
 try verify(translated: true)
+try verifyDeliveryTimeout()

@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from "electron";
 import type { AuthoringAPI, FileCommand } from "./contracts";
 
 const api: AuthoringAPI = {
+  platform: process.platform,
   stageFile: () => ipcRenderer.invoke("import:file"),
   stagePaste: (source) => ipcRenderer.invoke("import:paste", source),
   stageGitHubFile: (url) => ipcRenderer.invoke("import:github-file", url),
@@ -22,6 +23,14 @@ const api: AuthoringAPI = {
   disconnect: () => ipcRenderer.invoke("host:disconnect"),
   workspace: () => ipcRenderer.invoke("draft:workspace"),
   reflect: () => ipcRenderer.invoke("draft:reflect"),
+  requestPreviewFrame: (ticket, credit) => ipcRenderer.invoke("draft:preview-frame", ticket, credit),
+  settlePreviewFrame: (ticket, credit, draw) => ipcRenderer.invoke("draft:preview-settle", ticket, credit, draw),
+  onPreviewWindowVisibility: listener => {
+    const forward = (_event: Electron.IpcRendererEvent, visible: boolean) => listener(visible);
+    ipcRenderer.on("draft:preview-visible", forward);
+    return () => { ipcRenderer.removeListener("draft:preview-visible", forward); };
+  },
+  previewOscDiagnostics: () => ipcRenderer.invoke("draft:preview-osc-timings"),
   runDraft: (mode = "manual") => ipcRenderer.invoke("draft:run", mode),
   approveRun: token => ipcRenderer.invoke("draft:approve-run", token),
   cancelRun: (token, automaticOnly) => ipcRenderer.invoke("draft:cancel-run", token, automaticOnly),

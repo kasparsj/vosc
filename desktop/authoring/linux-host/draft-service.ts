@@ -1,8 +1,9 @@
 import type { Draft } from "./draft";
-import { requireFields, WireError, type WireRequest } from "./transport";
+import { isPreviewFrameRequest, previewFrameLimit, requireFields, WireError, type AfterReply, type WireRequest } from "./transport";
 
 type Row = Record<string, unknown>;
-type DraftState = Pick<Draft, "execute" | "fence" | "revoke" | "recoverMutation" | "completedMutation" | "reset" | "onReset">;
+type DraftState = Pick<Draft, "execute" | "captureFrame" | "fence" | "revoke" | "recoverMutation" |
+  "completedMutation" | "reset" | "onReset">;
 type Outcome = Exclude<ReturnType<Draft["completedMutation"]>, undefined>;
 type DrawKind = "run" | "controls";
 type Operation = {
@@ -12,6 +13,7 @@ type Operation = {
   bytes: string;
   epoch: number;
   revoked: boolean;
+  draw?: DrawKind;
 };
 type Uncertain = Operation & { draw: DrawKind };
 type Recorded = { peer: string; bytes: string; outcome: Outcome };
@@ -60,6 +62,7 @@ function result(outcome: Outcome) {
 export class DraftService {
   private epoch = 0;
   private normal?: Operation;
+  private frameInFlight = false;
   private fences = 0;
   private fenceQueue: Promise<unknown> = Promise.resolve();
   private lease?: Lease;
@@ -110,13 +113,19 @@ export class DraftService {
     });
   }
 
-  async dispatch(request: WireRequest, peer: string): Promise<Row> {
+  async dispatch(request: WireRequest, peer: string, afterReply?: AfterReply): Promise<Row> {
     if (request.target !== this.target) {
       throw new WireError("wrong_target", "The selected service identity does not match this render host");
     }
     if (request.method === "receipt.get") return this.receipt(request, peer);
-
     const key = peer + ":" + request.id;
+    if (isPreviewFrameRequest(request.method)) {
+      if (this.recorded(key) || this.inFlight.has(key) || this.uncertain?.key === key) {
+        throw new WireError("id_conflict", "Request ID has different content");
+      }
+      return this.capture(request, peer, afterReply);
+    }
+
     const bytes = stableJSON(request);
     const retained = this.recorded(key);
     if (retained) {
@@ -148,8 +157,8 @@ export class DraftService {
 
     const initial = this.lease;
     const lease = this.admitLease(request, peer);
-    const operation = { id: request.id, key, peer, bytes, epoch: this.epoch, revoked: false };
     const draw = drawKind(request.method);
+    const operation = { id: request.id, key, peer, bytes, epoch: this.epoch, revoked: false, draw };
     const previous = isFence ? undefined : this.uncertain;
     if (mutation) this.inFlight.set(key, operation);
     if (!isFence) this.normal = operation;
@@ -188,6 +197,39 @@ export class DraftService {
     if (operation.revoked) throw new WireError("unpaired", "Draft operations require an approved client certificate in TLS");
     if (mutation && !uncertain) this.remember(operation, outcome, draw);
     return result(outcome);
+  }
+
+  private async capture(request: WireRequest, peer: string, afterReply?: AfterReply): Promise<Row> {
+    const lease = this.lease;
+    if (lease?.peer !== peer || lease.id !== request.params.lease || this.revokedLease === lease) {
+      throw new WireError("stale_lease", "This paired controller does not own the requested preview lease");
+    }
+    if (this.frameInFlight || this.normal?.draw || this.fences || this.uncertain) {
+      throw new WireError("busy", "The draft is settling or a frame is already in flight");
+    }
+    const epoch = this.epoch;
+    const admittedMs = performance.now();
+    let writing = false;
+    this.frameInFlight = true;
+    try {
+      const { frame, isCurrent } = await this.draft.captureFrame(request, admittedMs);
+      if (this.lease !== lease || this.revokedLease === lease || this.epoch !== epoch ||
+          this.normal?.draw || this.fences || this.uncertain || !isCurrent()) {
+        throw new WireError("stale_frame", "The accepted draw changed during capture");
+      }
+      const result = request.method === "frame.next" ?
+        { ...frame, hostTiming: { admittedMs, relayedMs: performance.now() } } : frame;
+      if (Buffer.byteLength(JSON.stringify({ id: request.id, ok: true, result })) + 1 > previewFrameLimit) {
+        throw new WireError("frame_omitted", "The frame exceeds the paired record limit");
+      }
+      if (afterReply) {
+        afterReply(() => { this.frameInFlight = false; });
+        writing = true;
+      }
+      return result;
+    } finally {
+      if (!writing) this.frameInFlight = false;
+    }
   }
 
   private async receipt(request: WireRequest, peer: string): Promise<Row> {

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { TextDecoder } from "node:util";
 import { HYDRA_FEEDBACK_PROFILE, type WebGpuFeedbackDescriptor, type WebGpuFeedbackFrame } from "../src/contracts";
 import { NativeCleanupError, NativeRenderer, type NativeObject as Row } from "./native-renderer";
-import { requireFields, WireError, type WireRequest } from "./transport";
+import { previewFrameLimit, requireFields, WireError, type WireRequest } from "./transport";
 
 const hydraTslWgslProfile = "hydra-tsl-wgsl-v1";
 
@@ -35,6 +36,7 @@ type Mutation = { candidate: Candidate } | { lease: string; revision: number; ch
 type Outcome = { ok: true; result: Row } | { ok: false; error: unknown };
 
 const sourceLimit = 128 * 1024;
+const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
 const wireVersion = 1;
 const callbackUniform = "u_vosc_callback";
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -205,6 +207,7 @@ export class Draft {
   private epoch = randomUUID();
   private revision = 0;
   private activation?: Activation;
+  private frameDraw?: { backend: "opengl" | "webgpu"; firstDraw: number };
   private activeFeedback?: WebGpuFeedbackFrame;
   private feedbackSampleSequence = 0;
   private slots = new Map<string, Slot>();
@@ -226,6 +229,7 @@ export class Draft {
     this.epoch = randomUUID();
     this.revision = 0;
     this.activation = undefined;
+    this.frameDraw = undefined;
     this.activeFeedback = undefined;
     this.feedbackSampleSequence = 0;
     this.slots.clear();
@@ -265,6 +269,7 @@ export class Draft {
         if (!child) return this.snapshot({});
         const scene = await child.query("get_scene");
         this.assertRenderer(child);
+        if (scene.draft_device_lost === true) this.frameDraw = undefined;
         const feedback = scene.draft_device_lost === true ? undefined :
           confirmedFeedback(scene, undefined, this.activeFeedback, this.activation, this.activeFeedback?.step ?? 0);
         if (feedback) this.activeFeedback = feedback;
@@ -303,6 +308,102 @@ export class Draft {
       default:
         throw new WireError("unsupported_method", "This draft operation is unavailable");
     }
+  }
+
+  async captureFrame(request: WireRequest, admittedMs = performance.now()) {
+    const live = request.method === "frame.next";
+    requireFields(request, live ? ["lease", "commitID", "credit"] : ["lease", "commitID"]);
+    const credit = request.params.credit;
+    this.expected(request);
+    const { frameDraw, renderer: child, activation, epoch, revision } = this;
+    if (!frameDraw || !child?.running || !activation || activation.lease !== request.params.lease ||
+        activation.commitID !== request.params.commitID || this.fenced.has(activation.lease)) {
+      throw new WireError("stale_frame", "The requested frame does not belong to the accepted draw");
+    }
+    const { lease, commitID } = activation;
+    const { backend, firstDraw } = frameDraw;
+    const deadline = admittedMs + (live ? 500 : 750);
+    const params = { lease, commit_id: commitID, revision };
+    const current = () => this.renderer === child && child.running && this.epoch === epoch &&
+      this.frameDraw === frameDraw && !this.fenced.has(lease);
+    let row: Row | undefined;
+    if (live) {
+      if (!uuid(credit)) throw new WireError("invalid_request", "A live frame credit must be a UUID");
+      const requestParams = { ...params, credit };
+      const admission = await child.query("draft_frame_next", requestParams, deadline);
+      if (admission.state !== "pending") {
+        throw new WireError("renderer_protocol", "Native renderer did not admit the live frame credit");
+      }
+      try {
+        row = await child.waitLiveFrame(credit, deadline, current);
+      } catch (timeout) {
+        if (!(timeout instanceof WireError) || timeout.code !== "renderer_timeout") throw timeout;
+        if (!current()) throw new WireError("stale_frame", "The accepted draw changed during capture");
+        let status: Row;
+        try {
+          status = await child.query("draft_frame_status", requestParams, deadline + 50);
+        } catch (error) {
+          // Older renderers have no status query. A silent probe cannot establish delivery failure.
+          if (error instanceof WireError && (error.code === "unknown_method" || error.code === "renderer_timeout")) throw timeout;
+          throw error;
+        }
+        if (!current()) throw new WireError("stale_frame", "The accepted draw changed during capture");
+        if (status.credit !== credit) throw new WireError("stale_frame", "Native frame status belongs to a different credit");
+        if (status.state === "delivery_failed") {
+          throw new WireError("frame_delivery_failed", "The renderer could not deliver this preview frame");
+        }
+        throw timeout;
+      }
+      if (row.credit !== credit) throw new WireError("stale_frame", "Native frame reply belongs to a different credit");
+    } else {
+      while (performance.now() < deadline && current()) {
+        const observed = await child.query("draft_snapshot", params, deadline);
+        if (observed.state !== "pending") {
+          row = observed;
+          break;
+        }
+        await delay(15);
+      }
+    }
+    if (!current()) throw new WireError("stale_frame", "The accepted draw changed during capture");
+    if (row) {
+      if (row.state === "omitted") {
+        throw new WireError("frame_omitted", "The renderer could not provide a bounded frame");
+      }
+      if (row.state !== "frame") {
+        throw new WireError("renderer_protocol", "Native renderer returned an invalid frame status");
+      }
+      const { frame, width, height, format, data_base64: dataBase64 } = row;
+      if (row.epoch !== epoch || row.lease !== lease || row.commit_id !== commitID || row.revision !== revision ||
+          row.backend !== backend || !integer(frame) || frame < 1 || frame < firstDraw) {
+        throw new WireError("stale_frame", "Native frame did not match the accepted draw");
+      }
+      if (format !== "png" || !integer(width) || width < 1 || width > 240 ||
+          !integer(height) || height < 1 || height > 180 || typeof dataBase64 !== "string") {
+        throw new WireError("renderer_protocol", "Native frame did not contain bounded PNG pixels");
+      }
+      if (dataBase64.length >= previewFrameLimit) {
+        throw new WireError("frame_omitted", "The renderer could not provide a bounded frame");
+      }
+      const pixels = Buffer.from(dataBase64, "base64");
+      if (pixels.length < 33 || pixels.toString("base64") !== dataBase64 ||
+          !pixels.subarray(0, 16).equals(pngHeader) || pixels.readUInt32BE(16) !== width ||
+          pixels.readUInt32BE(20) !== height) {
+        throw new WireError("renderer_protocol", "Native frame did not contain bounded PNG pixels");
+      }
+      const image = { target: this.target, epoch, lease, commitID, revision, backend, frame, width, height, format, dataBase64 };
+      if (!live) return { frame: image, isCurrent: current };
+      const { admittedMs: nativeAdmission, drawMs, readbackMs, encodedMs } = object(row.native_timing) ?? {};
+      if (!numeric(nativeAdmission) || nativeAdmission < 0 || !numeric(drawMs) || drawMs <= nativeAdmission ||
+          !numeric(readbackMs) || readbackMs < drawMs || !numeric(encodedMs) || encodedMs < readbackMs) {
+        throw new WireError("renderer_protocol", "Native live frame does not confirm a fresh draw");
+      }
+      return {
+        isCurrent: current,
+        frame: { ...image, credit, nativeTiming: { admittedMs: nativeAdmission, drawMs, readbackMs, encodedMs } },
+      };
+    }
+    throw new WireError("renderer_timeout", "Native frame did not complete before the request deadline");
   }
 
   async fence(request: WireRequest): Promise<Row> {
@@ -363,7 +464,7 @@ export class Draft {
 
   private async startNative(epoch: string, validation: boolean): Promise<NativeRenderer> {
     const starting = NativeRenderer.start({
-      installDirectory: this.installDirectory, validation,
+      installDirectory: this.installDirectory, validation, rendererEpoch: epoch,
       onExit: stopped => {
         if (this.renderer === stopped) void this.reset().catch(() => {});
       },
@@ -620,6 +721,7 @@ export class Draft {
       this.slots = staged.slots;
       this.bindings = staged.bindings;
       this.activation = identity;
+      this.recordFrameDraw(scene);
       this.activeFeedback = feedback;
       this.feedbackSampleSequence = feedback ? sampleSequence as number : 0;
       this.lastSampleTime = -Infinity;
@@ -661,6 +763,7 @@ export class Draft {
     }
     this.candidate = undefined;
     this.revision = revision;
+    this.recordFrameDraw(scene);
     this.activeFeedback = feedback;
     return this.snapshot(scene, receipt, feedback);
   }
@@ -828,7 +931,13 @@ export class Draft {
     }
     if (feedback) this.feedbackSampleSequence = sequence;
     this.activeFeedback = feedback;
-    return this.snapshot(scene, callback || webgpu ? receipt : undefined, feedback);
+    return this.snapshot(scene, receipt, feedback);
+  }
+
+  private recordFrameDraw(scene: Row) {
+    const { backend, frame } = scene;
+    this.frameDraw = integer(frame) && (backend === "opengl" || backend === "webgpu") ?
+      { backend, firstDraw: frame } : undefined;
   }
 
   private snapshot(scene: Row, receipt?: Row, feedback?: WebGpuFeedbackFrame): Row {
@@ -836,6 +945,7 @@ export class Draft {
     const child = this.renderer;
     return {
       role: "draft", version: wireVersion, target: this.target, epoch: this.epoch, revision: this.revision,
+      inlinePreview: true, livePreview: true,
       webgpuAuto: !child || child.supportsDraftWebgpuAuto === true,
       webgpuTranslation: !child || child.supportsDraftWebgpuTranslation === true,
       hydraSelfFeedback: !child || child.supportsDraftHydraSelfFeedback === true,

@@ -31,13 +31,13 @@ from test_scene_recipe import wait_socket
 from control_client import Client
 
 
-def read_reply(stream, request_id):
+def read_reply(stream, request_id, *, with_size=False):
     body = stream.readline(256 * 1024 + 1)
     if not body or not body.endswith(b"\n"):
         raise ConnectionError("host closed before a bounded reply arrived")
     response = json.loads(body)
     require(response["id"] == request_id, "mismatched draft request receipt")
-    return response
+    return (response, len(body)) if with_size else response
 
 
 def identity(directory, ca):
@@ -99,9 +99,9 @@ class Wire:
         connection.sendall(json.dumps(message).encode() + b"\n")
         return message["id"]
 
-    def call(self, port, context, method, params=None, **fields):
+    def call(self, port, context, method, params=None, *, with_size=False, **fields):
         with self.connect(port, context) as connection, connection.makefile("rb") as stream:
-            return read_reply(stream, self.send(connection, method, params, **fields))
+            return read_reply(stream, self.send(connection, method, params, **fields), with_size=with_size)
 
 
 def accepted(reply):
@@ -109,23 +109,31 @@ def accepted(reply):
     return reply["result"]
 
 
-def rejection(wire, port, context):
+def rejection(wire, port, context, method="health", params=None, *, state=None):
     try:
-        reply = wire.call(port, context, "health")
+        reply = wire.call(port, context, method, params, state=state)
     except (ConnectionError, ssl.SSLError) as error:
         return type(error).__name__
-    raise RuntimeError(f"unapproved TLS configuration reached authenticated health: {reply}")
+    raise RuntimeError(f"unapproved TLS configuration reached authenticated {method}: {reply}")
 
 
-def owned_draft(host_pid, binary):
+def owned_drafts(host_pid, binary):
     rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="], text=True)
     matches = []
     for row in rows.splitlines():
         pid, parent, command = row.strip().split(maxsplit=2)
-        if int(parent) == host_pid and command.startswith(str(binary) + " --draft-data-root "):
-            arguments = shlex.split(command.removeprefix(str(binary) + " "))
+        if int(parent) != host_pid:
+            continue
+        executable, flag, remainder = command.partition(" --draft-data-root ")
+        if flag and Path(executable).resolve() == binary.resolve():
+            arguments = shlex.split(remainder)
             if "--draft-preview" in arguments:
-                matches.append((int(pid), Path(arguments[1]), command))
+                matches.append((int(pid), Path(arguments[0]), command))
+    return matches
+
+
+def owned_draft(host_pid, binary):
+    matches = owned_drafts(host_pid, binary)
     require(len(matches) == 1, "expected exactly one owned native preview under the specified host")
     return matches[0]
 
@@ -406,6 +414,18 @@ def run(args, output, report):
         require(decision == "approved", "first controller certificate was not approved")
         require(pairing_status(first) == "expired", "approval result was not consumed once")
         report["unapproved_duplicate_rejected"] = rejection(wire, rpc, b)
+        if args.inline_preview:
+            outsider, outsider_der = identity(scratch / "key-outsider", wire.certificate)
+            third = accepted(wire.call(wire.bootstrap, wire.pin, "pair.start", {
+                "name": "Snapshot authorization verification",
+                "certificate": base64.b64encode(outsider_der).decode(),
+            }))
+            require(third["fingerprint"] == fingerprint(outsider_der), third)
+            print("Approve the snapshot test controller: " + json.dumps(third), flush=True)
+            while (decision := pairing_status(third)) == "pending":
+                time.sleep(0.4)
+                require(time.time() * 1000 < third["expiresAt"], "snapshot test controller was not approved in time")
+            require(decision == "approved", "snapshot test controller certificate was not approved")
         report["wrong_target"] = wire.call(rpc, a, "health", target=str(uuid.uuid4()))
         report["wrong_version"] = wire.call(rpc, a, "health", version=2)
         require(report["wrong_target"]["error"]["code"] == "wrong_target"
@@ -421,6 +441,16 @@ def run(args, output, report):
             state = accepted(wire.call(rpc, a, "health"))
             document = str(uuid.uuid4())
             lease = str(uuid.uuid4())
+            if args.inline_preview:
+                if not linux_host:
+                    require(not owned_drafts(args.host_pid, binary), "Expected an idle installed Host before passive read")
+                require(state.get("inlinePreview") is True, "Host omitted inline preview capability")
+                passive = wire.call(rpc, a, "frame.snapshot", {"lease": lease, "commitID": uuid.uuid4().hex},
+                                    state=state)
+                require(not passive["ok"] and passive["error"]["code"] == "stale_lease", passive)
+                if not linux_host:
+                    require(not owned_drafts(args.host_pid, binary), "Passive frame request started a private renderer")
+                report["passive_frame_request"] = passive
             staged = prepare(wire, rpc, a, state, data, lease=lease, document=document, sequence=1)
             state = commit(wire, rpc, a, state, staged, lose_reply=True)
             report["initial_prepare"] = staged
@@ -456,6 +486,25 @@ def run(args, output, report):
 
             native = Client(control)
             with closing(native):
+                if args.inline_preview:
+                    params = {"lease": lease, "commitID": state["commitID"]}
+                    raw, size = wire.call(rpc, a, "frame.snapshot", params, state=state, with_size=True)
+                    frame = accepted(raw)
+                    require(0 < size <= 240 * 1024 and all(frame[key] == expected for key, expected in {
+                        **params, "target": args.target, "epoch": state["epoch"], "revision": state["revision"],
+                        "backend": "opengl", "format": "png",
+                    }.items()) and frame["frame"] >= state["frame"], "Unbounded or mismatched inline preview")
+                    png = base64.b64decode(frame.pop("dataBase64"), validate=True)
+                    (output / "transport-frame.png").write_bytes(png)
+                    report["inline_preview"] = {**frame, "bytes": size, "png_sha256": fingerprint(png)}
+                    report["inline_preview_unapproved"] = rejection(wire, rpc, b, "frame.snapshot", params, state=state)
+                    denied = wire.call(rpc, outsider, "frame.snapshot", params, state=state)
+                    require(not denied["ok"] and denied["error"]["code"] == "stale_lease", denied)
+                    report["inline_preview_foreign_lease"] = denied
+                    print("Revoke the snapshot test controller: " + third["fingerprint"], flush=True)
+                    stale = wire.call(rpc, a, "frame.snapshot", {**params, "commitID": uuid.uuid4().hex}, state=state)
+                    require(not stale["ok"] and stale["error"]["code"] == "stale_frame", stale)
+                    report["inline_preview_stale_activation"] = stale
                 begin = observe(native, "before-typed-edit", output, report)
                 tone = next(item for item in state["uniforms"] if item["name"] == "tone")["values"]
                 lost_params = {"name": "tone", "component": 1, "mode": "fixed", "value": 0.73}
@@ -605,6 +654,8 @@ def run(args, output, report):
                 time.sleep(0.4)
             else: raise RuntimeError("live session did not close after revocation")
         report["revoked_reconnect_rejected"] = rejection(wire, rpc, a)
+        if args.inline_preview:
+            report["inline_preview_revoked"] = rejection(wire, rpc, outsider, "frame.snapshot", params, state=state)
 
 
 if __name__ == "__main__":
@@ -617,6 +668,7 @@ if __name__ == "__main__":
     install = parser.add_mutually_exclusive_group(required=True)
     install.add_argument("--app", type=Path, help="signed macOS Render Host app")
     install.add_argument("--linux-install", type=Path, help="staged Linux Render Host installation")
+    parser.add_argument("--inline-preview", action="store_true", help="verify the snapshot capability and bounded frame wire")
     for name in ("shader", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()

@@ -5,7 +5,9 @@ import Security
 
 typealias WireObject = [String: Any]
 let wireVersion = 1
+let editorPublicationMode = "editor-v1"
 let wireLimit = 256 * 1024
+let previewFrameLimit = 240 * 1024
 
 struct WireError: Error {
     let code: String
@@ -42,6 +44,7 @@ struct Request {
     let target: String?
     let epoch: String?
     let revision: Int?
+    let editorPublication: Bool
     let params: WireObject
     let bytes: Data
 
@@ -51,7 +54,8 @@ struct Request {
               id.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil,
               let method = object["method"] as? String, method.utf8.count <= 32,
               let params = object["params"] as? WireObject,
-              Set(object.keys).isSubset(of: ["id", "method", "version", "params", "target", "epoch", "revision"]),
+              Set(object.keys).isSubset(of: ["id", "method", "version", "params", "target", "epoch", "revision", "publication"]),
+              object["publication"] == nil || object["publication"] as? String == editorPublicationMode,
               object["target"] == nil || object["target"] is String,
               object["epoch"] == nil || object["epoch"] is String,
               object["revision"] == nil || wireInt(object["revision"]) != nil
@@ -65,6 +69,7 @@ struct Request {
         self.target = object["target"] as? String
         self.epoch = object["epoch"] as? String
         self.revision = wireInt(object["revision"])
+        self.editorPublication = object["publication"] != nil
         self.bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 
@@ -87,6 +92,7 @@ final class WireSession {
     private var deadline: DispatchWorkItem?
     private var running = true
     private(set) var peer: String?
+    var loopbackPeer: Bool { Self.isLoopback(connection.endpoint) }
 
     init(_ connection: NWConnection, queue: DispatchQueue, requiresClient: Bool,
          handled: @escaping (WireSession, Request) -> Void, closed: @escaping (UUID) -> Void) {
@@ -122,6 +128,20 @@ final class WireSession {
         }
         armDeadline()
         connection.start(queue: queue)
+    }
+
+    private static func isLoopback(_ endpoint: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return false }
+        switch host {
+        case .ipv4(let address):
+            return address.rawValue.first == 127
+        case .ipv6(let address):
+            let bytes = address.rawValue
+            return (bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1) ||
+                (bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 255 && bytes[11] == 255 && bytes[12] == 127)
+        default:
+            return false
+        }
     }
 
     func stop() {
@@ -183,7 +203,13 @@ final class WireSession {
                   ]) {
             bounded = error
         } else { stop(); return }
-        connection.send(content: bounded + Data([0x0a]), completion: .contentProcessed { [weak self] error in
+        respond(encoded: bounded)
+    }
+
+    func respond(encoded: Data, complete: (() -> Void)? = nil) {
+        guard running else { complete?(); return }
+        connection.send(content: encoded + Data([0x0a]), completion: .contentProcessed { [weak self] error in
+            complete?()
             guard let self = self else { return }
             if error != nil { stop() } else { armDeadline(); receive() }
         })

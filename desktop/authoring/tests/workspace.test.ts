@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { X509Certificate } from "node:crypto";
+import { randomUUID, X509Certificate } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,21 +16,31 @@ import { TRIODE_COMPILER_ID } from "vosc-triode-identity";
 import { compileHydra } from "../src/hydra-compiler";
 import { evaluateHydraPatch, patchErrorLocation } from "../src/hydra-patch";
 import { Workspace } from "../src/workspace";
-import { HostClient, reportedError } from "../src/host-client";
+import { HostClient, isLoopbackHost, reportedError } from "../src/host-client";
 import { Importer } from "../src/importer";
-import { CALLBACK_UNIFORM, type AcceptedRendering, type DraftBackend, type DraftProject, type DraftSource, type DraftUniform, type Peer, type ReflectedDraft } from "../src/contracts";
+import { CALLBACK_UNIFORM, type AcceptedRendering, type DraftBackend, type DraftProject, type DraftSource, type DraftUniform, type Peer, type PreviewFrame, type ReflectedDraft } from "../src/contracts";
 
 const SOURCE_BYTES = Buffer.from("#version 330\nuniform vec3 tone;\nout vec4 color;\nvoid main() { color = vec4(tone, 1); }");
 const SOURCE: DraftSource = { name: "tone.frag", origin: "Test source", digest: hash(SOURCE_BYTES),
   base64: SOURCE_BYTES.toString("base64") };
 const PEER: Peer = { target: "acd631f3-2b03-4d5e-b129-29cadff3ed18", fingerprint: "0".repeat(64),
   endpoint: { host: "127.0.0.1", port: 37209 } };
+const PREVIEW_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0uAAAAAASUVORK5CYII=";
 
 function oscString(value: string) {
   const buffer = Buffer.alloc((value.length + 4) & ~3);
   buffer.write(value, "ascii");
   return buffer;
 }
+
+test("This Mac loopback detection recognizes numeric IPv4, IPv6 and mapped addresses", () => {
+  for (const address of ["127.0.0.1", "127.33.1.9", "::1", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::FFFF:7F01:1"]) {
+    assert.equal(isLoopbackHost(address), true, address);
+  }
+  for (const address of ["localhost", "127.300.0.1", "::", "::ffff:192.0.2.1", "192.168.1.153"]) {
+    assert.equal(isLoopbackHost(address), false, address);
+  }
+});
 
 test("the OSC relay accepts only one configured-shape normalized amplitude", () => {
   const sample = Buffer.alloc(4);
@@ -94,7 +104,7 @@ test("generated and saved titles satisfy native single-line rules without changi
 
 class FixtureHost {
   peer: Peer | null = PEER;
-  state: ReflectedDraft = { target: PEER.target, epoch: "epoch-a", revision: 0, needsRestore: true,
+  state: ReflectedDraft = { target: PEER.target, epoch: "epoch-a", revision: 0, needsRestore: true, inlinePreview: true, livePreview: true,
     uniforms: [], slots: [] };
   validatedUniforms: DraftUniform[] = [{ name: "tone", values: [0, 0.25, 0.75], writable: true, owner: "layer", type: "vec3" }];
   onReflect?: (snapshot: ReflectedDraft) => Promise<ReflectedDraft>;
@@ -114,12 +124,15 @@ class FixtureHost {
   webgpuUniforms?: DraftUniform[];
   webgpuRange?: { name: string; component: number; slot: string; low: number; high: number };
   wrongWebgpuSample?: "sequence" | "backend" | "source";
+  webgpuSampleReadback?: number;
   translation = { artifactDigest: "a".repeat(64), compilerIdentity: "b".repeat(64) };
   conflicts: { name: string; reason: string }[] = [];
   compileError: HostError | null = null;
   commitReply: "valid" | "lost" | "wrong" = "valid";
   receiptAvailable = true;
   onCommit?: () => Promise<void>;
+  onPreviewFrame?: (image: PreviewFrame) => Promise<PreviewFrame>;
+  private previewFrameNumber = 0;
   onSample?: () => Promise<void>;
   onCallback?: (drawn: ReflectedDraft) => Promise<ReflectedDraft>;
   afterCommit?: () => Promise<void>;
@@ -137,7 +150,7 @@ class FixtureHost {
       }
       return this.rpc(...args);
     };
-    return { peer, rpc: (...args: Parameters<FixtureHost["rpc"]>) => {
+    return { peer, isSelected: () => this.peer === peer, rpc: (...args: Parameters<FixtureHost["rpc"]>) => {
       assert.equal(this.peer?.target, peer.target, "writes must remain on the selected target");
       assert.equal(this.peer?.fingerprint, peer.fingerprint, "writes must stay on the selected certificate");
       assert.equal(this.peer?.endpoint.port, peer.endpoint.port, "writes must stay on the selected port");
@@ -164,6 +177,18 @@ class FixtureHost {
     }
     assert.equal(expected?.epoch, this.state.epoch);
     assert.equal(expected?.revision, this.state.revision);
+    if (method === "frame.next") {
+      assert.equal(params.lease, this.state.lease);
+      assert.equal(params.commitID, this.state.commitID);
+      const { target, epoch, revision, commitID, lease, backend, frame } = this.state;
+      this.previewFrameNumber = Math.max(this.previewFrameNumber + 1, frame! + 1);
+      const image: PreviewFrame = { target, epoch, revision, commitID: commitID!, lease: lease!,
+        backend: backend ?? "opengl", frame: this.previewFrameNumber, width: 1, height: 1, format: "png",
+        dataBase64: PREVIEW_PNG, credit: String(params.credit),
+        nativeTiming: { admittedMs: 100, drawMs: 123, readbackMs: 125, encodedMs: 126 },
+        hostTiming: { admittedMs: 255, relayedMs: 281 } };
+      return this.onPreviewFrame ? this.onPreviewFrame(image) : image;
+    }
     if (method === "sample") {
       this.sampleCount += 1;
       this.samples.push({ lease: String(params.lease), sequence: Number(params.sequence), revision: expected!.revision });
@@ -178,7 +203,7 @@ class FixtureHost {
           uniform.values[range.component] = Math.fround(range.low + (range.high - range.low) * value);
         }
         state.frame = state.frame! + 1;
-        state.samples = { ...state.samples, [String(params.slot)]: value };
+        state.samples = { ...state.samples, [String(params.slot)]: this.webgpuSampleReadback ?? value };
         const sequence = Number(params.sequence) + Number(this.wrongWebgpuSample === "sequence");
         const backend = this.wrongWebgpuSample === "backend" ? "opengl" : "webgpu";
         const source_digest = this.wrongWebgpuSample === "source" ? "c".repeat(64) : state.sourceDigest;
@@ -301,12 +326,457 @@ class FixtureHost {
     const peer = await this.onConnect?.();
     if (!peer) throw new Error("Configure test host connection");
     this.peer = peer;
-    this.state = { target: peer.target, epoch: "epoch-b", revision: 0, uniforms: [], slots: [], needsRestore: true };
+    this.state = { target: peer.target, epoch: "epoch-b", revision: 0, uniforms: [], slots: [],
+      needsRestore: true, inlinePreview: true, livePreview: true };
     return peer;
   }
 
   disconnect() { this.peer = null; }
 }
+
+test("the Editor admits one live credit at a time and requires increasing draws from the accepted activation", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  assert.equal((await workspace.openSource(SOURCE)).previewTicket, null);
+  const accepted = await workspace.run();
+  const ticket = accepted.previewTicket!;
+  assert.ok(ticket);
+  assert.equal(accepted.previewAgeLimitMs, 500);
+  assert.deepEqual(await workspace.requestPreviewFrame("unknown", randomUUID()), { status: "skipped", reason: "stale_authority" });
+  assert.deepEqual(await workspace.requestPreviewFrame(ticket, "not a nonce"), { status: "skipped", reason: "stale_authority" });
+  const credit = randomUUID();
+  const first = await workspace.requestPreviewFrame(ticket, credit);
+  assert.equal(first.status, "frame");
+  if (first.status !== "frame") return;
+  const image = first.frame;
+  assert.equal(image.credit, credit);
+  assert.equal(image.commitID, accepted.drawnReceipt?.id);
+  assert.equal(image.revision, accepted.reflected?.revision);
+  assert.equal(image.backend, "opengl");
+  assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), { status: "skipped", reason: "credit_in_flight" });
+  assert.equal(workspace.settlePreviewFrame(ticket, randomUUID(), image.frame), false);
+  assert.equal(workspace.settlePreviewFrame(ticket, credit, image.frame), true);
+  assert.equal(workspace.settlePreviewFrame(ticket, credit, image.frame), false);
+  assert.equal(host.requested.filter(item => item.method === "frame.next").length, 1);
+  host.onPreviewFrame = async newer => ({ ...newer, frame: image.frame });
+  assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), { status: "skipped", reason: "non_monotonic_draw" });
+  host.onPreviewFrame = undefined;
+  const next = await workspace.requestPreviewFrame(ticket, randomUUID());
+  assert.equal(next.status, "frame");
+  if (next.status === "frame") {
+    assert.ok(next.frame.frame > image.frame);
+    assert.equal(workspace.settlePreviewFrame(ticket, next.frame.credit, null), false);
+  }
+  assert.equal((await workspace.requestPreviewFrame(ticket, randomUUID())).status, "frame");
+});
+
+test("a live response with wrong identity, draw, timing, credit, or PNG cannot be admitted", async () => {
+  for (const change of [{ epoch: "old" }, { lease: "another" }, { commitID: "different" },
+    { revision: 0 }, { backend: "webgpu" }, { frame: 0 }, { width: 2 },
+    { credit: randomUUID() }, { nativeTiming: { admittedMs: 123, drawMs: 112, readbackMs: 112, encodedMs: 112 } },
+    { dataBase64: "invalid" }, { dataBase64: "a".repeat(240 * 1024) }] as const) {
+    const host = new FixtureHost();
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const ticket = (await workspace.run()).previewTicket!;
+    host.onPreviewFrame = async image => ({ ...image, ...change });
+    const credit = randomUUID();
+    assert.deepEqual(await workspace.requestPreviewFrame(ticket, credit), { status: "skipped", reason: "preview_protocol" });
+    assert.equal(workspace.settlePreviewFrame(ticket, credit, host.state.frame! + 1), false);
+    assert.equal(workspace.view().previewReady, true);
+  }
+});
+
+test("in-flight Runs pause new preview credits and resume on the accepted draw authority", async () => {
+  for (const [mode, outcome] of [["manual", "failed"], ["automatic", "drawn"]] as const) {
+    const host = new FixtureHost();
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const initial = await workspace.run();
+    const ticket = initial.previewTicket!;
+    const releaseFrame = Promise.withResolvers<void>();
+    host.onPreviewFrame = async frame => { await releaseFrame.promise; return frame; };
+    const currentCredit = workspace.requestPreviewFrame(ticket, randomUUID());
+    const countCredits = () => host.requested.filter(item => item.method === "frame.next").length;
+    assert.equal(countCredits(), 1);
+    const checking = Promise.withResolvers<void>();
+    const releaseRun = Promise.withResolvers<void>();
+    host.onReflect = async state => {
+      checking.resolve();
+      await releaseRun.promise;
+      return state;
+    };
+    if (outcome === "failed") host.compileError = new HostError("shader_failed", "The candidate failed to compile.");
+    setSource(workspace, "// Edited candidate\n" + SOURCE_BYTES.toString());
+    const run = workspace.run(mode);
+    const paused = { status: "skipped", reason: "run_in_flight" };
+    assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), paused);
+    await checking.promise;
+    releaseFrame.resolve();
+    const settling = await currentCredit;
+    assert.equal(settling.status, "frame");
+    if (settling.status === "frame") {
+      assert.equal(workspace.settlePreviewFrame(ticket, settling.frame.credit, settling.frame.frame), true);
+    }
+    assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), paused);
+    assert.equal(countCredits(), 1);
+    assert.equal(workspace.view().previewRestoreRequired, false);
+    releaseRun.resolve();
+    const completed = await run;
+    assert.equal(completed.run.phase, outcome);
+    if (outcome === "failed") assert.equal(completed.previewTicket, ticket);
+    else {
+      assert.notEqual(completed.previewTicket, ticket);
+      assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()),
+        { status: "skipped", reason: "stale_authority" });
+    }
+    const resumed = await workspace.requestPreviewFrame(completed.previewTicket, randomUUID());
+    assert.equal(resumed.status, "frame");
+    if (resumed.status === "frame") {
+      assert.equal(resumed.frame.commitID, completed.reflected?.commitID);
+      assert.equal(resumed.frame.revision, completed.reflected?.revision);
+    }
+    assert.equal(countCredits(), 2);
+  }
+});
+
+test("a delayed live frame is fenced across a draft, host, reconnect, renderer epoch, or activation change", async () => {
+  for (const change of ["document", "host", "reconnect", "epoch", "activation"] as const) {
+    const host = new FixtureHost();
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const ticket = (await workspace.run()).previewTicket!;
+    const release = Promise.withResolvers<void>();
+    host.onPreviewFrame = async image => { await release.promise; return image; };
+    const credit = randomUUID();
+    const captured = workspace.requestPreviewFrame(ticket, credit);
+    switch (change) {
+    case "document": await workspace.openSource(SOURCE); break;
+    case "host": host.peer = { ...PEER, fingerprint: "1".repeat(64) }; break;
+    case "reconnect":
+      host.onConnect = async () => ({ ...PEER });
+      await workspace.connectRemembered(PEER.fingerprint);
+      break;
+    case "epoch":
+      host.state = { ...host.state, epoch: "epoch-b", needsRestore: true };
+      await workspace.reflect();
+      break;
+    case "activation": await workspace.run(); break;
+    }
+    release.resolve();
+    assert.deepEqual(await captured, { status: "skipped", reason: "stale_authority" }, change);
+    assert.equal(workspace.settlePreviewFrame(ticket, credit, 3), false, change);
+  }
+});
+
+test("changing accepted controls invalidates a decoded frame without replacing activation authority", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const ticket = (await workspace.run()).previewTicket!;
+  const prior = await workspace.requestPreviewFrame(ticket, randomUUID());
+  assert.equal(prior.status, "frame");
+  if (prior.status !== "frame") return;
+  const update = await workspace.bindComponent("tone", 0, { mode: "fixed", value: 0.4 });
+  assert.equal(update.previewTicket, ticket);
+  assert.equal(workspace.settlePreviewFrame(ticket, prior.frame.credit, prior.frame.frame), false);
+  const next = await workspace.requestPreviewFrame(ticket, randomUUID());
+  assert.equal(next.status, "frame");
+  if (next.status !== "frame") return;
+  assert.equal(next.frame.commitID, prior.frame.commitID);
+  assert.ok(next.frame.revision > prior.frame.revision);
+  assert.equal(workspace.settlePreviewFrame(ticket, next.frame.credit, next.frame.frame), true);
+});
+
+test("a live transport loss leaves accepted controls and requires explicit same-host Restore on a new lease", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  const ticket = accepted.previewTicket!;
+  host.onPreviewFrame = async () => { throw new HostError("host_unreachable", "Disconnected."); };
+  assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), { status: "restore", reason: "host_unreachable" });
+  const lost = workspace.view();
+  assert.equal(lost.previewRestoreRequired, true);
+  assert.equal(lost.previewTicket, null);
+  assert.equal(lost.document?.acceptedArtifact?.id, accepted.document?.acceptedArtifact?.id);
+  assert.equal(host.requested.filter(item => item.method === "run.fence").length, 0);
+  host.onConnect = async () => ({ ...PEER });
+  const reconnected = await workspace.connectRemembered(PEER.fingerprint);
+  assert.equal(reconnected.previewTicket, null);
+  assert.throws(() => workspace.run(), { code: "restore_required" });
+  const restored = await workspace.restore();
+  assert.equal(restored.previewRestoreRequired, false);
+  assert.notEqual(restored.previewTicket, ticket);
+  assert.notEqual(restored.reflected?.lease, accepted.reflected?.lease);
+});
+
+test("one explicit Restore can negotiate a freshly retired route on the same host", async () => {
+  const host = new FixtureHost();
+  host.peer = { ...PEER, endpoint: { ...PEER.endpoint, host: "192.0.2.1" } };
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  await workspace.disconnect();
+  host.onConnect = async () => ({ ...PEER, endpoint: { ...PEER.endpoint, host: "127.0.0.1" } });
+  const linked = await workspace.connectRemembered(PEER.fingerprint);
+  assert.equal(linked.previewTicket, null);
+  host.state = { target: PEER.target, epoch: "epoch-a", revision: 1, needsRestore: true,
+    inlinePreview: true, livePreview: true, editorPublication: true, uniforms: [], slots: [] };
+
+  host.onValidate = async () => {
+    host.onValidate = undefined;
+    host.state = { ...host.state, epoch: "epoch-b", revision: 0 };
+    throw new HostError("renderer_route_changed", "The renderer route changed.");
+  };
+  const start = host.requested.length;
+  const restored = await workspace.restore();
+  const calls = host.requested.slice(start).filter(row => row.method.startsWith("run."));
+  assert.deepEqual(calls.map(row => row.method), ["run.prepare", "run.prepare", "run.commit"], restored.run.message);
+  assert.notEqual(calls[0].params.lease, calls[1].params.lease);
+  assert.equal(calls[0].params.sha256, calls[1].params.sha256);
+  assert.equal(calls[1].params.lease, calls[2].params.lease);
+  assert.equal(restored.reflected?.epoch, "epoch-b");
+  assert.equal(restored.run.phase, "drawn");
+  assert.notEqual(restored.previewTicket, accepted.previewTicket);
+});
+
+test("Restore keeps the old preview frozen when the route retirement does not prove a new epoch", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  await workspace.disconnect();
+  host.onConnect = async () => ({ ...PEER });
+  await workspace.connectRemembered(PEER.fingerprint);
+  host.onValidate = async () => { throw new HostError("renderer_route_changed", "The renderer route changed."); };
+  const start = host.requested.length;
+  const stopped = await workspace.restore();
+  const calls = host.requested.slice(start).filter(row => ["run.prepare", "run.commit"].includes(row.method));
+  assert.deepEqual(calls.map(row => row.method), ["run.prepare"]);
+  assert.equal(stopped.run.phase, "restore_required");
+  assert.equal(stopped.previewTicket, null);
+  assert.equal(stopped.document?.acceptedArtifact?.id, accepted.document?.acceptedArtifact?.id);
+});
+
+test("a blackholed preview stream requires explicit same-host Restore on OpenGL and Dawn", async () => {
+  for (const backend of ["opengl", "webgpu"] as const) {
+    const host = new FixtureHost();
+    const peer = { ...PEER, endpoint: { ...PEER.endpoint, host: "192.0.2.10" } };
+    host.peer = peer;
+    host.autoBackend = backend;
+    host.state.webgpuAuto = true;
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const drawn = await workspace.run();
+    const ticket = drawn.previewTicket!;
+    assert.equal(drawn.reflected?.backend, backend);
+    assert.equal(drawn.previewAgeLimitMs, 1000);
+    const frame = await workspace.requestPreviewFrame(ticket, randomUUID());
+    assert.equal(frame.status, "frame");
+    if (frame.status !== "frame") continue;
+    assert.equal(workspace.settlePreviewFrame(ticket, frame.frame.credit, frame.frame.frame), true);
+
+    host.onPreviewFrame = async () => { throw new HostError("frame_deadline", "No response."); };
+    assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), { status: "restore", reason: "frame_deadline" });
+    host.onPreviewFrame = undefined;
+    host.onConnect = async () => ({ ...peer });
+    host.onReflect = async state => {
+      host.state.webgpuAuto = true;
+      return { ...state, webgpuAuto: true };
+    };
+    const mutationCount = host.mutations;
+    const reconnected = await workspace.connectRemembered(peer.fingerprint);
+    assert.equal(host.mutations, mutationCount);
+    assert.equal(reconnected.previewTicket, null);
+    assert.equal(reconnected.previewRestoreRequired, true);
+    assert.equal(reconnected.document?.acceptedArtifact?.id, drawn.document?.acceptedArtifact?.id);
+    assert.deepEqual(await workspace.requestPreviewFrame(ticket, randomUUID()), { status: "skipped", reason: "stale_authority" });
+    assert.throws(() => workspace.run(), { code: "restore_required" });
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn", JSON.stringify(restored.run));
+    assert.equal(restored.previewRestoreRequired, false);
+    assert.ok(restored.previewTicket);
+    assert.notEqual(restored.previewTicket, ticket);
+    assert.notEqual(restored.reflected?.lease, drawn.reflected?.lease);
+    assert.notEqual(restored.drawnReceipt?.id, drawn.drawnReceipt?.id);
+    assert.equal(restored.reflected?.backend, backend);
+  }
+});
+
+test("remote readback timeouts latch Restore only after a sustained stall", async t => {
+  const host = new FixtureHost();
+  host.peer = { ...PEER, endpoint: { ...PEER.endpoint, host: "192.0.2.11" } };
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const ticket = (await workspace.run()).previewTicket!;
+  let elapsed = performance.now();
+  t.mock.method(performance, "now", () => elapsed);
+  const miss = async () => {
+    host.onPreviewFrame = async () => {
+      elapsed += 500;
+      throw new HostError("renderer_timeout", "Readback timeout.");
+    };
+    return workspace.requestPreviewFrame(ticket, randomUUID());
+  };
+  assert.deepEqual(await miss(), { status: "skipped", reason: "renderer_timeout" });
+  host.onPreviewFrame = undefined;
+  const healthy = await workspace.requestPreviewFrame(ticket, randomUUID());
+  assert.equal(healthy.status, "frame");
+  if (healthy.status === "frame") assert.equal(workspace.settlePreviewFrame(ticket, healthy.frame.credit, healthy.frame.frame), true);
+
+  for (let index = 0; index < 2; index++) {
+    elapsed += 34;
+    assert.deepEqual(await miss(), { status: "skipped", reason: "renderer_timeout" });
+    assert.equal(workspace.view().previewRestoreRequired, false);
+  }
+  elapsed += 1000; // No credits while the panel is hidden.
+  assert.deepEqual(await miss(), { status: "skipped", reason: "renderer_timeout" });
+  elapsed += 34;
+  assert.deepEqual(await miss(), { status: "skipped", reason: "renderer_timeout" });
+  elapsed += 34;
+  assert.deepEqual(await miss(), { status: "restore", reason: "renderer_timeout" });
+  assert.equal(workspace.view().previewTicket, null);
+  assert.equal(workspace.view().previewRestoreRequired, true);
+});
+
+for (const integrated of [false, true]) {
+  test(`an observed ${integrated ? "integrated" : "remote"} Dawn restart stays frozen until Restore`, async () => {
+    const host = new FixtureHost();
+    const peer = { ...PEER, endpoint: { ...PEER.endpoint, host: integrated ? "127.0.0.1" : "192.0.2.12" } };
+    host.peer = peer;
+    host.state.webgpuAuto = true;
+    host.state.editorPublication = integrated;
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const drawn = await workspace.run();
+    assert.equal(drawn.reflected?.backend, "webgpu");
+    host.state = { target: peer.target, epoch: "epoch-b", needsRestore: true, revision: 0,
+      uniforms: [], slots: [], livePreview: true, webgpuAuto: true, webgpuTranslation: true, editorPublication: integrated };
+    const observed = await workspace.reflect();
+    assert.equal(observed.previewRestoreRequired, true);
+    assert.equal(observed.previewTicket, null);
+    host.onConnect = async () => ({ ...peer });
+    host.onReflect = async state => {
+      host.state.webgpuAuto = true;
+      host.state.editorPublication = integrated;
+      return { ...state, webgpuAuto: true, editorPublication: integrated };
+    };
+    const reconnected = await workspace.connectRemembered(peer.fingerprint);
+    assert.equal(reconnected.previewRestoreRequired, true);
+    assert.equal(reconnected.previewTicket, null);
+    assert.throws(() => workspace.run(), { code: "restore_required" });
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn", JSON.stringify(restored.run));
+    assert.equal(restored.reflected?.epoch, "epoch-b");
+    assert.ok(restored.previewTicket);
+    assert.notEqual(restored.previewTicket, drawn.previewTicket);
+    assert.notEqual(restored.reflected?.lease, drawn.reflected?.lease);
+  });
+}
+
+test("queued and in-flight Runs cannot thaw a preview after transport loss", async () => {
+  for (const phase of ["prepare", "commit"] as const) {
+    const host = new FixtureHost();
+    host.peer = { ...PEER, endpoint: { ...PEER.endpoint, host: "192.0.2.13" } };
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const drawn = await workspace.run();
+    const ticket = drawn.previewTicket!;
+    const drop = Promise.withResolvers<void>();
+    host.onPreviewFrame = async () => {
+      await drop.promise;
+      throw new HostError("frame_deadline", "No response.");
+    };
+    const frame = workspace.requestPreviewFrame(ticket, randomUUID());
+    setSource(workspace, "#version 330\nout vec4 color;\nvoid main() { color = vec4(1); }");
+
+    const waiting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const hold = async () => { waiting.resolve(); await resume.promise; };
+    if (phase === "prepare") host.onValidate = hold;
+    else host.onCommit = hold;
+    const pending = workspace.run();
+    await waiting.promise;
+    await workspace.run(); // Queue another Run before detecting the broken preview stream.
+    drop.resolve();
+    assert.deepEqual(await frame, { status: "restore", reason: "frame_deadline" });
+    host.onPreviewFrame = undefined;
+    host.onValidate = undefined;
+    host.onCommit = undefined;
+    resume.resolve();
+    const frozen = await pending;
+    assert.equal(frozen.previewTicket, null);
+    assert.equal(frozen.previewReady, false);
+    assert.equal(frozen.run.phase, "restore_required");
+    assert.equal(frozen.document?.acceptedArtifact?.id, drawn.document?.acceptedArtifact?.id);
+    assert.equal(host.mutations, phase === "prepare" ? 1 : 2);
+    assert.throws(() => workspace.run(), { code: "restore_required" });
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn", JSON.stringify(restored.run));
+    assert.ok(restored.previewTicket);
+    assert.notEqual(restored.previewTicket, ticket);
+    assert.equal(restored.document?.acceptedArtifact?.sourceDigest, drawn.document?.acceptedArtifact?.sourceDigest);
+  }
+});
+
+test("same-host re-pairing retires the superseded session and cannot admit its late receipt", async () => {
+  for (const duringCommit of [false, true]) {
+    const host = Object.assign(new FixtureHost(), {
+      async checkPair() {
+        this.peer = { ...PEER }; // Replace the pinned connection without changing the paired identity.
+        return { state: "approved", peer: this.peer };
+      },
+    });
+    const workspace = new Workspace(host as unknown as HostClient);
+    await workspace.openSource(SOURCE);
+    const original = await workspace.run();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let pending: ReturnType<Workspace["run"]> | undefined;
+    if (duringCommit) {
+      setSource(workspace, "#version 330\nout vec4 color;\nvoid main() { color = vec4(1); }");
+      host.afterCommit = async () => { entered.resolve(); await release.promise; };
+      pending = workspace.run();
+      await entered.promise;
+    }
+    const result = await workspace.checkPair();
+    assert.equal(result.state, "approved");
+    assert.equal(result.workspace?.previewRestoreRequired, true);
+    assert.equal(result.workspace?.previewTicket, null);
+    assert.equal(result.workspace?.document?.acceptedArtifact?.id, original.document?.acceptedArtifact?.id);
+    release.resolve();
+    await pending;
+    host.afterCommit = undefined;
+    assert.equal(workspace.view().previewTicket, null);
+    assert.equal(workspace.view().document?.acceptedArtifact?.id, original.document?.acceptedArtifact?.id);
+    assert.throws(() => workspace.run(), { code: "restore_required" });
+    assert.ok(host.sessionRequests.some(row => row.recovery && row.method === "run.fence"));
+    const restored = await workspace.restore();
+    assert.equal(restored.run.phase, "drawn", JSON.stringify(restored.run));
+    assert.ok(restored.previewTicket);
+    assert.notEqual(restored.reflected?.lease, original.reflected?.lease);
+    assert.equal(restored.document?.acceptedArtifact?.sourceDigest, original.document?.acceptedArtifact?.sourceDigest);
+  }
+});
+
+test("an older host refuses Run and Restore before acquiring a lease and keeps drafts editable", async () => {
+  const host = new FixtureHost();
+  const workspace = new Workspace(host as unknown as HostClient);
+  await workspace.openSource(SOURCE);
+  const accepted = await workspace.run();
+  delete host.state.livePreview;
+  await workspace.reflect();
+  const priorMutations = host.mutations;
+  assert.throws(() => workspace.run(), { code: "host_upgrade_required" });
+  assert.throws(() => workspace.restore(), { code: "host_upgrade_required" });
+  const text = "// edited on an older host\n" + SOURCE_BYTES.toString();
+  const edited = setSource(workspace, text);
+  assert.equal(edited.source.text, text);
+  assert.equal(edited.acceptedArtifact?.id, accepted.document?.acceptedArtifact?.id);
+  assert.equal(host.mutations, priorMutations);
+  assert.equal(workspace.view().previewTicket, null);
+});
 
 async function waitForCallback(condition: () => boolean) {
   for (let elapsed = 0; !condition() && elapsed < 3_000; elapsed += 10) await delay(10);
@@ -524,6 +994,89 @@ test("a validation batch never transfers remaining sources to a different select
   }
 });
 
+test("live frame credits reuse one bounded paired TLS stream and retire it on selection loss", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vosc-live-tls-"));
+  const keyPath = join(root, "key.pem");
+  const certPath = join(root, "cert.pem");
+  const sockets = new Set<TLSSocket>();
+  const requests: { method: string; id: string; target: string; socket: TLSSocket }[] = [];
+  let server: ReturnType<typeof createServer> | undefined;
+  const host = new HostClient(root, "unused");
+  try {
+    execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+      "-subj", "/CN=VOSC live stream test", "-keyout", keyPath, "-out", certPath], { stdio: "ignore" });
+    const key = await readFile(keyPath, "utf8");
+    const cert = await readFile(certPath, "utf8");
+    const leaf = new X509Certificate(cert).raw;
+    const held = Promise.withResolvers<void>();
+    server = createServer({ key, cert, ca: cert, minVersion: "TLSv1.3", requestCert: true, rejectUnauthorized: true }, socket => {
+      assert.equal(socket.authorized, true);
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.on("close", () => sockets.delete(socket));
+      socket.setEncoding("utf8");
+      let buffer = "";
+      socket.on("data", chunk => {
+        buffer += chunk;
+        const newline = buffer.indexOf("\n");
+        if (newline < 0) return;
+        const { method, id, target } = JSON.parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        requests.push({ method, id, target, socket });
+        if (id === "held") { held.resolve(); return; }
+        if (id === "blackholed") return;
+        const line = JSON.stringify({ id: id === "wrong" ? "another" : id, ok: true, result: { target } }) + "\n";
+        socket.write(line.slice(0, 19));
+        setImmediate(() => socket.write(line.slice(19)));
+      });
+    });
+    const listener = server;
+    await new Promise<void>((resolve, reject) => listener.once("error", reject).listen(0, "127.0.0.1", resolve));
+    const address = listener.address();
+    assert.ok(address && typeof address !== "string");
+    const pinned = { ...PEER, fingerprint: hash(leaf), leaf, rpcPort: address.port };
+    const mutable = host as unknown as { connected: typeof pinned; identityPromise: Promise<{ key: string; cert: string }> };
+    mutable.connected = pinned;
+    mutable.identityPromise = Promise.resolve({ key, cert });
+    const old = host.session();
+    const version = { epoch: "live", revision: 1 };
+    const observation: { bytes?: number } = {};
+    for (const id of ["first", "second"]) {
+      assert.deepEqual(await old.rpc("frame.next", { credit: randomUUID() }, version, id, observation), { target: PEER.target });
+      assert.equal(observation.bytes, Buffer.byteLength(JSON.stringify({ id, ok: true, result: { target: PEER.target } }) + "\n"));
+    }
+    assert.equal(requests[0].socket, requests[1].socket);
+    await old.rpc("reflect", {});
+    assert.notEqual(requests[2].socket, requests[0].socket, "reflection stays on its own ordinary RPC");
+    await assert.rejects(old.rpc("frame.next", {}, version, "wrong"), { code: "invalid_host_reply" });
+    assert.equal(requests[3].socket, requests[0].socket);
+    const pending = old.rpc("frame.next", {}, version, "held");
+    await held.promise;
+    assert.notEqual(requests[4].socket, requests[0].socket, "malformed record retires the stream before another credit");
+    await assert.rejects(old.rpc("frame.next", {}, version, "blocked"), { code: "busy" });
+    const closed = new Promise<void>(resolve => requests[4].socket.once("close", () => resolve()));
+    host.disconnect();
+    await assert.rejects(pending, { code: "host_changed" });
+    await closed;
+    await assert.rejects(old.rpc("frame.next", {}, version, "stale"), { code: "host_changed" });
+    mutable.connected = { ...pinned, target: "another-paired-target" };
+    await host.session().rpc("frame.next", {}, version, "current");
+    assert.deepEqual(requests.map(({ id }) => id).filter(id => id === "blocked" || id === "stale"), []);
+    assert.equal(requests.at(-1)?.target, "another-paired-target");
+    assert.notEqual(requests.at(-1)?.socket, requests[4].socket);
+    const started = performance.now();
+    await assert.rejects(host.session().rpc("frame.next", {}, version, "blackholed"), { code: "frame_deadline" });
+    assert.ok(performance.now() - started < 2000, "the preview channel observes a silent reply within the freeze budget");
+    await host.session().rpc("frame.next", {}, version, "after-deadline");
+    assert.notEqual(requests.at(-1)?.socket, requests.at(-2)?.socket);
+  } finally {
+    host.disconnect();
+    for (const socket of sockets) socket.destroy();
+    if (server) await new Promise<void>(resolve => server!.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the UDP relay keeps transient busy samples recoverable and stops on an unobserved draw", async () => {
   const host = new FixtureHost();
   const workspace = new Workspace(host as unknown as HostClient);
@@ -594,6 +1147,20 @@ test("WebGPU Inspector adopts an exact OSC draw without changing activation or s
     assert.equal(sampled.drawnReceipt?.revision, mapped.reflected?.revision);
     assert.equal(sampled.drawnReceipt?.frame, sampled.reflected?.frame);
     assert.deepEqual(sampled.reflected?.uniforms[0].values, [binding.high]);
+    const [timing] = workspace.previewOscDiagnostics();
+    assert.equal(timing.id, sampled.drawnReceipt?.id);
+    assert.equal(timing.frame, sampled.drawnReceipt?.frame);
+    assert.equal(timing.sequence, 1);
+    assert.equal(timing.slot, slot.id);
+    assert.ok(timing.receiptAtMs >= timing.admittedAtMs);
+
+    // Foundation can round the JSON expansion of a native Float to a nearby Double.
+    host.webgpuSampleReadback = 0.029999999329447736;
+    await delay(40);
+    await send(samplePort, 0.03);
+    await waitForCallback(() => workspace.view().drawnReceipt?.result?.sequence === 2);
+    assert.equal(workspace.view().samplePort, samplePort);
+    host.webgpuSampleReadback = undefined;
 
     const doc = sampled.document!;
     const broken = "incomplete WGSL";
@@ -979,7 +1546,8 @@ test("a fresh port with the same epoch does not release the prior proof barrier"
   await workspace.connectRemembered(newPeer.fingerprint);
   host.state.epoch = initial.reflected!.epoch;
   const countBefore = host.requested.filter(request => request.method === "run.prepare").length;
-  assert.equal((await workspace.run()).run.phase, "uncertain");
+  assert.throws(() => workspace.run(), { code: "restore_required" });
+  assert.equal((await workspace.restore()).run.phase, "uncertain");
   assert.equal(host.requested.filter(request => request.method === "run.prepare").length, countBefore);
   assert.ok(!host.sessionRequests.some(request => request.recovery && request.port === newPeer.endpoint.port));
 });
@@ -1484,7 +2052,8 @@ test("opening GLSL from a failed Hydra Run preserves the emitting patch identity
   const calls = candidateCalls(host).length;
   const preview = structuredClone(host.state);
   const cancelled = await workspace.openGeneratedDraft(displayed.selection, async () => false);
-  assert.deepEqual(cancelled, before);
+  assert.ok(cancelled.viewSequence > before.viewSequence);
+  assert.deepEqual(cancelled, { ...before, viewSequence: cancelled.viewSequence });
   const lateWorking = working + "// Edited during the prompt\n";
   await assert.rejects(workspace.openGeneratedDraft(displayed.selection, async () => {
     setSource(workspace, lateWorking);
@@ -2129,7 +2698,7 @@ for (const [detection, language] of [["reflect", "glsl"], ["manual Run", "hydra-
     assert.deepEqual(blocked.drawnReceipt, initial.drawnReceipt);
     const accepted = blocked.document?.acceptedArtifact;
 
-    host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true,
+    host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true, inlinePreview: true, livePreview: true,
       uniforms: [], slots: [], webgpuAuto: true };
     host.autoBackend = "opengl";
     host.compileError = new HostError("shader_failed", "The OpenGL candidate failed to compile.");
@@ -2176,7 +2745,7 @@ test("An accepted legacy OpenGL draft still requires Restore after a renderer re
   await workspace.openSource(SOURCE);
   const initial = await workspace.run();
   setSource(workspace, "// working edit\n" + SOURCE_BYTES.toString());
-  host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true, uniforms: [], slots: [] };
+  host.state = { target: PEER.target, epoch: "epoch-b", revision: 0, needsRestore: true, inlinePreview: true, livePreview: true, uniforms: [], slots: [] };
 
   assert.equal((await workspace.reflect()).run.phase, "restore_required");
   assert.throws(() => workspace.run(), { code: "restore_required" });

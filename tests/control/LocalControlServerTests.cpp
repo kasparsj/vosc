@@ -322,6 +322,23 @@ bool testStalledClientDoesNotBlockAnotherClient() {
     return true;
 }
 
+bool testDraftFrameReplyFitsOneUpdate() {
+    TempDirectory directory;
+    control::LocalControlServer server;
+    CHECK(server.start(directory.socketPath(), true));
+    ClientSocket preview(directory.socketPath());
+    ClientSocket control(directory.socketPath());
+    const std::string image(240U * 1024U - 1U, 'x');
+    preview.sendBytes("frame\n");
+    control.sendBytes("control\n");
+    server.update([&](const std::string& request) {
+        return request == "frame" ? image : std::string("ok");
+    }, 0.0);
+    CHECK(control.receiveAvailable() == "ok\n");
+    CHECK(preview.receiveAvailable() == image + "\n");
+    return true;
+}
+
 bool testDisconnectedClientIsRemoved() {
     TempDirectory directory;
     control::LocalControlServer server;
@@ -444,6 +461,7 @@ int main() {
         {"input bound", testInputLimitClosesOversizedClient},
         {"output bound", testOutputLimitClosesClient},
         {"stalled client fairness", testStalledClientDoesNotBlockAnotherClient},
+        {"single-update bounded draft frame reply", testDraftFrameReplyFitsOneUpdate},
         {"disconnected client", testDisconnectedClientIsRemoved},
         {"handler exception", testHandlerExceptionReturnsStructuredError},
         {"idle timeout", testIdleTimeoutUsesCallerClock},

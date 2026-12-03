@@ -11,6 +11,7 @@
 #include "../light/Lights.h"
 #include "ofAppGLFWWindow.h"
 #include <GLFW/glfw3.h>
+#include <FreeImage.h>
 #include <algorithm>
 #include <array>
 #include <utility>
@@ -19,6 +20,8 @@
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -35,6 +38,8 @@ using Json = ofJson;
 
 constexpr char draftCallbackUniform[] = "u_vosc_callback";
 constexpr float draftCallbackInitial = 0.25f;
+constexpr int liveFrameWidth = 160;
+constexpr int liveFrameHeight = 120;
 
 struct Invalid : std::runtime_error {
     std::string code;
@@ -120,6 +125,25 @@ std::pair<int, int> nativeFramebufferSize() {
     int height = -1;
     glfwGetFramebufferSize(window, &width, &height);
     return {width, height};
+}
+
+bool editorGlFramebufferReady() {
+    GLint framebuffer = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+    return framebuffer != 0 && glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+bool completeEditorGlDraw() {
+    if (!editorGlFramebufferReady() || glGetError() != GL_NO_ERROR) return false;
+    const auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!fence) return false;
+    const auto status = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1'000'000'000);
+    glDeleteSync(fence);
+    return (status == GL_ALREADY_SIGNALED || status == GL_CONDITION_SATISFIED) && glGetError() == GL_NO_ERROR;
+}
+
+void clearEditorGlErrors() {
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {}
 }
 
 int uniformComponents(GLenum type) {
@@ -863,15 +887,19 @@ void EngineControl::bindScene(RenderSystem& render, CommandSystem& commands, Run
 void EngineControl::setup() {
     const char* path = std::getenv("VOSC_CONTROL_SOCKET");
     if (!path || !*path) return;
-    if (!server.start(path)) {
+    if (const auto* epoch = std::getenv("VOSC_DRAFT_RENDERER_EPOCH");
+        draftPreview && epoch && std::strlen(epoch) == 36) draftRendererEpoch = epoch;
+    if (!server.start(path, !draftRendererEpoch.empty())) {
         ofLogError("control") << server.getLastError();
         return;
     }
+    if (!draftRendererEpoch.empty()) liveFrameDirectory = std::filesystem::path(path).parent_path().string();
     telemetry.setup();
     updateTelemetry.setup();
 }
 
 void EngineControl::shutdown() {
+    closeDraftReadback();
 #ifdef VOSC_WEBGPU_M1
     translationJob.cancel();
     draftWebGpuStaging.reset();
@@ -977,6 +1005,33 @@ Json EngineControl::dispatch(const Json& request) {
         if (existing->request != request) throw Invalid("id_conflict", "retained ID has different content");
         return existing->response;
     }
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_snapshot") {
+        auto response = reply(id, "ok");
+        response["result"] = requestDraftSnapshot(params);
+        return response;
+    }
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_frame_next") {
+        auto response = reply(id, "ok");
+        response["result"] = requestDraftCredit(params);
+        return response;
+    }
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_frame_status") {
+        auto response = reply(id, "ok");
+        response["result"] = draftCreditStatus(params);
+        return response;
+    }
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_frame_timing") {
+        auto response = reply(id, "ok");
+        response["result"] = draftTiming(params);
+        return response;
+    }
+#ifdef VOSC_RECOVERY_TESTING
+    if (draftPreview && !draftRendererEpoch.empty() && method == "draft_live_test_exit") {
+        keys(params, {});
+        ofExit(0);
+        return reply(id, "ok");
+    }
+#endif
 #ifdef VOSC_WEBGPU_M1
 #ifdef VOSC_RECOVERY_TESTING
     if (draftPreview && method == "draft_webgpu_test_reject_next") {
@@ -1077,7 +1132,7 @@ Json EngineControl::dispatch(const Json& request) {
         response["result"] = m1Status();
         return response;
     }
-    if (draftPreview && method == "draft_m1_switch") {
+    if (draftPreview && !draftEditorTarget && method == "draft_m1_switch") {
         keys(params, {"backend"}, {"source"});
         auto backend = text(params["backend"], 6, "backend");
         if (backend == "webgpu") {
@@ -1430,6 +1485,8 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     if (draftWebGpuLost)
         throw Invalid("draft_state_lost", "WebGPU presentation could not be confirmed. Start a fresh preview session");
 #endif
+    if (draftEditorGlLost)
+        throw Invalid("draft_state_lost", "OpenGL Editor output was lost. Start a fresh preview session");
     if (cursor(params["revision"], UINT64_MAX, "revision") != revision)
         throw Invalid("stale_revision", "The native draft configuration changed");
     if (render().getLayers().size() != 1 || !render().getLayers()[0])
@@ -1635,9 +1692,11 @@ bool EngineControl::executeDraft(const std::string& id, const std::string& metho
     if (switchingToOpenGl) {
         if (draftWebGpuControlWrite || !draftWebGpuCommit.empty())
             throw Invalid("draft_busy", "A WebGPU mutation is awaiting presentation");
-        auto* window = nativeGlWindow();
-        if (!window || glfwWindowShouldClose(window))
-            throw Invalid("backend_switch_failed", "The OpenGL preview window is unavailable");
+        if (!draftEditorTarget) {
+            auto* window = nativeGlWindow();
+            if (!window || glfwWindowShouldClose(window))
+                throw Invalid("backend_switch_failed", "The OpenGL preview window is unavailable");
+        }
     }
 #else
     constexpr bool switchingToOpenGl = false;
@@ -1760,7 +1819,11 @@ bool EngineControl::prepareOpenGlDraft(const std::string& id, const Json& params
 }
 
 bool EngineControl::settleDraftDraw() {
-    if (draftDraw.id.empty()) return true;
+    if (draftEditorGlLost) return false;
+    if (draftDraw.id.empty()) {
+        if (draftEditorTarget && !editorGlFramebufferReady()) draftEditorGlLost = true;
+        return !draftEditorGlLost;
+    }
     auto& entry = receipts.at(draftDraw.id);
     const auto method = entry.request["method"].get<std::string>();
     const int layer = method == "publish_shader" ? entry.request["params"]["layer"].get<int>() : 0;
@@ -1793,7 +1856,7 @@ bool EngineControl::settleDraftDraw() {
         }
         return true;
     };
-    bool coherent = coherentDraw();
+    bool coherent = coherentDraw() && (!draftEditorTarget || completeEditorGlDraw());
 #ifdef VOSC_WEBGPU_M1
     if (draftDraw.handoffActivation.is_object()) {
 #ifdef VOSC_RECOVERY_TESTING
@@ -1826,11 +1889,16 @@ bool EngineControl::settleDraftDraw() {
             draftSampleSequence = draftDraw.previousSampleSequence;
             revision = draftDraw.previousRevision;
             renderedRevision = revision;
-            // GLFW has not swapped the back buffer yet. Replace the rejected draw without
-            // re-entering command processing, simulation updates, or receipt callbacks.
+            // Replace the rejected pixels before the back buffer or the Editor frame is published.
+            // The retained draw does not re-enter simulation updates or receipt callbacks.
+            if (draftEditorTarget) {
+                clearEditorGlErrors();
+                ofClear(0, 0, 0, 255);
+            }
             render().draw(runtime().camera);
             observeSelfFeedbackDraw();
-            coherent = coherentDraw();
+            coherent = coherentDraw() && (!draftEditorTarget || completeEditorGlDraw());
+            if (draftEditorTarget && !coherent) draftEditorGlLost = true;
             entry.response = failure(draftDraw.id, coherent ? "draft_rolled_back" : "draft_state_lost",
                 coherent ? "The previous draft was restored and composed" : "The previous draft could not be observed");
             entry.response["result"] = {{"scene", scene()}, {"restored_previous", coherent}};
@@ -1842,6 +1910,7 @@ bool EngineControl::settleDraftDraw() {
             entry.response["result"] = std::move(result);
         }
     } else if (!coherent) {
+        if (draftEditorTarget) draftEditorGlLost = true;
         entry.response = failure(draftDraw.id, "draft_state_lost", "The changed draft state could not be observed");
     } else {
         entry.response = reply(draftDraw.id, "rendered");
@@ -2364,6 +2433,7 @@ Json EngineControl::recoveryTestInspectPrograms(const std::vector<unsigned>& pro
 
 void EngineControl::update() {
     if (!server.isRunning()) return;
+    pollDraftCredit();
 #ifdef VOSC_WEBGPU_M1
     if (m1OpenGlStaged) completeM1OpenGlHandoff();
 #endif
@@ -2385,6 +2455,10 @@ void EngineControl::update() {
         discardDraftCandidate();
     }
     server.update([this](const std::string& line) { return handle(line); }, ofGetElapsedTimef());
+    if (draftEditorGlLost) {
+        ofExit(EXIT_FAILURE);
+        return;
+    }
 #ifdef VOSC_WEBGPU_M1
     if (draftDraw.handoffDrawn) completeDraftOpenGlHandoff();
     pollDraftWebGpuPrepare();
@@ -2448,6 +2522,7 @@ Json EngineControl::capabilities() const {
                         {"recipe_images_bytes", 4194304}, {"recipe_bundle_bytes", 61440},
                         {"trial_ttl_ms_min", 1000}, {"trial_ttl_ms_max", 30000}}},
             {"revision_scope", "successful API controls; external_epoch counts legacy dispatch/input; animation and file-watch reloads are not versioned"}};
+    if (draftEditorTarget) result["features"]["draft_editor_target"] = true;
     if (draftPreview) {
         result["features"]["draft_webgpu_auto"] = true;
 #ifdef VOSC_WEBGPU_M1
@@ -2458,7 +2533,7 @@ Json EngineControl::capabilities() const {
         result["features"]["draft_webgpu_translation"] = !translationTools.directory.empty();
         result["features"]["draft_webgpu_hydra_self_feedback"] = !translationTools.directory.empty();
         result["operations"].push_back("draft_m1_status");
-        result["operations"].push_back("draft_m1_switch");
+        if (!draftEditorTarget) result["operations"].push_back("draft_m1_switch");
         if (m1Preview)
             result["draft_renderer"] = {{"backend", "webgpu"}, {"api", m1Preview->backend}, {"adapter", m1Preview->adapter}};
         else
@@ -2472,6 +2547,12 @@ Json EngineControl::capabilities() const {
         for (auto method : {"draft_prepare", "draft_commit", "draft_cancel", "draft_fence", "draft_sample",
                             "draft_callback", "draft_configure_slot", "draft_bind_uniform"})
             result["operations"].push_back(method);
+        if (!draftRendererEpoch.empty()) {
+            result["operations"].push_back("draft_snapshot");
+            result["operations"].push_back("draft_frame_next");
+            result["operations"].push_back("draft_frame_status");
+            result["operations"].push_back("draft_frame_timing");
+        }
     }
     return result;
 }
@@ -2685,6 +2766,7 @@ Json EngineControl::scene() const {
         auto slots = Json::object();
         if (!wgsl) for (const auto& [name, input] : runtime().inputs.all()) slots[name] = input->get();
         result["draft_slots"] = std::move(slots);
+        if (draftEditorGlLost) result["draft_device_lost"] = true;
     }
 #ifdef VOSC_WEBGPU_M1
     if (wgsl) {
@@ -2712,16 +2794,13 @@ Json EngineControl::scene() const {
 }
 
 namespace {
-void captureComposedPng(const Json& params, int& backingWidth, int& backingHeight,
-                        ofPixels& pixels, ofBuffer& png) {
+ofPixels readComposedPixels(int budget) {
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
     int width = viewport[2], height = viewport[3];
-    int budget = params.value("max_readback_pixels", 16 * 1024 * 1024);
     if (width <= 0 || height <= 0 || uint64_t(width) * height > static_cast<uint64_t>(budget))
         throw Invalid("readback_failed", "framebuffer unavailable or exceeds requested readback budget");
-    backingWidth = width;
-    backingHeight = height;
+    ofPixels pixels;
     pixels.allocate(width, height, OF_PIXELS_RGBA);
     GLint packAlignment, packBuffer;
     glGetIntegerv(GL_PACK_ALIGNMENT, &packAlignment);
@@ -2735,12 +2814,500 @@ void captureComposedPng(const Json& params, int& backingWidth, int& backingHeigh
     glPixelStorei(GL_PACK_ALIGNMENT, packAlignment);
     if (error != GL_NO_ERROR) throw Invalid("readback_failed", "OpenGL pixel readback failed");
     pixels.mirror(true, false);
-    int maximum = params.value("max_width", 640);
-    double scale = std::min(1.0, std::min(double(maximum) / width, 1024.0 / height));
+    return pixels;
+}
+
+void fitPixels(ofPixels& pixels, int maxWidth, int maxHeight) {
+    const auto width = pixels.getWidth(), height = pixels.getHeight();
+    const auto scale = std::min(1.0, std::min(double(maxWidth) / width, double(maxHeight) / height));
     if (scale < 1) pixels.resize(std::max(1, int(width * scale)), std::max(1, int(height * scale)));
+}
+
+void captureComposedPng(const Json& params, int& backingWidth, int& backingHeight,
+                        ofPixels& pixels, ofBuffer& png) {
+    pixels = readComposedPixels(params.value("max_readback_pixels", 16 * 1024 * 1024));
+    backingWidth = pixels.getWidth();
+    backingHeight = pixels.getHeight();
+    fitPixels(pixels, params.value("max_width", 640), 1024);
     if (!ofSaveImage(pixels, png, OF_IMAGE_FORMAT_PNG)) throw Invalid("readback_failed", "PNG encoding failed");
 }
+
+bool validCredit(std::string_view value) {
+    if (value.size() != 36) return false;
+    for (size_t position = 0; position < value.size(); ++position) {
+        const auto character = static_cast<unsigned char>(value[position]);
+        if (position == 8 || position == 13 || position == 18 || position == 23) {
+            if (character != '-') return false;
+        } else if (!std::isxdigit(character)) return false;
+    }
+    return true;
+}
+
+std::filesystem::path creditFile(const std::string& directory, const std::string& credit) {
+    return std::filesystem::path(directory) / ("preview-" + credit + ".json");
+}
+
+Json omittedCredit(const std::string& credit) {
+    return {{"state", "omitted"}, {"credit", credit}};
+}
+
+Json publishCreditRecord(const std::filesystem::path& path, const Json& result) {
+    constexpr size_t limit = 240 * 1024;
+    const auto& credit = result.at("credit").get_ref<const std::string&>();
+    auto encoded = result.dump();
+    const bool frame = encoded.size() <= limit && result.at("state") == "frame";
+    if (!frame) encoded = omittedCredit(credit).dump();
+    auto pending = path;
+    pending.replace_extension(".tmp");
+    std::error_code error;
+    std::ofstream output(pending, std::ios::out | std::ios::binary | std::ios::trunc);
+    output.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+    output.close();
+    if (output) {
+        std::filesystem::rename(pending, path, error);
+        if (!error) return {{"state", frame ? "frame" : "omitted"}};
+    }
+    std::filesystem::remove(pending, error);
+    return {{"state", "delivery_failed"}};
+}
+
+bool encodeLivePng(ofPixels& pixels, ofBuffer& output) {
+    // At the live extent even an incompressible RGBA PNG fits the framed budget.
+    // Avoid deflating each animated frame on the delivery deadline.
+#ifdef TARGET_LITTLE_ENDIAN
+    pixels.swapRgb();
+#endif
+    const auto width = static_cast<int>(pixels.getWidth());
+    const auto height = static_cast<int>(pixels.getHeight());
+    std::unique_ptr<FIBITMAP, decltype(&FreeImage_Unload)> bitmap(
+        FreeImage_ConvertFromRawBits(pixels.getData(), width, height, width * 4, 32,
+            FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK, TRUE), FreeImage_Unload);
+    std::unique_ptr<FIMEMORY, decltype(&FreeImage_CloseMemory)> stream(FreeImage_OpenMemory(), FreeImage_CloseMemory);
+    BYTE* bytes = nullptr;
+    DWORD size = 0;
+    if (!bitmap || !stream || !FreeImage_SaveToMemory(FIF_PNG, bitmap.get(), stream.get(), PNG_Z_NO_COMPRESSION) ||
+        !FreeImage_AcquireMemory(stream.get(), &bytes, &size)) return false;
+    output.set(reinterpret_cast<const char*>(bytes), size);
+    return true;
+}
+
+#ifdef VOSC_RECOVERY_TESTING
+bool holdLiveReadback(const std::string& directory) {
+    std::error_code error;
+    return std::filesystem::exists(std::filesystem::path(directory) / "hold-live-readback", error);
+}
+
+void reportLiveReadback(const std::string& directory, const char* event, const Json& fields) {
+    if (holdLiveReadback(directory))
+        std::ofstream(std::filesystem::path(directory) / event) << fields.dump() << '\n';
+}
+#endif
 } // namespace
+
+bool EngineControl::matchesDraftSnapshot(const DraftFrameFence& snapshot) const {
+    return !draftEditorGlLost && draftActivation.is_object() && draftActivation.value("lease", std::string()) == snapshot.lease &&
+        draftActivation.value("commit_id", std::string()) == snapshot.commit && renderedRevision == snapshot.revision &&
+        revision == snapshot.revision && !fencedDraftLeases.count(snapshot.lease);
+}
+
+EngineControl::DraftFrameFence EngineControl::draftFrameFence(const Json& params) const {
+    DraftFrameFence fence{text(params.at("lease"), 64, "lease"), text(params.at("commit_id"), 64, "commit_id"),
+        cursor(params.at("revision"), UINT64_MAX, "revision")};
+    if (draftEditorGlLost) throw Invalid("frame_unavailable", "The OpenGL Editor output is no longer drawing");
+    if (!matchesDraftSnapshot(fence))
+        throw Invalid("stale_frame", "The requested accepted draft is no longer drawing");
+#ifdef VOSC_WEBGPU_M1
+    if (draftWebGpuActive() && (draftWebGpuLost || m1Preview->deviceLost() || m1Preview->shouldClose()))
+        throw Invalid("frame_unavailable", "The WebGPU preview is no longer drawing");
+#endif
+    return fence;
+}
+
+Json EngineControl::requestDraftSnapshot(const Json& params) {
+    keys(params, {"lease", "commit_id", "revision"});
+    const auto now = monotonicSeconds();
+    DraftSnapshot request{draftFrameFence(params), now + 1.0, nullptr};
+    if (draftCredit && draftCredit->stage == DraftLiveCredit::Stage::ready) clearDraftCredit();
+    if (draftCredit) throw Invalid("busy", "A live readback occupies the frame slot");
+    if (draftSnapshot && draftSnapshot->expiresAt > now && matchesDraftSnapshot(*draftSnapshot)) {
+        if (draftSnapshot->result.is_null()) return {{"state", "pending"}};
+        auto result = std::move(draftSnapshot->result);
+        draftSnapshot.reset();
+        return result;
+    }
+    draftSnapshot = std::move(request);
+    return {{"state", "pending"}};
+}
+
+Json EngineControl::requestDraftCredit(const Json& params) {
+    keys(params, {"lease", "commit_id", "revision", "credit"});
+    auto fence = draftFrameFence(params);
+    auto credit = text(params.at("credit"), 36, "credit");
+    if (!validCredit(credit)) throw Invalid("invalid_params", "A bounded frame credit is required");
+
+    const auto now = monotonicSeconds();
+    if (draftSnapshot && draftSnapshot->expiresAt > now && matchesDraftSnapshot(*draftSnapshot))
+        throw Invalid("busy", "A still occupies the frame slot");
+    draftSnapshot.reset();
+    if (std::find(recentDraftCredits.begin(), recentDraftCredits.end(), credit) != recentDraftCredits.end())
+        throw Invalid("stale_frame", "The frame credit was already admitted");
+    if (draftCredit && draftCredit->stage == DraftLiveCredit::Stage::ready) clearDraftCredit();
+    if (draftCredit) throw Invalid("busy", "A live readback occupies the frame slot");
+    recentDraftCredits.push_back(credit);
+    if (recentDraftCredits.size() > 64) recentDraftCredits.pop_front();
+    draftCredit = DraftLiveCredit{std::move(fence), std::move(credit), frame, now, now + 0.75};
+    if (draftFrameTiming) ++draftFrameTiming->credits;
+    return {{"state", "pending"}};
+}
+
+Json EngineControl::draftCreditStatus(const Json& params) const {
+    keys(params, {"lease", "commit_id", "revision", "credit"});
+    draftFrameFence(params);
+    const auto credit = text(params.at("credit"), 36, "credit");
+    if (!validCredit(credit)) throw Invalid("invalid_params", "A bounded frame credit is required");
+    if (!draftCredit || draftCredit->credit != credit || draftCredit->obsolete ||
+        draftCredit->expiresAt <= monotonicSeconds() || !matchesDraftSnapshot(*draftCredit))
+        throw Invalid("stale_frame", "The frame credit is no longer active");
+    return {{"state", draftCredit->outcome}, {"credit", credit}};
+}
+
+void EngineControl::clearDraftCredit() {
+    if (!draftCredit) return;
+    std::error_code error;
+    std::filesystem::remove(creditFile(liveFrameDirectory, draftCredit->credit), error);
+    draftCredit.reset();
+}
+
+void EngineControl::finishDraftCredit(std::string outcome) {
+    if (draftFrameTiming) {
+        if (outcome == "frame") ++draftFrameTiming->encoded;
+        else if (outcome == "omitted") ++draftFrameTiming->omitted;
+        else ++draftFrameTiming->deliveryFailed;
+    }
+    draftCredit->outcome = std::move(outcome);
+    draftCredit->stage = DraftLiveCredit::Stage::ready;
+}
+
+void EngineControl::omitDraftCredit() {
+    auto& credit = *draftCredit;
+    try {
+        auto path = creditFile(liveFrameDirectory, credit.credit);
+        liveFrameEncoder = std::async(std::launch::async,
+            [path = std::move(path), result = omittedCredit(credit.credit)] { return publishCreditRecord(path, result); });
+        credit.stage = DraftLiveCredit::Stage::encoding;
+    } catch (const std::exception&) {
+        finishDraftCredit("delivery_failed");
+    }
+}
+
+Json EngineControl::draftTiming(const Json& params) const {
+    keys(params, {}, {"after"});
+    const auto after = params.contains("after") ? cursor(params.at("after"), UINT64_MAX, "after") : 0;
+    auto draws = Json::array();
+    if (!draftFrameTiming) return {{"draws", std::move(draws)}};
+    const auto& timing = *draftFrameTiming;
+    const auto capacity = timing.draws.size();
+    for (auto index = timing.count > capacity ? timing.count - capacity : 0; index < timing.count; ++index) {
+        const auto& draw = timing.draws[index % capacity];
+        if (draw.frame > after) draws.push_back({draw.frame, draw.sample, draw.timeMs});
+    }
+    return {{"draws", std::move(draws)}, {"count", timing.count}, {"credits", timing.credits},
+            {"scheduled", timing.scheduled}, {"encoded", timing.encoded}, {"omitted", timing.omitted},
+            {"delivery_failed", timing.deliveryFailed},
+            {"discarded", timing.discarded}, {"occupied", bool(draftCredit)}, {"capacity", 1}};
+}
+
+void EngineControl::noteDraftPreviewDraw(uint64_t draw, bool webGpu) {
+    if (!draftPreview || draftRendererEpoch.empty() || !draftActivation.is_object()) return;
+    if (!draftFrameTiming) draftFrameTiming = std::make_unique<DraftFrameTiming>();
+    auto& timing = *draftFrameTiming;
+    timing.draws[timing.count++ % timing.draws.size()] = {draw, draftSampleSequence, monotonicSeconds() * 1000};
+    startDraftCreditDraw(draw, webGpu);
+}
+
+void EngineControl::captureDraftSnapshot(bool coherent, uint64_t draw, bool webGpu) {
+    if (!draftSnapshot) return;
+    if (draftSnapshot->expiresAt <= monotonicSeconds() || !matchesDraftSnapshot(*draftSnapshot)) {
+        draftSnapshot.reset();
+        return;
+    }
+    if (!coherent || !draftSnapshot->result.is_null()) return;
+
+    constexpr int readbackLimit = 1024 * 1024;
+    constexpr size_t recordLimit = 240 * 1024;
+    try {
+        ofPixels pixels;
+#ifdef VOSC_WEBGPU_M1
+        if (webGpu) {
+            const auto rgba = m1Preview->readbackAcceptedFrame();
+            pixels.setFromPixels(rgba.data(), m1Preview->width, m1Preview->height, OF_PIXELS_RGBA);
+        } else
+#endif
+        pixels = readComposedPixels(readbackLimit);
+        fitPixels(pixels, 240, 180);
+        ofBuffer png;
+        if (!ofSaveImage(pixels, png, OF_IMAGE_FORMAT_PNG))
+            throw Invalid("readback_failed", "PNG encoding failed");
+        Json result = {{"state", "frame"}, {"epoch", draftRendererEpoch}, {"lease", draftSnapshot->lease},
+            {"commit_id", draftSnapshot->commit}, {"revision", draftSnapshot->revision}, {"frame", draw},
+            {"backend", webGpu ? "webgpu" : "opengl"}, {"width", pixels.getWidth()}, {"height", pixels.getHeight()},
+            {"format", "png"}, {"data_base64", base64(png)}};
+        if (result.dump().size() <= recordLimit) {
+            draftSnapshot->result = std::move(result);
+            return;
+        }
+    } catch (const std::exception&) {
+        // A missing image is independent of the accepted shader and its mutation receipts.
+    }
+    draftSnapshot->result = {{"state", "omitted"}};
+}
+
+void EngineControl::submitGlDraftReadback() {
+    auto& readback = draftGlReadback;
+    GLint viewport[4], samples;
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_SAMPLES, &samples);
+    const int width = viewport[2], height = viewport[3];
+    if (width <= 0 || height <= 0 || uint64_t(width) * height > 1024 * 1024 || readback.fence)
+        throw Invalid("readback_failed", "The OpenGL drawable is unavailable for a bounded readback");
+    const auto scale = samples > 1 ? 1.0 :
+        std::min({1.0, double(liveFrameWidth) / width, double(liveFrameHeight) / height});
+    readback.width = std::max(1, int(width * scale));
+    readback.height = std::max(1, int(height * scale));
+    GLint priorRead, priorDraw, priorColor, priorPack, priorAlignment, priorRowLength;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &priorRead);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &priorDraw);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &priorColor);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &priorPack);
+    glGetIntegerv(GL_PACK_ALIGNMENT, &priorAlignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &priorRowLength);
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {}
+
+    GLint x = viewport[0], y = viewport[1];
+    if (scale < 1) {
+        if (!readback.framebuffer) {
+            glGenFramebuffers(1, &readback.framebuffer);
+            glGenRenderbuffers(1, &readback.color);
+        }
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, readback.framebuffer);
+        if (readback.colorWidth != readback.width || readback.colorHeight != readback.height) {
+            glBindRenderbuffer(GL_RENDERBUFFER, readback.color);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, readback.width, readback.height);
+            glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, readback.color);
+            readback.colorWidth = readback.width;
+            readback.colorHeight = readback.height;
+        }
+        const auto scissor = glIsEnabled(GL_SCISSOR_TEST);
+        if (scissor) glDisable(GL_SCISSOR_TEST);
+        glBlitFramebuffer(x, y, x + width, y + height, 0, 0, readback.width, readback.height,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        if (scissor) glEnable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, readback.framebuffer);
+        x = y = 0;
+    }
+
+    if (!readback.buffer) glGenBuffers(1, &readback.buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, readback.buffer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(readback.width) * readback.height * 4,
+                 nullptr, GL_STREAM_READ);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glReadPixels(x, y, readback.width, readback.height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    readback.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    const auto error = glGetError();
+    glPixelStorei(GL_PACK_ROW_LENGTH, priorRowLength);
+    glPixelStorei(GL_PACK_ALIGNMENT, priorAlignment);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, priorPack);
+    glBindRenderbuffer(GL_RENDERBUFFER, priorColor);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, priorRead);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, priorDraw);
+    if (error != GL_NO_ERROR || !readback.fence) {
+        if (readback.fence) glDeleteSync(std::exchange(readback.fence, nullptr));
+        glDeleteBuffers(1, &readback.buffer);
+        readback.buffer = 0;
+        throw Invalid("readback_failed", "The OpenGL staging copy did not submit");
+    }
+}
+
+void EngineControl::startDraftCreditDraw(uint64_t draw, bool webGpu) {
+    using Stage = DraftLiveCredit::Stage;
+    if (!draftCredit || draftCredit->stage != Stage::awaitingDraw ||
+        draw <= draftCredit->afterFrame || !matchesDraftSnapshot(*draftCredit)) return;
+    auto& credit = *draftCredit;
+    credit.draw = draw;
+    credit.drawnAt = monotonicSeconds();
+    if (draftFrameTiming) ++draftFrameTiming->scheduled;
+    try {
+#ifdef VOSC_WEBGPU_M1
+        if (webGpu) {
+            credit.context = m1Preview->contextId;
+#ifdef VOSC_RECOVERY_TESTING
+            const auto directory = std::filesystem::path(liveFrameDirectory);
+            std::error_code error;
+            const auto reject = std::filesystem::remove(directory / "reject-live-copy", error);
+            const auto delay = std::filesystem::exists(directory / "delay-live-retirement", error);
+            m1Preview->configureLiveReadbackFault(reject, delay);
+#endif
+            m1Preview->submitLiveReadback();
+            credit.stage = Stage::dawnReadback;
+#ifdef VOSC_RECOVERY_TESTING
+            reportLiveReadback(liveFrameDirectory, "live-copy-submitted",
+                {{"credit", credit.credit}, {"frame", draw}, {"backend", "webgpu"}});
+#endif
+            return;
+        }
+#else
+        (void)webGpu;
+#endif
+        submitGlDraftReadback();
+        credit.stage = Stage::glReadback;
+#ifdef VOSC_RECOVERY_TESTING
+        reportLiveReadback(liveFrameDirectory, "live-copy-submitted",
+            {{"credit", credit.credit}, {"frame", draw}, {"backend", "opengl"}});
+#endif
+    } catch (const std::exception&) {
+        omitDraftCredit();
+    }
+}
+
+void EngineControl::pollDraftCredit() {
+    if (!draftCredit) return;
+    using Stage = DraftLiveCredit::Stage;
+    auto& credit = *draftCredit;
+    credit.obsolete = credit.obsolete || credit.expiresAt <= monotonicSeconds() || !matchesDraftSnapshot(credit);
+    if (credit.stage == Stage::awaitingDraw || credit.stage == Stage::ready) {
+        if (credit.obsolete) {
+            if (draftFrameTiming) ++draftFrameTiming->discarded;
+            clearDraftCredit();
+        }
+        return;
+    }
+    try {
+        if (credit.stage == Stage::encoding) {
+            if (liveFrameEncoder.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            auto result = liveFrameEncoder.get();
+            if (credit.obsolete) {
+                if (draftFrameTiming) ++draftFrameTiming->discarded;
+                clearDraftCredit();
+                return;
+            }
+            finishDraftCredit(result.at("state").get<std::string>());
+            return;
+        }
+        const bool gl = credit.stage == Stage::glReadback;
+#ifdef VOSC_RECOVERY_TESTING
+        if (holdLiveReadback(liveFrameDirectory)) return;
+#endif
+        std::vector<uint8_t> bytes;
+        int width, height;
+        if (gl) {
+            auto& readback = draftGlReadback;
+            const auto outcome = glClientWaitSync(readback.fence, 0, 0);
+            if (outcome == GL_TIMEOUT_EXPIRED) return;
+            glDeleteSync(std::exchange(readback.fence, nullptr));
+            if (outcome == GL_WAIT_FAILED) {
+                glDeleteBuffers(1, &readback.buffer);
+                readback.buffer = 0;
+                throw Invalid("readback_failed", "The OpenGL staging fence failed");
+            }
+            if (credit.obsolete) {
+                if (draftFrameTiming) ++draftFrameTiming->discarded;
+                clearDraftCredit();
+                return;
+            }
+            width = readback.width;
+            height = readback.height;
+            bytes.resize(static_cast<size_t>(width) * height * 4);
+            GLint priorPack;
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &priorPack);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, readback.buffer);
+            const auto* pixels = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes.size(), GL_MAP_READ_BIT);
+            bool intact = false;
+            if (pixels) {
+                std::memcpy(bytes.data(), pixels, bytes.size());
+                intact = glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE;
+            }
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, priorPack);
+            if (!intact) throw Invalid("readback_failed", "The OpenGL staging buffer could not be mapped");
+        } else {
+#ifdef VOSC_WEBGPU_M1
+            if (!m1Preview || m1Preview->contextId != credit.context) {
+                if (draftFrameTiming) ++draftFrameTiming->discarded;
+                clearDraftCredit();
+                return;
+            }
+            auto pixels = m1Preview->pollLiveReadback();
+            if (!pixels) return;
+            if (credit.obsolete) {
+                if (draftFrameTiming) ++draftFrameTiming->discarded;
+                clearDraftCredit();
+                return;
+            }
+            width = pixels->width;
+            height = pixels->height;
+            bytes = std::move(pixels->rgba);
+#else
+            throw Invalid("readback_failed", "WebGPU is unavailable");
+#endif
+        }
+        if (!previewEncoderInitialized) {
+            // openFrameworks lazily initializes its image codec. Do that on the
+            // render thread before the first immutable pixel job is handed off.
+            ofPixels pixel;
+            pixel.allocate(1, 1, OF_PIXELS_RGBA);
+            pixel.set(0);
+            ofBuffer discarded;
+            ofSaveImage(pixel, discarded, OF_IMAGE_FORMAT_PNG);
+            previewEncoderInitialized = true;
+        }
+        Json metadata = {{"state", "frame"}, {"credit", credit.credit}, {"epoch", draftRendererEpoch},
+            {"lease", credit.lease}, {"commit_id", credit.commit}, {"revision", credit.revision}, {"frame", credit.draw},
+            {"backend", gl ? "opengl" : "webgpu"}, {"format", "png"},
+            {"native_timing", {{"admittedMs", credit.admittedAt * 1000}, {"drawMs", credit.drawnAt * 1000},
+                {"readbackMs", monotonicSeconds() * 1000}}}};
+        auto path = creditFile(liveFrameDirectory, credit.credit);
+        credit.stage = Stage::encoding;
+        liveFrameEncoder = std::async(std::launch::async,
+            [path = std::move(path), bytes = std::move(bytes), width, height, gl,
+             result = std::move(metadata)]() mutable -> Json {
+                ofPixels pixels;
+                pixels.setFromPixels(bytes.data(), width, height, OF_PIXELS_RGBA);
+                if (gl) pixels.mirror(true, false);
+                fitPixels(pixels, liveFrameWidth, liveFrameHeight);
+                ofBuffer png;
+                if (!encodeLivePng(pixels, png))
+                    return publishCreditRecord(path, omittedCredit(result.at("credit").get<std::string>()));
+                result["width"] = pixels.getWidth();
+                result["height"] = pixels.getHeight();
+                result["data_base64"] = base64(png);
+                result["native_timing"]["encodedMs"] = monotonicSeconds() * 1000;
+                return publishCreditRecord(path, result);
+            });
+    } catch (const std::exception&) {
+        if (credit.stage == Stage::encoding) finishDraftCredit("delivery_failed");
+        else omitDraftCredit();
+    }
+}
+
+void EngineControl::closeDraftReadback() {
+    auto& readback = draftGlReadback;
+    if (readback.fence) {
+        const auto status = glClientWaitSync(readback.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 40'000'000);
+        if (status == GL_TIMEOUT_EXPIRED || status == GL_WAIT_FAILED) glFinish();
+#ifdef VOSC_RECOVERY_TESTING
+        reportLiveReadback(liveFrameDirectory, "live-copy-drained",
+            {{"backend", "opengl"}, {"shutdown", true}, {"wait_status", status}});
+#endif
+        glDeleteSync(std::exchange(readback.fence, nullptr));
+    }
+    if (readback.buffer) glDeleteBuffers(1, &readback.buffer);
+    if (readback.framebuffer) glDeleteFramebuffers(1, &readback.framebuffer);
+    if (readback.color) glDeleteRenderbuffers(1, &readback.color);
+    readback = {};
+    if (liveFrameEncoder.valid()) liveFrameEncoder.wait();
+    clearDraftCredit();
+}
 
 #ifdef VOSC_RECOVERY_TESTING
 void EngineControl::recoveryTestCaptureGraph(const char* phase, const Json& previous, uint64_t heldStep) {
@@ -3254,9 +3821,13 @@ void EngineControl::pollDraftWebGpuPrepare() {
     };
     try {
         if (!context) {
-            auto* window = nativeGlWindow();
-            if (!window) throw std::runtime_error("OpenGL preview window is unavailable");
-            draftWebGpuStaging = std::make_unique<webgpu::M1Preview>(window);
+            if (draftEditorTarget) {
+                draftWebGpuStaging = std::make_unique<webgpu::M1Preview>(ofGetWidth(), ofGetHeight());
+            } else {
+                auto* window = nativeGlWindow();
+                if (!window) throw std::runtime_error("OpenGL preview window is unavailable");
+                draftWebGpuStaging = std::make_unique<webgpu::M1Preview>(window);
+            }
             context = draftWebGpuStaging.get();
         }
         if (context->deviceLost() || context->presentationIndeterminate() || draftWebGpuLost) {
@@ -3451,6 +4022,7 @@ Json EngineControl::webGpuTestTrace() const {
         switch (event) {
             case Event::render_complete: return "render_complete";
             case Event::surface_copy_complete: return "surface_copy_complete";
+            case Event::offscreen_complete: return "offscreen_complete";
             case Event::injected_early: return "injected_early";
             case Event::injected_late: return "injected_late";
             case Event::present_enter: return "present_enter";
@@ -3507,16 +4079,31 @@ void EngineControl::rejectDraftOpenGlHandoff(const char* code, const char* messa
 }
 
 void EngineControl::completeDraftOpenGlHandoff() {
-    // The hidden OpenGL window drew and swapped while the Dawn window stayed visible.
-    auto* window = nativeGlWindow();
-    if (!window || glfwWindowShouldClose(window)) {
+    // The incoming GL draw has completed. Only a visible target needs to show its back buffer.
+    auto* window = draftEditorTarget ? nullptr : nativeGlWindow();
+    if (!draftEditorTarget && (!window || glfwWindowShouldClose(window))) {
         rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window closed before handoff");
         return;
     }
-    glfwShowWindow(window);
-    if (glfwGetWindowAttrib(window, GLFW_VISIBLE) != GLFW_TRUE) {
-        rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window could not be shown");
+    try {
+        if (m1Preview->retireLiveReadback()) {
+#ifdef VOSC_RECOVERY_TESTING
+            reportLiveReadback(liveFrameDirectory, "live-copy-drained",
+                {{"backend", "webgpu"}, {"frame", frame}, {"shutdown", false}});
+#endif
+            if (draftCredit && draftCredit->stage == DraftLiveCredit::Stage::dawnReadback &&
+                draftCredit->context == m1Preview->contextId) omitDraftCredit();
+        }
+    } catch (const std::exception&) {
+        rejectDraftOpenGlHandoff("draft_rolled_back", "The previous WebGPU readback could not retire");
         return;
+    }
+    if (window) {
+        glfwShowWindow(window);
+        if (glfwGetWindowAttrib(window, GLFW_VISIBLE) != GLFW_TRUE) {
+            rejectDraftOpenGlHandoff("draft_rolled_back", "The OpenGL preview window could not be shown");
+            return;
+        }
     }
     m1Preview.reset();
     draftWebGpuControls = {};
@@ -3538,8 +4125,15 @@ void EngineControl::completeDraftOpenGlHandoff() {
 void EngineControl::drawM1Preview() {
     m1OpenGlFrame = frame;
     const bool rejectedControl = std::exchange(draftWebGpuRejectedControlFrame, 0) == frame;
-    if (settleDraftWebGpuDraw() || settleWebGpuControl() != WebGpuControlOutcome::idle || draftWebGpuLost) return;
+    if (settleDraftWebGpuDraw() || settleWebGpuControl() != WebGpuControlOutcome::idle) return;
     if (draftWebGpuActive()) {
+        if (draftEditorTarget && (draftWebGpuLost || m1Preview->presentationIndeterminate() ||
+                m1Preview->deviceLost() || m1Preview->shouldClose())) {
+            draftWebGpuLost = true;
+            ofExit(EXIT_FAILURE);
+            return;
+        }
+        if (draftWebGpuLost) return;
         if (m1Preview->presentationIndeterminate()) {
             draftWebGpuLost = true;
             return;
@@ -3562,6 +4156,7 @@ void EngineControl::drawM1Preview() {
         }
         return;
     }
+    if (draftWebGpuLost) return;
     if (!m1Switch.empty()) {
         auto& receipt = receipts.at(m1Switch);
         const auto& params = receipt.request.at("params");
@@ -3616,6 +4211,16 @@ void EngineControl::afterDraw() {
             captures.pop_front();
             receipts.at(id).response = failure(id, "wgsl_operation_unsupported", "GL preview capture is unavailable on the WGSL preview");
         }
+        if (draftSnapshot) {
+            bool completed = draftWebGpuFrame == frame;
+#ifdef VOSC_RECOVERY_TESTING
+            completed = completed || (webGpuTestHold() && m1Preview->feedbackStep() && draftWebGpuFrame != 0);
+#endif
+            captureDraftSnapshot(completed && !draftWebGpuLost && !m1Preview->deviceLost() &&
+                !m1Preview->shouldClose(), draftWebGpuFrame, true);
+        }
+        if (draftWebGpuFrame == frame && !draftWebGpuLost)
+            noteDraftPreviewDraw(draftWebGpuFrame, true);
         return;
     }
 #endif
@@ -3630,6 +4235,8 @@ void EngineControl::afterDraw() {
 #endif
     observeSelfFeedbackDraw();
     const bool coherentDraft = settleDraftDraw();
+    captureDraftSnapshot(coherentDraft, frame, false);
+    if (coherentDraft) noteDraftPreviewDraw(frame, false);
 #ifdef VOSC_RECOVERY_TESTING
     if (graphCommitFault) {
         recoveryTestCaptureGraph("rollback", previousGraph, 0);
@@ -3771,6 +4378,7 @@ void EngineControl::afterUpdate() {
 
 void EngineControl::beforeDraw() {
     if (!server.isRunning()) return;
+    if (draftEditorTarget) clearEditorGlErrors();
     if (trial && trial->feedbackBaseline) {
         evaluateTrial();
         if (trial && trial->phase == "rolling_back" && trial->updatedFrame != frame + 1) {
