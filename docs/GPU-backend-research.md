@@ -4,6 +4,9 @@ Research conducted 17–19 November 2026. This records the investigation and
 recommendations from the project discussion; it is not an approved migration plan.
 External project status is a dated snapshot and must be refreshed before adoption.
 
+See the [native WebGPU roadmap](WebGPU-roadmap.md) for the proposed VOSC
+workflow and implementation milestones.
+
 ## Findings and recommendation
 
 - Retain the existing OpenGL renderer for now. Migration is a medium-priority
